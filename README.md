@@ -483,7 +483,7 @@ pi remove npm:@99percentpeople/pi-todo
 
 ## About this fork
 
-This fork diverges from upstream `99percentpeople/pi-extensions` only in `extensions/codex-api`.
+This fork diverges from upstream `99percentpeople/pi-extensions` only in `extensions/codex-api`, plus a workflow that publishes it for `git:` installs.
 
 Code changes that must survive an upstream rebase are tagged `// FORK(<name>): <why>`; run `rg "FORK\("` to list them.
 
@@ -515,22 +515,25 @@ The rule is `hiddenToolDeclarations` in `extensions/codex-api/features.ts`; the 
 
 ## How to use this fork
 
-Build `codex-api` from this repository and install the build output in place of the npm package.
+A workflow (`.github/workflows/publish-codex-api-dist.yml`) tests and builds `codex-api` on every push to `master` and commits the build output to the `dist` branch.
+Install that branch in place of the npm package:
 
 ```bash
-git clone https://github.com/Xuanyiyiren/pi-extensions.git
-cd pi-extensions
-bun install
-bun run build:packages
-bun run --cwd extensions/codex-api build
+pi remove npm:@99percentpeople/pi-codex-api   # if installed
+pi install git:github.com/Xuanyiyiren/pi-extensions@dist
 ```
 
-Replace the npm package, if installed, with the local build.
+To update, run `pi update --extensions`.
+To follow upstream, rebase `master` onto `upstream/master` and push with `--force-with-lease`; the workflow rebuilds `dist`.
+
+To work on the code, build locally and install the build output by path instead.
 Pi loads a local package from its path without copying it.
 
 ```bash
-pi remove npm:@99percentpeople/pi-codex-api
+bun install
+bun run build:packages
+bun run --cwd extensions/codex-api build
 pi install "$PWD/dist/codex-api"
 ```
 
-After each `git pull`, rerun the two build commands and `/reload` Pi or start a new session.
+After each change, rerun the last build command and `/reload` Pi or start a new session.
