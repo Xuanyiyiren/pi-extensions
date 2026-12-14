@@ -24,6 +24,8 @@ export interface CodexApiConfig {
   usageStatus: boolean;
   /** Minutes between background status refreshes; 0 disables polling. */
   usagePollInterval: number;
+  // FORK(hide-competing-tools): tools a native Codex model does without, such as another web search.
+  hideToolsForCodexModels: string[];
 }
 
 export const CODEX_API_SETTINGS_NAMESPACE = "codex-api";
@@ -40,6 +42,7 @@ export const DEFAULT_CODEX_API_CONFIG: CodexApiConfig = {
   imageQuality: "auto",
   usageStatus: true,
   usagePollInterval: 5,
+  hideToolsForCodexModels: [],
 };
 
 function oneOf<T extends string>(value: unknown, values: readonly T[], fallback: T): T {
@@ -91,6 +94,11 @@ export function normalizeCodexApiConfig(value: unknown): CodexApiConfig {
         && input.usagePollInterval >= 0
       ? Math.min(60, Math.round(input.usagePollInterval))
       : DEFAULT_CODEX_API_CONFIG.usagePollInterval,
+    hideToolsForCodexModels: Array.isArray(input.hideToolsForCodexModels)
+      ? [...new Set(input.hideToolsForCodexModels.filter(
+        (name): name is string => typeof name === "string" && name.trim() !== "",
+      ).map((name) => name.trim()))]
+      : [...DEFAULT_CODEX_API_CONFIG.hideToolsForCodexModels],
   };
 }
 

@@ -7,6 +7,7 @@ import {
   type ExtensionContext,
   type KeybindingHints,
   type Theme,
+  type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { replaceControlCharacters, sliceByColumn, visibleWidth, type Component } from "@earendil-works/pi-tui";
 import { toolExpansionHint } from "@99percentpeople/pi-shared-settings";
@@ -617,9 +618,11 @@ export function registerCodexSearchTool(
   pi: ExtensionAPI,
   getConfig: () => CodexApiConfig,
   refreshUsageInBackground?: (ctx: ExtensionContext) => void,
+  prepareLoadout?: ToolDefinition["prepareLoadout"], // FORK(hide-competing-tools)
 ): void {
   pi.registerTool({
     name: "codex_search",
+    prepareLoadout, // FORK(hide-competing-tools)
     label: "Codex Search",
     description:
       "Search web, papers or images, navigate references, capture PDF pages, and query finance, weather, sports, or time. Requires a separate openai-codex OAuth login; openai ChatGPT sign-in alone is insufficient. Search before opening.",

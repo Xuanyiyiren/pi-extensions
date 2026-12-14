@@ -1,4 +1,5 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { codexToolsAllowed, isChatGPTSubscriptionModel } from "./auth.ts";
 import { registerCodexCitationRendering } from "./citations.ts";
 import {
   loadCodexApiConfig,
@@ -8,6 +9,7 @@ import {
 import {
   applyCodexToolFeatureChanges,
   disableUnavailableCodexTools,
+  hiddenToolDeclarations,
   type CodexToolFeature,
 } from "./features.ts";
 import { createFileReferences } from "./files.ts";
@@ -37,8 +39,42 @@ export default function (pi: ExtensionAPI) {
   let config = loadCodexApiConfig();
   let usageHandle: CodexUsageHandle | undefined;
 
-  pi.on("session_start", () => {
+  // FORK(hide-competing-tools): give each model its own tool set. A native Codex
+  // model uses the Codex tools in place of the listed ones; any other model that
+  // may not call Codex tools does not see them. The Codex tools'
+  // prepareLoadout leaves those declarations out of each request without
+  // changing the active tool set. Pi reruns it whenever tools are set or
+  // registered; after a model or settings change, setting the unchanged tool
+  // list reruns it.
+  let model = { codexAllowed: false, nativeCodex: false };
+  const codexToolNames = CODEX_TOOL_FEATURES.map((feature) => feature.toolName);
+  const hiddenNow = () => hiddenToolDeclarations(config, model, codexToolNames);
+  const prepareLoadout = () => ({ hiddenDeclarations: hiddenNow() });
+  const refreshToolVisibility = (ctx: ExtensionContext): void => {
+    model = {
+      codexAllowed: codexToolsAllowed(ctx, config.allowOtherProviders),
+      nativeCodex: isChatGPTSubscriptionModel(ctx),
+    };
+    if (typeof pi.getActiveTools !== "function" || typeof pi.setActiveTools !== "function") return;
+    pi.setActiveTools(pi.getActiveTools());
+  };
+
+  pi.on("session_start", (_event, ctx) => {
     disableUnavailableCodexTools(pi, config, CODEX_TOOL_FEATURES);
+    refreshToolVisibility(ctx); // FORK(hide-competing-tools)
+  });
+  pi.on("model_select", (_event, ctx) => {
+    refreshToolVisibility(ctx);
+  });
+  // FORK(hide-competing-tools): a hidden tool stays callable, for example from
+  // codemode, so calls to the listed tools are blocked too.
+  pi.on("tool_call", (event) => {
+    if (!config.hideToolsForCodexModels.includes(event.toolName)) return;
+    if (!hiddenNow().includes(event.toolName)) return;
+    return {
+      block: true,
+      reason: `${event.toolName} is replaced by the Codex tools for this model; use codex_search instead.`,
+    };
   });
 
   const controller = {
@@ -55,6 +91,7 @@ export default function (pi: ExtensionAPI) {
         );
       }
       applyCodexToolFeatureChanges(pi, prev, next, CODEX_TOOL_FEATURES);
+      refreshToolVisibility(ctx); // FORK(hide-competing-tools)
       usageHandle?.refreshStatus(ctx);
       // Toggling visibility or cross-provider access changes what the status
       // area may show; pull fresh data immediately instead of waiting for the
@@ -72,8 +109,8 @@ export default function (pi: ExtensionAPI) {
     if (!config.usageStatus) return;
     void usageHandle?.refreshUsage(ctx).catch(() => {});
   };
-  registerCodexImageTool(pi, () => config, fileReferences);
-  registerCodexSearchTool(pi, () => config, refreshUsageInBackground);
+  registerCodexImageTool(pi, () => config, fileReferences, prepareLoadout);
+  registerCodexSearchTool(pi, () => config, refreshUsageInBackground, prepareLoadout);
   registerCodexApiSettings(pi, controller);
 }
 
@@ -104,6 +141,7 @@ export {
 export {
   applyCodexToolFeatureChanges,
   disableUnavailableCodexTools,
+  hiddenToolDeclarations,
   type CodexToolFeature,
 } from "./features.ts";
 export {

@@ -1,5 +1,5 @@
 import { resolveWorkspaceFiles, type WorkspaceFileSystem } from "@99percentpeople/pi-workspace-files";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { stringEnum } from "./schema.ts";
 import { CodexApiError, createCodexApiClient } from "./client.ts";
@@ -137,9 +137,11 @@ export function registerCodexImageTool(
   pi: ExtensionAPI,
   getConfig: () => CodexApiConfig = () => DEFAULT_CODEX_API_CONFIG,
   fileReferences = createFileReferences(pi),
+  prepareLoadout?: ToolDefinition["prepareLoadout"], // FORK(hide-competing-tools)
 ): void {
   pi.registerTool({
     name: "codex_image",
+    prepareLoadout, // FORK(hide-competing-tools)
     label: "Codex Image",
     description:
       "Generate or edit a PNG or short GIF with up to five reference images. Requires separate openai-codex OAuth; openai ChatGPT sign-in alone is insufficient. Uses the /99settings image model (default gpt-image-2.5-flare), never API-key billing.",
