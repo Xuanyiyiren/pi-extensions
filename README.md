@@ -480,3 +480,57 @@ pi remove npm:@99percentpeople/pi-todo
 ## License
 
 [MIT](LICENSE)
+
+## About this fork
+
+This fork diverges from upstream `99percentpeople/pi-extensions` only in `extensions/codex-api`.
+
+Code changes that must survive an upstream rebase are tagged `// FORK(<name>): <why>`; run `rg "FORK\("` to list them.
+
+### Give each model its own tool set
+
+Upstream declares `codex_search`, `codex_image` and `codex_ask` to every model and only refuses the call when the active model cannot use them.
+It does not account for other web search tools the user may have, such as an Exa MCP server, so a ChatGPT model sees both those and `codex_search` and may pick the other one.
+
+**Change:** the tool set now follows the current model.
+
+- A native Codex model (ChatGPT subscription OAuth) gets the three Codex tools in place of the tools listed in the new `hideToolsForCodexModels` setting. Calls to those tools, including indirect ones from codemode, are blocked.
+- A model that may not call Codex tools does not see them.
+
+The Codex tools carry a `prepareLoadout` hook that leaves these declarations out of each request.
+The active tool set is never changed, so tools the user turned on or off stay as they are.
+Pi reruns the hook whenever tools are set or registered, such as when an MCP server connects; on a model or settings change the extension sets the unchanged tool list to rerun it.
+
+`hideToolsForCodexModels` is empty by default, so nothing changes until it is set in `~/.pi/agent/99extensions.json`:
+
+```json
+{
+  "codex-api": {
+    "hideToolsForCodexModels": ["mcp__exa__web_search_exa", "mcp__exa__web_fetch_exa"]
+  }
+}
+```
+
+The rule is `hiddenToolDeclarations` in `extensions/codex-api/features.ts`; the hook and its wiring are in `extensions/codex-api/index.ts`.
+
+## How to use this fork
+
+Build `codex-api` from this repository and install the build output in place of the npm package.
+
+```bash
+git clone https://github.com/Xuanyiyiren/pi-extensions.git
+cd pi-extensions
+bun install
+bun run build:packages
+bun run --cwd extensions/codex-api build
+```
+
+Replace the npm package, if installed, with the local build.
+Pi loads a local package from its path without copying it.
+
+```bash
+pi remove npm:@99percentpeople/pi-codex-api
+pi install "$PWD/dist/codex-api"
+```
+
+After each `git pull`, rerun the two build commands and `/reload` Pi or start a new session.
