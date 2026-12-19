@@ -480,6 +480,11 @@ impl Input<'_> {
         if self.up != 0 {
             return Ok(());
         }
+        if let Some(anchor) = &p.anchor {
+            anchor.check(self.guard.as_ref(), |w, id| {
+                super::uia::element_bounds(self.desktop, w, id)
+            })?;
+        }
         self.target(point)?;
         if matches!(step, Step::Move(_)) {
             return Ok(());

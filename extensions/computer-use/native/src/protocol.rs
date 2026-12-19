@@ -139,6 +139,10 @@ pub enum Action {
         verify_text: bool,
     },
     Inspect,
+    #[serde(rename = "elementBounds")]
+    ElementBounds {
+        element: String,
+    },
     Uia {
         element: String,
         operation: crate::controls::Operation,
@@ -299,6 +303,7 @@ pub struct Pointer {
     pub delta: Option<i8>,
     pub hold_ms: Option<u16>,
     pub motion: Option<Motion>,
+    pub anchor: Option<crate::controls::Anchor>,
     #[serde(default)]
     pub modifiers: Vec<String>,
 }

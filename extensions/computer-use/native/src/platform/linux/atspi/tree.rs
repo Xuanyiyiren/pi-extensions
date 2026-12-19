@@ -180,6 +180,17 @@ impl Binding<'_> {
         anyhow::bail!("Cannot confirm AT-SPI window membership")
     }
 
+    pub fn element_bounds(&self, w: &crate::protocol::Window, element: &str) -> Result<Rect> {
+        ensure!(
+            self.screen_bounds == Some(w.bounds),
+            "Missing AT-SPI window geometry"
+        );
+        let root = Node::first(vec![self.root.clone()]).unwrap();
+        let (node, bounds) = crate::controls::locate(self, &root, w, element)?;
+        self.check_ancestry(&node)?;
+        Ok(bounds)
+    }
+
     pub fn controls(
         &self,
         req: &Request,

@@ -210,6 +210,50 @@ fn find_scans_past_inspection_and_separates_result_limits_from_incomplete_scans(
 }
 
 #[test]
+fn coordinate_anchors_require_a_unique_current_control_and_unchanged_bounds() {
+    let window: Window = serde_json::from_value(json!({
+        "id":"123", "title":"Example", "pid":42, "x":-20, "y":0, "width":40, "height":50
+    }))
+    .unwrap();
+    let id = "uia:dab153bd381e4f6945f7aa90";
+    let mut f = Fixture {
+        last: 1,
+        ..Fixture::default()
+    };
+    let (node, bounds) = locate(&f, &0, &window, id).unwrap();
+    assert_eq!(node, 1);
+    assert_eq!(bounds, checkbox().bounds.unwrap());
+    let anchor = Anchor {
+        element: id.into(),
+        bounds,
+    };
+    let check = |w: &Window, id: &str| locate(&f, &0, w, id).map(|v| v.1);
+    anchor.check(Some(&window), check).unwrap();
+    assert!(anchor.check(None, check).is_err());
+    assert!(
+        anchor
+            .check(Some(&window), |_, _| Ok(Rect { x: 1, ..bounds }))
+            .is_err()
+    );
+    assert!(locate(&f, &0, &window, "stale").is_err());
+    let mut moved = window.clone();
+    moved.bounds.x = 40;
+    assert!(locate(&f, &0, &moved, id).is_err());
+    f.password = Some(1);
+    assert!(locate(&f, &0, &window, id).is_err());
+    f.password = None;
+    f.last = 3;
+    assert!(locate(&f, &0, &window, id).is_err());
+    f.last = 300;
+    let filter = serde_json::from_value(json!({"name":"Late cell"})).unwrap();
+    let tree = Tree::inspect(&f, &0, Some(&filter)).unwrap();
+    let late = tree.elements[0].element.as_deref().unwrap();
+    assert_eq!(locate(&f, &0, &window, late).unwrap().0, 250);
+    f.last = 1200;
+    assert!(locate(&f, &0, &window, late).is_err());
+}
+
+#[test]
 fn virtualized_misses_never_confirm_absence_or_disable_visible_references() {
     let mut f = Fixture {
         virtualized: true,

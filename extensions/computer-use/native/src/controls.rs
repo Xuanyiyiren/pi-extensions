@@ -1,6 +1,6 @@
 //! Shared accessibility policy and snapshot identity. Keep provider calls behind a small interface
 //! so the exact traversal and pre-input checks can be tested without a desktop.
-use crate::protocol::Rect;
+use crate::protocol::{Rect, Window};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -244,6 +244,54 @@ pub trait Provider {
         self.item(node, 0, None)?
             .context("Missing control")?
             .verify(wanted, op)
+    }
+}
+
+// Resolve a reference with the same bounded, unique walk as a direct action.
+// Never return the rest of the control tree to the coordinate planner.
+pub fn locate<P: Provider>(
+    provider: &P,
+    root: &P::Node,
+    window: &Window,
+    wanted: &str,
+) -> Result<(P::Node, Rect)> {
+    let node = Tree::read(provider, root, None, Some(wanted))?.target()?;
+    provider.live()?;
+    ensure!(!provider.password(&node)?, "Protected control");
+    let item = provider.item(&node, 0, None)?.context("Missing control")?;
+    ensure!(
+        item.actionable() && item.element.as_deref() == Some(wanted),
+        "Control changed. Inspect again."
+    );
+    let area = item.bounds.context("Missing control bounds")?;
+    let (x, y) = center(area)?;
+    ensure!(
+        crate::plan::contains(&[window.bounds], x, y),
+        "Control outside window. Inspect again."
+    );
+    provider.live()?;
+    Ok((node, area))
+}
+
+// A coordinate offset can deliberately land outside the control. Recheck
+// the anchor itself, then let the normal window hit test guard the point.
+#[derive(Deserialize)]
+pub struct Anchor {
+    element: String,
+    bounds: Rect,
+}
+impl Anchor {
+    pub fn check(
+        &self,
+        guard: Option<&Window>,
+        resolve: impl FnOnce(&Window, &str) -> Result<Rect>,
+    ) -> Result<()> {
+        let w = guard.context("Missing element window")?;
+        ensure!(
+            resolve(w, &self.element)? == self.bounds,
+            "Control moved or resized. Inspect again."
+        );
+        Ok(())
     }
 }
 

@@ -77,6 +77,9 @@ pub(super) fn execute(req: Request, cancelled: &AtomicBool, serve: bool) -> Resu
                 Ok(())
             })?
         }
+        Action::ElementBounds { element } => json!(
+            desktop.element_bounds(req.guard.as_ref().context("Select an X11 window")?, element,)?
+        ),
         Action::Inspect | Action::Uia { .. } => desktop.controls(&req)?,
         Action::Insert {
             text,

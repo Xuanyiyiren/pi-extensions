@@ -45,7 +45,9 @@ fn preflight(
                 Some("Wayland keyboard not granted")
             }
             Step::Move(p) | Step::Click(p) | Step::Mousedown(p) | Step::Scroll(p) => {
-                if !pointer || monitors != [screen] {
+                if p.anchor.is_some() {
+                    Some("Wayland controls have no screen coordinates")
+                } else if !pointer || monitors != [screen] {
                     Some("Wayland pointer not granted or monitor changed")
                 } else if !keyboard && !p.modifiers.is_empty() {
                     Some("Wayland modifiers require keyboard access")

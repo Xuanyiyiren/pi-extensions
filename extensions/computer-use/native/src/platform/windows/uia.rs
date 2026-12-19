@@ -375,6 +375,24 @@ fn focused_match(root: &Root, view: &View<'_>, filter: &Selector) -> Result<Opti
     Ok(None)
 }
 
+pub(super) fn element_bounds(
+    d: &Desktop,
+    guard: &Window,
+    element: &str,
+) -> Result<crate::protocol::Rect> {
+    check_window(Some(guard))?;
+    let root = Root::open(&guard.id)?;
+    let (_, bounds) = crate::controls::locate(&root.view(d)?, &root.element, guard, element)?;
+    root.check()?;
+    check_window(Some(guard))?;
+    ensure!(
+        unsafe { IsWindowEnabled(root.hwnd) } != 0,
+        "UIA window is disabled"
+    );
+    d.live()?;
+    Ok(bounds)
+}
+
 pub(super) fn inspect(d: &Desktop, guard: &Window, filter: Option<&Selector>) -> Result<Value> {
     check_window(Some(guard))?;
     let root = Root::open(&guard.id)?;

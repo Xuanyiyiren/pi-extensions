@@ -171,15 +171,41 @@ impl Provider for View<'_> {
         }))
     }
 }
-pub(in crate::platform::macos) fn controls(d: &Desktop, req: &Request) -> Result<Value> {
-    let w = req.guard.as_ref().context("Select an AX window")?;
+fn open<'a>(d: &'a Desktop<'a>, w: &'a Window) -> Result<(View<'a>, Node)> {
     let (pid, el) = management::resolve(w, false)?;
     let root = Node {
         siblings: Rc::new(vec![el]),
         index: 0,
         parent: String::new(),
     };
-    let view = View { d, window: w, pid };
+    Ok((View { d, window: w, pid }, root))
+}
+
+fn check_target(view: &View<'_>, root: &Node, n: &Node) -> Result<()> {
+    ensure!(
+        CFEqual(Some(root.el()), Some(&*child(n.el(), "AXWindow")?))
+            && flag(n.el(), "AXHidden") != Some(true),
+        "AX window or control changed"
+    );
+    check_window(Some(view.window), None)?;
+    ensure!(!view.password(n)?, "Protected control");
+    view.live()
+}
+
+pub(in crate::platform::macos) fn element_bounds(
+    d: &Desktop,
+    w: &Window,
+    element: &str,
+) -> Result<Rect> {
+    let (view, root) = open(d, w)?;
+    let (n, bounds) = crate::controls::locate(&view, &root, w, element)?;
+    check_target(&view, &root, &n)?;
+    Ok(bounds)
+}
+
+pub(in crate::platform::macos) fn controls(d: &Desktop, req: &Request) -> Result<Value> {
+    let w = req.guard.as_ref().context("Select an AX window")?;
+    let (view, root) = open(d, w)?;
     let Action::Uia { element, operation } = &req.action else {
         let tree = Tree::inspect(&view, &root, req.control.as_ref())?;
         check_window(Some(w), None)?;
@@ -189,14 +215,10 @@ pub(in crate::platform::macos) fn controls(d: &Desktop, req: &Request) -> Result
     let area = view.recheck(&n, element, *operation)?;
     let (x, y) = center(area)?;
     ensure!(
-        crate::plan::contains(&[w.bounds], x, y)
-            && CFEqual(Some(root.el()), Some(&*child(n.el(), "AXWindow")?))
-            && flag(n.el(), "AXHidden") != Some(true),
+        crate::plan::contains(&[w.bounds], x, y),
         "AX window or control changed"
     );
-    check_window(Some(w), None)?;
-    ensure!(!view.password(&n)?, "Protected control");
-    d.live()?;
+    check_target(&view, &root, &n)?;
     match operation {
         Operation::Invoke | Operation::Toggle => perform(n.el(), "AXPress")?,
         Operation::Select => set(n.el(), "AXSelected", boolean(true)?)?,

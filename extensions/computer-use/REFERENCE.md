@@ -498,7 +498,7 @@ Quartz point. Captures are capped at 25 megapixels and 32 MiB. Add
 The plugin checks for existing files before writing.
 
 Expressions support decimal literals, parentheses, unary signs and
-`+ - * /`. Use `screen`, `monitor` or `window` with `.x`, `.y`, `.width`,
+`+ - * /`. Use `screen`, `monitor`, `window` or `element` with `.x`, `.y`, `.width`,
 `.height`, `.right`, `.bottom`, `.centerX` or `.centerY`. `.left` and `.top`
 are aliases for `.x` and `.y`. Right and bottom are exclusive. `cursor.x` and `cursor.y` use the system position sampled when an
 action is prepared. Animation starts at the actual position on the target
@@ -506,13 +506,42 @@ when the request arrives. Both `cursor` and `systemCursor` report the same
 observed position.
 Results round to whole screen units. Expressions never execute code.
 
+### Native control coordinates
+
+Use `window` and a fresh `element` from [inspect or find](#cross-platform-controls)
+when the control has screen `bounds` (Windows UIA, macOS AX or X11 AT-SPI).
+For example, capture just the control, or move 20 units to its right after
+checking the destination. Replace both IDs with observed values.
+
+```json
+{"action":"screenshot","window":"123","element":"uia:0123456789abcdef01234567","x":"element.left","y":"element.top","width":"element.width","height":"element.height"}
+{"action":"move","window":"123","element":"uia:0123456789abcdef01234567","x":"element.right + 20","y":"element.centerY"}
+```
+
+- `element.*` uses the same fields and absolute coordinates as `window.*`.
+  A sequence can set a default `element`; pointer steps can override it.
+  Both endpoints of a `drag` use that step's reference. `captureAfter` may
+  name its own `window` and `element`; `verifyRegions` uses the crop's
+  selectors first, then those of the input. Pass explicit coordinates;
+  a reference alone does not click or crop anything.
+- The helper resolves each reference against the named window. The host
+  fixes these bounds for one call, including the after-image and all wait
+  samples. This lets a checkbox change state without moving the comparison
+  region. For an element-relative press or scroll, the helper rechecks the
+  reference and bounds after approaching the point. A stale or ambiguous
+  reference stops the action. Reinspect after changes.
+- This is coordinate input, not `control` invocation. Ordinary window hit
+  checks still apply and captures include occlusion. `controls` is required
+  in addition to the operation's permissions. Wayland `wl:` windows and
+  browser `dom:` references do not supply screen coordinates.
+
 ## Capture after input and wait
 
 Add `captureAfter` to an input action, `sequence` or standalone `wait` to return
 one PNG together with the action result. `true` captures the specified window,
 otherwise the selected monitor (primary by default). An object specifies a
 separate screenshot using `scope`, `monitor`, `window` or a complete region.
-A region referencing `window.*` or `monitor.*` inherits the corresponding
+A region referencing `window.*`, `element.*` or `monitor.*` inherits the corresponding
 outer ID unless the crop supplies its own. Absolute regions stay independent.
 Use the outer `path` to also save the PNG. Capture is opt-in.
 
@@ -573,9 +602,15 @@ are both `false`. The cropped image still shows the marks that were made.
   box to span at least that many pixels. They can reject an endpoint-only
   mark, but do not prove continuous coverage. These thresholds also work for
   visual waits.
-- For a batch, `verifyRegions` accepts 1–16 absolute rectangles inside
-  `captureAfter` (9 MP combined). Each has its own pixel/width/height minimums
-  (default 1), using the same `tolerance` and before/after frames. `regions`
+- With `verifyChange` or a `changed` wait, `verifyRegions` accepts 1–16 absolute
+  rectangles inside `captureAfter` (9 MP combined). All four coordinates accept
+  [expressions](#screen-coordinates), for example
+  `{"x":"window.left + 20","y":"window.top + 40","width":"window.width / 2","height":24}`.
+  The window and monitor IDs in `captureAfter` take precedence over the input
+  IDs. Regions are fixed before input, or at the first `waitUntil` sample;
+  `cursor.x` and `cursor.y` do not follow later movement. Each region has its
+  own integer pixel/width/height minimums (default 1), using the same `tolerance`
+  and before/after frames. `regions`
   returns per-rectangle results in order, indexed from zero. `changed` requires
   the whole capture and **all** rectangles to meet their thresholds. Changes
   are measured at the end, not between steps. Nothing is retried.

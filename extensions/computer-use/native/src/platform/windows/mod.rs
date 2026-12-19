@@ -50,6 +50,7 @@ pub(super) fn execute(req: Request, cancelled: &AtomicBool, serve: bool) -> Resu
                     | Action::Sequence { .. }
                     | Action::WaitUntil
                     | Action::Inspect
+                    | Action::ElementBounds { .. }
                     | Action::Browser(_)
                     | Action::Uia { .. }
                     | Action::Window { .. }
@@ -94,6 +95,11 @@ pub(super) fn execute(req: Request, cancelled: &AtomicBool, serve: bool) -> Resu
             check_window(req.guard.as_ref())?;
             return desktop.capture(*area, vec![]);
         }
+        Action::ElementBounds { element } => json!(uia::element_bounds(
+            &desktop,
+            req.guard.as_ref().context("Select a UIA window")?,
+            element,
+        )?),
         Action::Inspect => uia::inspect(
             &desktop,
             req.guard.as_ref().context("Select a UIA window")?,

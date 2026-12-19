@@ -214,6 +214,9 @@ impl Input<'_> {
         if self.button.is_some() {
             return Ok(());
         }
+        if let Some(anchor) = &p.anchor {
+            anchor.check(self.guard, |w, id| self.desktop.element_bounds(w, id))?;
+        }
         self.target(x, y)?;
         if matches!(step, Step::Move(_)) {
             return Ok(());

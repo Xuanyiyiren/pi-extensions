@@ -9,11 +9,16 @@ type Coordinate = string | number;
 export interface Selection {
   monitor?: string;
   window?: string;
+  element?: string;
   scope?: "monitor" | "all" | "window" | "region";
   x?: Coordinate;
   y?: Coordinate;
   width?: Coordinate;
   height?: Coordinate;
+}
+
+export function references(r: Selection & { toX?: Coordinate; toY?: Coordinate }, name: "window" | "monitor" | "element") {
+  return [r?.x, r?.y, r?.width, r?.height, r?.toX, r?.toY].some(v => typeof v === "string" && v.includes(name + "."));
 }
 
 export function isRect(r: Rect): boolean {
@@ -119,6 +124,9 @@ export function coordinate(value: Coordinate | undefined, vars: Map<string, numb
     if (token?.startsWith("window.") && !vars.has("window.x")) {
       throw new Error(`Invalid ${name}. Set window to an ID from windows before using window.* expressions.`);
     }
+    if (token?.startsWith("element.") && !vars.has("element.x")) {
+      throw new Error(`Invalid ${name}. Set window and a native element from inspect or find before using element.*.`);
+    }
     return vars.get(token) ?? invalid();
   }
   function product(): number {
@@ -141,7 +149,7 @@ export function coordinate(value: Coordinate | undefined, vars: Map<string, numb
   return result;
 }
 
-export function geometry(d: Desktop, args: Selection) {
+export function geometry(d: Desktop, args: Selection, element?: Rect) {
   if (!d.monitors.length || !d.monitors.every(isRect)) throw new Error("No usable screen geometry");
   const screen = bounds(d.monitors);
   const monitor = args.monitor === undefined
@@ -165,6 +173,7 @@ export function geometry(d: Desktop, args: Selection) {
   add("screen", screen);
   add("monitor", monitor);
   if (win) add("window", win);
+  if (win && element) add("element", element);
   if (d.cursor) {
     vars.set("cursor.x", d.cursor.x);
     vars.set("cursor.y", d.cursor.y);

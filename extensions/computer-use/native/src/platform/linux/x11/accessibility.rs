@@ -175,10 +175,13 @@ impl Desktop<'_> {
         )
     }
 
-    pub(super) fn controls(&self, req: &Request) -> Result<Value> {
-        let w = req.guard.as_ref().context("Select an X11 window")?;
+    fn with_controls<T>(
+        &self,
+        w: &Window,
+        run: impl FnOnce(atspi::Binding<'_>) -> Result<T>,
+    ) -> Result<T> {
         let view = View::open(self, w, Duration::from_secs(12))?;
-        atspi::Binding {
+        run(atspi::Binding {
             bus: &view.bus,
             root: &view.root,
             window: &w.id,
@@ -187,7 +190,22 @@ impl Desktop<'_> {
             input: true,
             virtualized: Default::default(),
             check_live: &|| view.live(),
-        }
-        .controls(req, || self.check_window(Some(w)))
+        })
+    }
+
+    pub(super) fn element_bounds(
+        &self,
+        w: &Window,
+        element: &str,
+    ) -> Result<crate::protocol::Rect> {
+        let bounds = self.with_controls(w, |tree| tree.element_bounds(w, element))?;
+        self.check_window(Some(w))?;
+        self.live()?;
+        Ok(bounds)
+    }
+
+    pub(super) fn controls(&self, req: &Request) -> Result<Value> {
+        let w = req.guard.as_ref().context("Select an X11 window")?;
+        self.with_controls(w, |tree| tree.controls(req, || self.check_window(Some(w))))
     }
 }

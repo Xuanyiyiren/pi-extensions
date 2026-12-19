@@ -14,7 +14,7 @@ use std::{
     ffi::c_void,
     ptr::{NonNull, null_mut},
 };
-pub(super) use tree::controls;
+pub(super) use tree::{controls, element_bounds};
 
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {

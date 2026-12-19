@@ -2,23 +2,27 @@ import { setTimeout as delay } from "node:timers/promises";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { Type, type Static } from "typebox";
 import { browserQuery, browserResult, checkBrowserTarget, contentRoles, isBrowserRead, pageSize } from "./browser.ts";
-import { geometry } from "./coordinates.ts";
-import { capabilities, checkedFocus, decode, desktop, desktopResult, observedFocus, waylandWindow, type AccessState, type Desktop, type DesktopWindow } from "./desktop.ts";
+import { geometry, references, type Rect, type Selection } from "./coordinates.ts";
+import { capabilities, checkedFocus, decode, desktop, desktopResult, elementResolver, observedFocus, waylandWindow, type AccessState, type Desktop, type DesktopWindow } from "./desktop.ts";
 import { chord, literal, textChunks } from "./keyboard.ts";
 import { planSequence, pointerCommand, sequenceFailure, sequenceWindow } from "./sequence.ts";
 import type { Target } from "./transport.ts";
-import { beforeWait, checkComparison, eventResult, frame, nativeWaitSpec, pollWait, uiaQuery, uiaSelector, verified, visual, waitSpec, type Observation, type Result } from "./observe.ts";
+import { beforeWait, checkComparison, eventResult, frame, nativeWaitSpec, pollWait, uiaQuery, uiaSelector, verified, visual, waitSpec, type Comparison, type Observation, type Result } from "./observe.ts";
 
 function choices<const T extends readonly string[]>(values: T, description: string) {
   return Type.Unsafe<T[number]>(StringEnum([...values], { description }));
 }
-const coord = Type.Optional(Type.Union([Type.Integer(), Type.String({ maxLength: 128 })], {
+const expression = Type.String({ maxLength: 128 });
+const position = Type.Union([Type.Integer(), expression], {
   description: "Absolute screen integer or arithmetic expression, e.g. window.x + 20",
-}));
+});
+const coord = Type.Optional(position);
+const regionSize = Type.Union([Type.Integer({ minimum: 1 }), expression]);
+const nativeElement = Type.Optional(Type.String({ pattern: "^(uia|ax|atspi):[a-f0-9]{24}$", description: "Native reference from inspect/find for element.* coordinates. Requires its window." }));
 const waitMs = Type.Optional(Type.Integer({ minimum: 0, maximum: 5000, description: "Pause in milliseconds, only for wait." }));
 const captureOptions = Type.Object({
   scope: Type.Optional(choices(["monitor", "all", "region", "window"], "Capture scope, inferred from the specified fields.")),
-  monitor: Type.Optional(Type.String({ minLength: 1 })), window: Type.Optional(Type.String({ minLength: 1 })),
+  monitor: Type.Optional(Type.String({ minLength: 1 })), window: Type.Optional(Type.String({ minLength: 1 })), element: nativeElement,
   x: coord, y: coord, width: coord, height: coord,
 }, { additionalProperties: false });
 const pointer = {
@@ -46,7 +50,7 @@ const step = Type.Object({
     "drag requires x,y,toX,toY. move requires x,y. mousedown, click, doubleclick and scroll may omit both for the current pointer. Pair each mousedown with mouseup. wait needs ms."),
   window: Type.Optional(Type.String({ minLength: 1, description: "Override the sequence window for a pointer or keyboard step. A held drag keeps its starting window." })),
   monitor: Type.Optional(Type.String({ minLength: 1, description: "Override monitor.* for this step, including both ends of a drag." })),
-  toX: coord, toY: coord,
+  element: nativeElement, toX: coord, toY: coord,
   ...pointer, ...keyboard,
   method: Type.Optional(choices(["paste"], "Type step only: temporarily paste supplied text. Requires paste permission. Omit typeDelayMs.")),
   ms: waitMs,
@@ -79,7 +83,7 @@ export const parameters = Type.Object({
   text: Type.Optional(Type.String({ minLength: 1, maxLength: 16384, description: "Standalone type (LF may submit), clipboard write, or browser type. Never send secrets." })),
   method: Type.Optional(choices(["auto", "keyboard", "native", "paste"], "Standalone type. Auto never uses the clipboard; paste requires that feature. Native refuses keyboard fallback.")),
   verifyText: Type.Optional(Type.Boolean({ description: "Require exact target-side verification where supported. Does not return field contents." })),
-  element: Type.Optional(Type.String({ pattern: "^(uia|ax|atspi|dom):[a-f0-9]{24}$", description: "uia:/ax:/atspi: → control. dom: from browser find: use a read container for read or scoped find; input also needs a foreground window." })),
+  element: Type.Optional(Type.String({ pattern: "^(uia|ax|atspi|dom):[a-f0-9]{24}$", description: "uia:/ax:/atspi: from inspect/find for control actions or element.* coordinates with the matching window. dom: for browser only; input also needs a foreground window." })),
   ...pagination,
   operation: Type.Optional(choices(["invoke", "toggle", "select", "expand", "collapse", "tabs", "find", "click", "focus", "type", "activate", "minimize", "maximize", "restore", "move", "resize", "close", "read", "write", "status", "clear", "copy", "paste"], "browser: tabs; find (tab, control, optional container element); read (tab, container element → text and links); click/focus/type (foreground window, tab, dom: element; type also needs text). control/uia: listed native operations only. window: activate/minimize/maximize/restore/move (x,y)/resize (width,height)/close. clipboard: status (formats only), read, write, clear, copy selection or paste existing contents. Copy/paste require window or focusId.")),
   captureAfter: Type.Optional(Type.Union([Type.Boolean(), captureOptions], {
@@ -90,8 +94,8 @@ export const parameters = Type.Object({
   diffOnly: Type.Optional(Type.Boolean({ description: "With verifyChange, show only the changed bounding box; no PNG if identical." })),
   ...changeThresholds,
   verifyRegions: Type.Optional(Type.Array(Type.Object({
-    x: Type.Integer(), y: Type.Integer(), width: Type.Integer({ minimum: 1 }), height: Type.Integer({ minimum: 1 }), ...changeThresholds,
-  }, { additionalProperties: false }), { minItems: 1, maxItems: 16, description: "With verifyChange or a changed wait. Absolute rectangles inside captureAfter. Each must meet its thresholds for changed:true." })),
+    x: position, y: position, width: regionSize, height: regionSize, ...changeThresholds,
+  }, { additionalProperties: false }), { minItems: 1, maxItems: 16, description: "With verifyChange or a changed wait. Absolute rectangles inside captureAfter. Resolve x,y,width,height expressions once before input or on the first wait sample. All must meet their thresholds." })),
   tolerance: Type.Optional(Type.Integer({ minimum: 0, maximum: 254, description: "Ignore RGB channel differences up to this value. Default 0." })),
   waitFor: Type.Optional(Type.Object({
     control: Type.Optional(Type.Object(selector, { additionalProperties: false, description: "Unique name or automationId; optional role. State filters only for controlState." })),
@@ -147,16 +151,26 @@ export async function perform(
     if (window !== args.window) args = { ...args, window };
   }
   const accessible = waylandWindow(args.window);
-  const shot: Args | undefined = args.captureAfter ? {
-    ...(args.captureAfter === true ? { window: action === "window" || accessible ? undefined : args.window, monitor: args.monitor } : args.captureAfter), action: "screenshot",
-  } : undefined;
-  if (shot && args.captureAfter !== true) {
-    // Only inherit selectors that the crop actually references. An unrelated
-    // absolute crop must not become a window capture or gain a stale guard.
-    const fields = [shot.x, shot.y, shot.width, shot.height];
-    const references = (prefix: string) => fields.some(v => typeof v === "string" && v.includes(prefix));
-    if (references("window.") || shot.scope === "window") shot.window ??= args.window;
-    if (references("monitor.") || shot.scope === "monitor") shot.monitor ??= args.monitor;
+  const resolveElement = elementResolver(target, signal, session);
+  // Resolve crop and region selectors separately: a region referencing the
+  // input window must not turn an absolute crop into a guarded window capture.
+  function withSelectors(selection: Selection, rects = [selection]): Selection {
+    const uses = (name: "window" | "monitor" | "element") => rects.some(r => references(r, name));
+    const element = uses("element");
+    return { ...selection,
+      element: selection.element ?? (element && action !== "browser" ? args.element : undefined),
+      window: selection.window ?? (element || selection.scope === "window" || uses("window") ? args.window : undefined),
+      monitor: selection.monitor ?? (selection.scope === "monitor" || uses("monitor") ? args.monitor : undefined) };
+  }
+  const shot: Selection | undefined = args.captureAfter === true ? { window: action === "window" || accessible ? undefined : args.window, monitor: args.monitor }
+    : args.captureAfter ? withSelectors(args.captureAfter) : undefined;
+  const cropElement = shot && (references(shot, "element") || args.verifyRegions?.some(r => references(r, "element")));
+  if (shot?.element && !cropElement) throw new Error("Use captureAfter.element with element.* in the crop or verifyRegions");
+  const pointElement = ["move", "click", "doubleclick", "scroll"].includes(action) && references({ x: args.x, y: args.y }, "element");
+  const windowElement = action === "window" && references(args, "element");
+  if (args.element !== undefined && !["browser", "control", "uia"].includes(action) && !pointElement && !windowElement && !cropElement &&
+      !(action === "screenshot" && references(args, "element")) && !args.steps?.some(s => references(s, "element"))) {
+    throw new Error("Use a native element with element.* coordinates or a listed control operation");
   }
   if (args.typeDelayMs !== undefined && action !== "type") throw new Error("typeDelayMs requires type");
   if (args.modifiers !== undefined && !["click", "doubleclick", "scroll"].includes(action)) throw new Error("Use modifiers on a click, scroll or drag step");
@@ -212,7 +226,7 @@ export async function perform(
     if (!args.window && !args.focusId) throw new Error("Clipboard copy and paste require window or focusId");
   } else if (action === "window") {
     const move = args.operation === "move", resize = args.operation === "resize";
-    only("operation", "window", ...resultFields, ...(move ? ["x", "y", "monitor"] : resize ? ["width", "height", "monitor"] : []));
+    only("operation", "window", "element", ...resultFields, ...(move ? ["x", "y", "monitor"] : resize ? ["width", "height", "monitor"] : []));
     if (!args.window || !["activate", "minimize", "maximize", "restore", "move", "resize", "close"].includes(args.operation ?? "")) throw new Error("Specify window ID and operation");
   } else if (action === "browser") {
     only("tab", "window", "element", "operation", ...resultFields, ...(args.operation === "type" ? ["text", "verifyText"] : []));
@@ -222,7 +236,7 @@ export async function perform(
       throw new Error("Use an element and supported operation from inspect");
     }
     only("window", "element", "operation", ...resultFields);
-  } else if (args.element !== undefined || args.operation !== undefined) throw new Error("element and operation require uia, control or browser");
+  } else if (args.operation !== undefined) throw new Error("operation requires window, clipboard, control or browser");
   const input = isInput(args) || clipboardKey;
   if (args.waitFor !== undefined && !input) throw new Error("waitFor requires input");
   const wait = waitSpec(args, !!target.windowsEvents);
@@ -231,10 +245,37 @@ export async function perform(
   const polling = eventWait ? undefined : wait;
   const wayland = session.access?.sharing === "wayland-portal";
   if (wait?.window && wayland !== waylandWindow(wait.window)) throw new Error("Wait window belongs to a different backend");
+  const comparison: Comparison = { ...args, verifyRegions: undefined };
+  async function planCapture(d: Desktop, selection: Selection, poll: AbortSignal) {
+    if (d.portal === "pending") throw new Error("Wayland portal stopped: no active sharing session");
+    if (!d.capture) throw new Error("Capture unavailable. " + d.notes.join(" "));
+    const anchor = references(selection, "element") ? await resolveElement(d, selection.window, selection.element, poll) : undefined;
+    const { capture, win } = geometry(d, selection, anchor?.bounds);
+    const area = capture();
+    // Pin regions at input preflight or on the first waitUntil sample.
+    const regions = args.verifyRegions;
+    if (regions !== undefined && !comparison.verifyRegions) {
+      if (!Array.isArray(regions) || !regions.length || regions.length > 16) throw new Error("Use 1–16 verifyRegions");
+      const scope = withSelectors(selection, regions);
+      const ref = regions.some(r => references(r, "element")) ? await resolveElement(d, scope.window, scope.element, poll) : undefined;
+      const { dimension } = geometry(d, scope, ref?.bounds);
+      comparison.verifyRegions = regions.map((region, i) => {
+        const value = (key: keyof Rect) => dimension(region?.[key], `verifyRegions[${i}].${key}`);
+        return { ...region, x: value("x"), y: value("y"), width: value("width"), height: value("height") };
+      });
+    }
+    return { area, win };
+  }
+  async function screenshot(d: Desktop, selection: Selection, poll: AbortSignal) {
+    const { area, win } = await planCapture(d, selection, poll);
+    const png = await target.invoke({ action: "screenshot", ...area, ...(win && { guard: win }), lease: session.lease }, poll);
+    validatePng(png, area);
+    return { data: { area, cursor: d.cursor, systemCursor: d.cursor, mapping }, png };
+  }
   const observe: Observation = {
     wayland,
     get persistent() { return target.persistent; },
-    capture: (poll = signal) => perform(target, shot!, poll, undefined, session),
+    capture: async (poll = signal) => screenshot(await desktop(target, shot!.window ? "windows" : "status", poll), shot!, poll),
     probe: (kind, poll = signal) => desktop(target, kind, poll),
     find: (window, control, poll = signal) => perform(target, { action: "find", window, control }, poll, undefined, session),
   };
@@ -244,7 +285,7 @@ export async function perform(
       signal.throwIfAborted();
       return { data: eventResult(decode(raw), eventWait) };
     }
-    const { capture, data } = await pollWait(args, wait!, signal, observe);
+    const { capture, data } = await pollWait(comparison, wait!, signal, observe);
     return { data: { ...capture?.data, ...data }, png: capture?.png };
   }
   if ([args.condition, args.timeoutMs, args.intervalMs, args.stableMs, args.title, action === "find" ? undefined : args.control].some(v => v !== undefined)) {
@@ -273,7 +314,7 @@ export async function perform(
   let afterRegion: { x: number; y: number; width: number; height: number; settleMs: number; monitors: object[] } | undefined;
   let inlinePng: Buffer | undefined;
   let inputDesktop: Desktop;
-  function checkObservation(d: Desktop) {
+  async function checkObservation(d: Desktop) {
     inputDesktop = d;
     if (args.verifyText && action === "type" && d.platform === "darwin") throw new Error("Exact AX verification is unavailable. No text sent.");
     if (eventWait && !d.nativeEvents) throw new Error("Windows helper does not support event waits; no input sent");
@@ -281,10 +322,9 @@ export async function perform(
       throw new Error(`Wait for ${args.waitFor.event} unavailable on this desktop; no input sent`);
     }
     if (!shot) return;
-    if (!d.capture) throw new Error("Capture unavailable. " + d.notes.join(" "));
     const windows = d.windows ?? (d.focused?.window ? [d.focused.window] : []);
-    const area = geometry({ ...d, windows }, shot).capture();
-    if (args.verifyChange || pixelWait) checkComparison(area, args);
+    const { area } = await planCapture({ ...d, windows }, shot, signal);
+    if (args.verifyChange || pixelWait) checkComparison(area, comparison);
     // Dynamic expressions, window crops and monitor selections must resolve
     // against a fresh post-action desktop. Only fold literal regions into input.
     if (!polling && target.inlineRegion && !shot.window && !shot.monitor && settleMs <= 1000
@@ -294,7 +334,7 @@ export async function perform(
     }
   }
   async function sendInput(command: { action: string; [key: string]: unknown }) {
-    if (args.verifyChange || wait?.condition === "changed") baseline = frame(await observe.capture(), args);
+    if (args.verifyChange || wait?.condition === "changed") baseline = frame(await observe.capture(), comparison);
     if (polling) prior = await beforeWait(polling, observe);
     signal.throwIfAborted();
     const raw = await target.invoke({ ...command, afterRegion, eventWait: nativeWaitSpec(eventWait), lease: session.lease }, signal);
@@ -323,7 +363,7 @@ export async function perform(
       else {
         try {
           if (pixelWait && settleMs) await delay(settleMs, undefined, { signal });
-          const result = await pollWait(args, wait, signal, observe, { ...prior, frame: baseline });
+          const result = await pollWait(comparison, wait, signal, observe, { ...prior, frame: baseline });
           sampled = result.capture;
           state = result.data;
           // A delayed change can supersede the worker's immediate hint. A
@@ -361,7 +401,7 @@ export async function perform(
         const capture = sampled ?? await observe.capture();
         result = { data: { ...data, ...capture.data }, png: capture.png };
       }
-      return receipt(args.verifyChange && baseline ? verified(baseline, result, args) : result, input);
+      return receipt(args.verifyChange && baseline ? verified(baseline, result, comparison) : result, input);
     } catch (error) {
       signal.throwIfAborted();
       throw new Error(`Action completed but capture failed. Observe before retrying: ${error instanceof Error ? error.message : error}`);
@@ -403,7 +443,7 @@ export async function perform(
       guard = geometry(list, { window: args.window }).win!;
       if (!list.keyboard || !list.focusAvailable) throw new Error("Keyboard or focus unavailable. " + list.notes.join(" "));
       if (requireNative && !list.nativeText) throw new Error("Native insertion or verification is unavailable for this request");
-      checkObservation(list);
+      await checkObservation(list);
       await beforeInput?.(list);
       signal.throwIfAborted();
       d = desktopResult(target, "focus", await target.invoke({ action: "prepareKeyboard", guard,
@@ -422,7 +462,7 @@ export async function perform(
     if (clipboardKey) {
       if (d.portal || !f.window) throw new Error("Clipboard operations are unavailable on Wayland");
       if (!guard) {
-        checkObservation(shot?.window && shot.window !== f.window.id ? await desktop(target, "windows", signal) : d);
+        await checkObservation(shot?.window && shot.window !== f.window.id ? await desktop(target, "windows", signal) : d);
         await beforeInput?.(d);
       }
       signal.throwIfAborted();
@@ -444,7 +484,7 @@ export async function perform(
     const parts = !text ? [{ action, chord: key }] : method === "paste" ? [{ action: "clipboard", operation: "paste", text }]
       : direct ? [{ action: "insert", text, verifyText: args.verifyText }] : keys ?? planKeys(text);
     if (!guard) {
-      checkObservation(shot?.window && shot.window !== f.window?.id ? await desktop(target, "windows", signal) : d);
+      await checkObservation(shot?.window && shot.window !== f.window?.id ? await desktop(target, "windows", signal) : d);
       await beforeInput?.(d);
     }
     let result;
@@ -477,11 +517,13 @@ export async function perform(
     if (action === "status") return { data: { ...d, capabilities: capabilities(d, target, session.access) } };
     throw new Error("Wayland portal stopped: no active sharing session");
   }
+  if (action === "screenshot") return screenshot(d, args, signal);
   d.systemCursor = d.cursor;
   const canRestore = action === "window" && (args.operation === "restore" || args.operation === "activate");
   if (controlTarget && (!d.portal || !d.listWindows || !d.controls)) throw new Error("Wayland AT-SPI controls unavailable");
-  const { screen, win, point, capture, dimension } = geometry(canRestore ? { ...d, windows: [...(d.windows ?? []), ...(d.minimized ?? [])] } : d,
-    controlTarget ? { ...args, window: undefined } : args);
+  const anchor = pointElement || windowElement ? await resolveElement(d, args.window, args.element) : undefined;
+  const { screen, win, point, dimension } = geometry(canRestore ? { ...d, windows: [...(d.windows ?? []), ...(d.minimized ?? [])] } : d,
+    controlTarget ? { ...args, window: undefined } : args, anchor?.bounds);
   if (action === "status") return { data: { ...d, screen, capabilities: capabilities(d, target, session.access) } };
   if (action === "windows") return { data: { ...d, screen } };
   const guard = controlTarget ? { accessibleWindow: args.window } : win ? { guard: win } : {};
@@ -513,7 +555,7 @@ export async function perform(
       if (width < 1 || height < 1 || width > 32767 || height > 32767) throw new Error("Invalid window size");
       fields = { width, height };
     }
-    checkObservation(d);
+    await checkObservation(d);
     await beforeInput?.(d);
     signal.throwIfAborted();
     const result = await sendInput({ action, ...guard, operation, ...fields });
@@ -528,7 +570,7 @@ export async function perform(
     if (controlTarget && !capabilities(d, target, session.access).controlInput) throw new Error("Wayland control actions require a pointer grant.");
     if ((!win && !controlTarget) || !(d.uia && d.uiaActions || d.controls && d.controls !== "uia")) throw new Error("UI Automation input unavailable. Inspect a visible window first.");
     if (!args.element?.startsWith(`${d.controls ?? "uia"}:`)) throw new Error("Wrong element provider. Inspect again.");
-    checkObservation(d);
+    await checkObservation(d);
     await beforeInput?.(d);
     signal.throwIfAborted();
     const { element, operation } = args;
@@ -536,23 +578,16 @@ export async function perform(
     if (result?.sent !== true) throw new Error("UIA operation not confirmed. Inspect before retrying.");
     return finish({ sent: true, window: args.window, element, operation }, result);
   }
-  if (action === "screenshot") {
-    if (!d.capture) throw new Error("Capture unavailable. " + d.notes.join(" "));
-    const area = capture();
-    const png = await target.invoke({ action, ...area, ...guard, lease: session.lease }, signal);
-    validatePng(png, area);
-    return { data: { area, cursor: d.cursor, systemCursor: d.systemCursor, mapping }, png };
-  }
   if (!isInput(args)) throw new Error("Unknown computer action");
-  checkObservation(d);
+  await checkObservation(d);
   const monitors = d.monitors.map(({ x, y, width, height }) => ({ x, y, width, height }));
-  const plan = action === "sequence" ? planSequence(args, d, !!beforeInput) : undefined;
+  const plan = action === "sequence" ? await planSequence(args, d, !!beforeInput, resolveElement) : undefined;
   const steps = plan?.steps;
   if (!steps && !d.mouse) throw new Error("Mouse control unavailable. " + d.notes.join(" "));
   const start = steps ? undefined : point();
   const command = plan ? { action, steps, stepGuards: plan.stepGuards,
     autoActivate: !!hasTargets && session.windowManagement === true && plan.steps.some(s => s.action === "key" || s.action === "type" || s.action === "paste") }
-    : pointerCommand(args, d.cursor, start, !!beforeInput);
+    : pointerCommand(args, d.cursor, start, !!beforeInput, anchor);
   await beforeInput?.(d);
   signal.throwIfAborted();
   const result = await sendInput({ ...command, ...guard, monitors }).catch(error => {

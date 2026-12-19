@@ -1,8 +1,8 @@
 // Normalize native capabilities here. Geometry and action planning consume
 // the same desktop model whether the helper is local or reached over SSH.
 import type { Args } from "./computer.ts";
-import { isRect, type Monitor, type Point, type Rect } from "./coordinates.ts";
-import { featureDefaults, type Scope } from "./features.ts";
+import { geometry, isRect, type Monitor, type Point, type Rect } from "./coordinates.ts";
+import { elementCoordinates, featureDefaults, type Scope } from "./features.ts";
 import type { Target } from "./transport.ts";
 
 export interface DesktopWindow extends Rect { id: string; title: string; pid?: number; owner?: string }
@@ -114,9 +114,43 @@ export async function desktop(target: Target, action: Probe, signal: AbortSignal
   return desktopResult(target, action, await target.invoke({ action }, signal));
 }
 
+export interface Anchor { element: string; bounds: Rect }
+export type ResolveElement = (d: Desktop, window?: string, element?: string, signal?: AbortSignal) => Promise<Anchor>;
+
+// Each call gets its own snapshot. Crops and verification can keep measuring
+// the same spot even if the input toggles or removes the original control.
+export function elementResolver(target: Target, signal: AbortSignal, session: { readonly lease?: string; readonly access?: AccessState }): ResolveElement {
+  const anchors = new Map<string, { window: string; anchor: Anchor }>();
+  return async (d, window, element, poll = signal) => {
+    if (d.portal) throw new Error("Wayland controls have no screen coordinates");
+    if (!window || !element || !/^(uia|ax|atspi):[a-f0-9]{24}$/.test(element)) {
+      throw new Error("element.* requires window and a native element from inspect or find");
+    }
+    if (!capabilities(d, target, session.access).controls) throw new Error("Accessibility controls unavailable or disabled");
+    if (!element.startsWith(`${d.controls ?? "uia"}:`)) throw new Error("Wrong element provider. Inspect again.");
+    const cached = anchors.get(element);
+    if (cached) {
+      if (cached.window !== window) throw new Error("Element belongs to a different window. Inspect again.");
+      return cached.anchor;
+    }
+    const guard = geometry(d, { window }).win!;
+    const bounds: Rect = decode(await target.invoke({ action: "elementBounds", guard, element, lease: session.lease }, poll));
+    poll.throwIfAborted();
+    if (!isRect(bounds)) throw new Error("Invalid control bounds. Inspect again.");
+    const x = bounds.x + Math.floor(bounds.width / 2), y = bounds.y + Math.floor(bounds.height / 2);
+    if (x < guard.x || x >= guard.x + guard.width || y < guard.y || y >= guard.y + guard.height) {
+      throw new Error("Control outside window. Inspect again.");
+    }
+    const anchor = { element, bounds };
+    anchors.set(element, { window, anchor });
+    return anchor;
+  };
+}
+
 // Reject unsupported requests before opening the chooser. A preflight error
 // is not a denial or revocation of a sharing session.
 export function waylandDevices(args: Args, selected: Scope, control: boolean) {
+  if (elementCoordinates(args)) throw new Error("Wayland controls have no screen coordinates. Use shared-monitor pixels.");
   const wait = args.waitFor?.event ?? args.condition;
   const windowWait = wait && !["focusChanged", "changed", "stable"].includes(wait);
   const target = ["inspect", "find", "control"].includes(args.action);

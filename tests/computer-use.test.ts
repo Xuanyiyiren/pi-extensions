@@ -289,6 +289,8 @@ w.show_all(); entry.grab_focus(); Gtk.main()
   assert.equal((await run({ action: "clipboard", operation: "read" })).text, "session clipboard 😀");
   const box = await find("Preview");
   assert.deepEqual(box.operations, ["toggle"]);
+  const crop = { x: "element.left", y: "element.top", width: "element.width", height: "element.height" };
+  assert.deepEqual((await run({ action: "screenshot", window, element: box.element, ...crop })).area, box.bounds);
   const toggle = { action: "control", operation: "toggle", element: box.element, window } as const;
   const state = { name: "Preview", toggle: "On" } as const;
   const toggled = await run({ ...toggle, waitFor: { event: "controlState", control: state } });
@@ -297,6 +299,13 @@ w.show_all(); entry.grab_focus(); Gtk.main()
   assert.ok((await run({ action: "waitUntil", condition: "controlState", window, control: state })).matched);
   await observe(async () => (await find("Preview")).toggle === "On");
   await assert.rejects(run(toggle), /Stale|changed/);
+  const point = { action: "click", x: "element.centerX", y: "element.centerY", mode: "instant" } as const;
+  await assert.rejects(run({ ...point, window, element: box.element }), /Stale|changed/);
+  // The first press alters the control identity. A second preplanned press
+  // must be stopped on the target even though the window has not moved.
+  await assert.rejects(run({ action: "sequence", window, element: (await find("Preview")).element,
+    steps: [point, { action: "wait", ms: 150 }, point] }), /Step 3: .*Stale|Step 3: .*changed/);
+  assert.equal((await find("Preview")).toggle, "Off");
   await run({ action: "control", operation: "invoke", element: (await find("Switch")).element, window });
   await observe(async () => (await run({ action: "focus" })).focusId !== focus.focusId);
   await assert.rejects(run({ action: "type", text: "rejected", method: "native" }), /non-password|protected/);
@@ -1109,6 +1118,9 @@ test("Wayland: passive status, CDP reads and unsupported targets never prompt; o
   assert.equal(status.screen, undefined);
   await assert.rejects(h.command("preview"), /system sharing indicator/);
   await assert.rejects(h.run({ action: "screenshot", window: "123" }), /Wayland window IDs/);
+  await assert.rejects(h.run({ action: "click", window: wlEditor.id, element: wlToggle,
+    x: "element.centerX", y: "element.centerY" }), /no screen coordinates/);
+  await assert.rejects(h.run({ action: "wait", ms: 0, captureAfter: { x: "element.x", y: 1, width: 2, height: 3 } }), /no screen coordinates/);
   await h.run({ action: "browser", operation: "tabs" });
   assert.equal(h.fixture.starts, 0);
   assert.equal(h.notices.length, 0);
@@ -1154,7 +1166,7 @@ test("Wayland: passive status, CDP reads and unsupported targets never prompt; o
   assert.deepEqual(h.requests.at(-1).steps.map((s: any) => s.action), ["mousedown", "move", "mouseup"]);
   assert.equal(h.fixture.starts, 1);
   await h.end();
-  assert.equal(h.fixture.closes, 2); // Unsupported request and the shared worker.
+  assert.equal(h.fixture.closes, 4); // Three unsupported requests and the shared worker.
 });
 
 test("Wayland: unsupported waits never prompt or dispatch, a pixel timeout preserves sharing", async t => {
@@ -1429,6 +1441,14 @@ test("disabled features cover nested steps, crops, control waits and browser dep
     assert.throws(() => authorize({ action: "clipboard", operation }, withGrants(scope, ["+clipboardWrite", "+clipboardRead"])), /keyboard/);
   }
   assert.throws(() => authorize({ action: "clipboard", operation: "paste" }, featureDefaults({ clipboardRead: true })), /paste/);
+  const withoutControls = featureDefaults({ controls: false });
+  const element = "ax:" + "e".repeat(24);
+  const crop = { window: "123", element, x: "element.x", y: "element.y", width: "element.width", height: "element.height" };
+  for (const args of [
+    { action: "screenshot", ...crop }, { action: "wait", ms: 10, captureAfter: crop },
+    { action: "sequence", steps: [{ action: "drag", element, window: "123", x: 10, y: 10, toX: "element.left", toY: 10 }] },
+    { action: "click", x: 1, y: 2, captureAfter: true, verifyChange: true, verifyRegions: [{ x: "element.x", y: 0, width: 5, height: 5 }] },
+  ] satisfies Args[]) assert.throws(() => authorize(args, withoutControls), /controls/);
   const browser = withGrants(scope, ["+browserRead"]);
   assert.throws(() => authorize({ action: "browser", operation: "click" }, browser), /pointer/);
   assert.throws(() => authorize({ action: "browser", operation: "type" }, browser), /keyboard/);
@@ -1570,6 +1590,87 @@ test("find and control use exact provider-bound references and never fall back t
     await assert.rejects(perform(target, { ...args, element: (provider === "ax" ? "uia:" : "ax:") + "b".repeat(24) }, t.signal), /provider/);
     assert.deepEqual(calls, ["windows", "inspect", "windows", "uia", "windows"]);
   }
+});
+
+test("element coordinates share one fresh native lookup per call across pointer, capture and verification", async t => {
+  const h = harness();
+  t.after(h.shutdown);
+  for (const provider of ["uia", "ax", "atspi"]) {
+    const window = "123", element = `${provider}:${"a".repeat(24)}`;
+    const bounds = { x: -320, y: 110, width: 81, height: 25 };
+    const crop = { x: "element.left", y: "element.top", width: "element.width", height: "element.height" };
+    const requests: any[] = [];
+    const target: Target = { label: "fixture", remote: true, async invoke(req: any) {
+      requests.push(req);
+      const json = (data: object) => Buffer.from(JSON.stringify(data));
+      if (req.action === "windows") return json({ ...desktop, controls: provider, uia: provider === "uia" });
+      assert.equal(req.guard.id, window);
+      if (req.action === "elementBounds") {
+        assert.equal(req.element, element);
+        return json(bounds);
+      }
+      if (req.action === "screenshot") {
+        const png = new PNG({ width: req.width, height: req.height });
+        png.data.fill(requests.some(r => r.action === "click") ? 255 : 0);
+        return PNG.sync.write(png);
+      }
+      assert.equal(req.action, "click");
+      assert.deepEqual(req.anchor, { element, bounds });
+      assert.deepEqual([req.x, req.y], [-219, 122]);
+      return json({ cursor: { x: req.x, y: req.y } });
+    } };
+    const run = async (args: Args) => (await perform(target, validateToolArguments(h.tool,
+      { name: "computer", id: "anchor", arguments: args }), t.signal)).data as any;
+    const click = await run({ action: "click", window, element, x: "element.right + 20", y: "element.centerY",
+      captureAfter: crop, verifyRegions: [{ ...crop, width: "element.width / 2" }], verifyChange: true, settleMs: 0 });
+    assert.deepEqual(click.area, bounds);
+    assert.equal(click.regions[0].changedPixels, 41 * 25);
+    assert.equal(click.verification, "matched");
+    assert.equal(requests.filter(r => r.action === "elementBounds").length, 1);
+    bounds.x += 30;
+    const observed = await run({ action: "wait", ms: 0, captureAfter: { window, element, ...crop } });
+    assert.deepEqual(observed.area, bounds);
+    assert.equal(requests.filter(r => r.action === "elementBounds").length, 2);
+  }
+});
+
+test("element steps bind both drag endpoints and fail stale, foreign or missing coordinates before dispatch", async t => {
+  const window = "123", element = "uia:" + "b".repeat(24), other = "uia:" + "c".repeat(24);
+  const bounds = { x: -300, y: 110, width: 100, height: 20 };
+  const requests: any[] = [];
+  const target: Target = { label: "fixture", remote: false, async invoke(req: any) {
+    requests.push(req);
+    const json = (data: object) => Buffer.from(JSON.stringify(data));
+    if (req.action === "windows" || req.action === "status") return json({ ...desktop, windows: [desktop.windows![0], { ...desktop.windows![0], id: "456" }] });
+    if (req.action === "elementBounds") {
+      if (req.element === other && req.guard.id === "456") return json({ ...bounds, x: 10 });
+      if (req.element !== element || req.guard.id !== window) throw new Error("Stale control");
+      return json(bounds);
+    }
+    return json({ completed: req.steps?.length, cursor: desktop.cursor });
+  } };
+  const run = (args: Args) => perform(target, args, t.signal);
+  const click = { action: "click", x: "element.centerX", y: "element.bottom - 1" } as const;
+  await assert.rejects(run({ ...click, window }), /window and a native element/);
+  await assert.rejects(run({ ...click, element }), /window and a native element/);
+  await assert.rejects(run({ ...click, window, element: element.replace("uia", "ax") }), /provider/);
+  await assert.rejects(run({ ...click, window, element: element.replace("uia", "dom") }), /browser element/);
+  await assert.rejects(run({ ...click, window, element, x: 5, y: 110 }), /element\.\*/);
+  await assert.rejects(run({ action: "sequence", window, element, steps: [click, { ...click, element: other }] }), /Step 2: Stale/);
+  await assert.rejects(run({ action: "sequence", window, element, steps: [click, { ...click, window: "456" }] }), /Step 2: .*different window/);
+  bounds.x = 500;
+  await assert.rejects(run({ ...click, window, element }), /outside window/);
+  assert.ok(requests.every(r => ["status", "windows", "elementBounds"].includes(r.action)));
+  bounds.x = -300;
+  await run({ action: "sequence", window, element, steps: [
+    { action: "drag", x: -350, y: 150, toX: "element.right - 1", toY: "element.y" },
+    { action: "move", x: "element.left", y: "cursor.y + 1" }, { ...click, window: "456", element: other },
+  ] });
+  const { steps, stepGuards } = requests.at(-1);
+  assert.deepEqual(steps.map((s: any) => [s.x, s.y, s.anchor?.element]), [
+    [-350, 150, element], [-201, 110, undefined], [undefined, undefined, undefined], [-300, 111, undefined], [60, 129, other],
+  ]);
+  assert.equal(stepGuards.at(-1).id, "456");
 });
 
 test("Windows find normalizes short UIA roles and keeps virtualized misses distinct from absence", async t => {
@@ -1903,31 +2004,31 @@ test("sequence accepts window, screen and monitor expressions through the tool s
   assert.equal(requests.at(-1).guard, undefined, "a monitor-only crop must not acquire a window guard");
 });
 
-test("Windows receiver checks use the input plan and observed frame, not an application identity", () => {
+test("Windows receiver checks use the input plan and observed frame, not an application identity", async () => {
   const frame = { ...desktop.windows![0], pid: 42, title: "Untitled - Workspace" };
   const second = { ...frame, id: "456", pid: 77, title: "Draft - 文档" };
   const d = { ...desktop, windowsSessionId: 7, windows: [frame, second] };
   const key = (key: string) => ({ action: "key" as const, key });
   const wait = { action: "wait" as const, ms: 80 };
   const type = { action: "type" as const, text: "sample" };
-  const plan = (steps: Args["steps"], view: Desktop = d, window = frame.id) =>
-    planSequence({ action: "sequence", window, steps }, view, false).steps.map((s: any) => s.pinTitle);
+  const plan = async (steps: Args["steps"], view: Desktop = d, window = frame.id) =>
+    (await planSequence({ action: "sequence", window, steps }, view, false)).steps.map((s: any) => s.pinTitle);
   for (const edit of [type, { ...type, method: "paste" as const }, key("Control+V")]) {
-    const result = plan([key("Ctrl+A"), wait, edit, wait, key("Ctrl+A"), key("Ctrl+C")]);
+    const result = await plan([key("Ctrl+A"), wait, edit, wait, key("Ctrl+A"), key("Ctrl+C")]);
     assert.deepEqual(result[2], { prefix: "*", suffix: " - Workspace" });
     assert.equal(result.filter(Boolean).length, 1);
-    assert.deepEqual(plan([edit, key("Home")], d, second.id)[0], { prefix: "*", suffix: " - 文档" });
-    assert.ok(!plan([edit, { ...key("Home"), window: second.id }]).some(Boolean));
-    assert.ok(!plan([edit, { action: "click", x: 5, y: 150 }, key("Home")]).some(Boolean));
-    assert.ok(!plan([edit, key("Home")], { ...d, windowsSessionId: undefined }).some(Boolean));
-    assert.ok(!plan([edit, key("Home")], { ...d, windows: [{ ...frame, owner: second.id }] }).some(Boolean));
+    assert.deepEqual((await plan([edit, key("Home")], d, second.id))[0], { prefix: "*", suffix: " - 文档" });
+    assert.ok(!(await plan([edit, { ...key("Home"), window: second.id }])).some(Boolean));
+    assert.ok(!(await plan([edit, { action: "click", x: 5, y: 150 }, key("Home")])).some(Boolean));
+    assert.ok(!(await plan([edit, key("Home")], { ...d, windowsSessionId: undefined })).some(Boolean));
+    assert.ok(!(await plan([edit, key("Home")], { ...d, windows: [{ ...frame, owner: second.id }] })).some(Boolean));
   }
-  assert.ok(!plan([key("Return"), wait, key("Home")]).some(Boolean));
+  assert.ok(!(await plan([key("Return"), wait, key("Home")])).some(Boolean));
   // Plain Enter gets the same timing budget as any other key.
-  assert.doesNotThrow(() => plan(Array.from({ length: 100 }, () => key("Enter"))));
-  assert.ok(!plan([key("Shift+Enter"), key("Home")]).some(Boolean));
-  assert.ok(!plan([key("F7"), key("End")]).some(Boolean));
-  assert.throws(() => plan([{ ...type, pinTitle: { prefix: "*", suffix: "!" } } as any]), /Unexpected type field/);
+  await plan(Array.from({ length: 100 }, () => key("Enter")));
+  assert.ok(!(await plan([key("Shift+Enter"), key("Home")])).some(Boolean));
+  assert.ok(!(await plan([key("F7"), key("End")])).some(Boolean));
+  await assert.rejects(plan([{ ...type, pinTitle: { prefix: "*", suffix: "!" } } as any]), /Unexpected type field/);
 });
 
 test("literal input stays pinned across all parts and refuses an unverified text receiver", async t => {
@@ -2683,6 +2784,58 @@ test("batch checks validate all rectangles before input and reject isolated endp
   assert.equal((await run({ minChangedWidth: 4 })).changed, false);
   assert.equal(inputs.length, 3);
   assert.equal(replies.length, 0);
+});
+
+test("verifyRegions binds expressions before input without adding a window guard to an absolute crop", async t => {
+  const h = harness();
+  t.after(h.shutdown);
+  const { target, area, inputs, replies, makePng } = pixelFixture();
+  const remote = { ...target, async invoke(req: any) {
+    if (req.action === "windows") return Buffer.from(JSON.stringify(desktop));
+    if (req.action === "screenshot") assert.equal(req.guard, undefined);
+    return target.invoke(req);
+  } };
+  const args: Args = { action: "sequence", monitor: "left", steps: [{ action: "click", window: "123", x: -378, y: 111 }],
+    captureAfter: { ...area, x: -380, y: 110 }, verifyChange: true, waitFor: { event: "changed", timeoutMs: 1500 } };
+  const first = { x: "window.left + 22", y: "window.top + 11", width: "monitor.width / 1280", height: "window.height / 300" };
+  const second = { x: "monitor.right - 376", y: 113, width: 1, height: "screen.height / 1380" };
+  const checked = (verifyRegions: object[]) => validateToolArguments(h.tool, { name: "computer", id: "regions", arguments: { ...args, verifyRegions } });
+  assert.throws(() => checked([{ x: 1, y: 2, width: 1 }]));
+  assert.throws(() => checked([{ ...first, height: "1+".repeat(64) + "1" }]));
+  assert.throws(() => checked([{ ...first, minChangedWidth: "1+2" }]));
+  const run = (regions: object[]) => perform(remote, checked(regions), t.signal);
+  await assert.rejects(run([first, { ...second, x: "1 / 0" }]), /verifyRegions\[1\]\.x/);
+  await assert.rejects(run([{ ...first, x: "window.left" }]), /inside captureAfter/);
+  // Pi can coerce 0 to "0" in an integer/string union. Check the resolved size.
+  await assert.rejects(run([{ ...first, width: 0 }]), /inside captureAfter/);
+  await assert.rejects(run([{ ...first, height: "1 - 1" }]), /inside captureAfter/);
+  await assert.rejects(run([{ ...first, minChangedWidth: 2 }]), /minChangedWidth/);
+  assert.deepEqual(inputs, []);
+  replies.push(makePng(), makePng(9));
+  const info = (await run([first, second])).data as any;
+  assert.equal(info.verification, "matched");
+  assert.deepEqual(info.waitFor.regions, info.regions);
+  assert.deepEqual(info.regions.map((r: any) => r.changeBounds), [
+    { x: -378, y: 111, width: 1, height: 1 }, { x: -376, y: 113, width: 1, height: 1 },
+  ]);
+  assert.deepEqual(inputs, ["sequence"]);
+});
+
+test("waitUntil fixes verifyRegions to the first sample even if the cursor moves", async t => {
+  const { target, area, inputs, replies, makePng } = pixelFixture();
+  let samples = 0;
+  const moving = { ...target, async invoke(req: any) {
+    if (req.action === "windows") return Buffer.from(JSON.stringify({ ...desktop, cursor: { x: -378 + samples++, y: 111 } }));
+    return target.invoke(req);
+  } };
+  replies.push(makePng(), makePng(9));
+  const result = await perform(moving, { action: "waitUntil", condition: "changed", intervalMs: 50, timeoutMs: 1500,
+    captureAfter: { ...area, window: "123", x: "window.left + 20", y: 110 },
+    verifyRegions: [{ x: "cursor.x", y: "window.top + 11", width: 1, height: 1 }] }, t.signal);
+  assert.equal((result.data as any).matched, true);
+  assert.deepEqual((result.data as any).regions[0].changeBounds, { x: -378, y: 111, width: 1, height: 1 });
+  assert.equal(samples, 2);
+  assert.deepEqual(inputs, []);
 });
 
 test("visual waits use a fixed baseline, reset quiet time on change and return only the last sample", async t => {
@@ -4103,6 +4256,9 @@ $form.Add_ContentRendered({ $form.Title = '${title}' })
   const box = (await inspect())("preview");
   assert.equal(box.toggle, "Off");
   assert.ok(box.operations.includes("toggle"));
+  const shot = await run({ action: "screenshot", element: box.element, x: "element.x", y: "element.y",
+    width: "element.width", height: "element.height" });
+  assert.deepEqual(shot.area, box.bounds);
   const toggle = { action: "uia", window, operation: "toggle", element: box.element } as const;
   const state = (value: "On" | "Off") => ({ event: "controlState", control: { automationId: "preview", toggle: value } } as const);
   await assert.rejects(run({ ...toggle, waitFor: state("Off") }), /already met before input/);

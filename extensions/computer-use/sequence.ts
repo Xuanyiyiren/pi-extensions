@@ -1,6 +1,6 @@
 import type { Args } from "./computer.ts";
-import { geometry, travel, type Point } from "./coordinates.ts";
-import type { Desktop, DesktopWindow } from "./desktop.ts";
+import { geometry, references, travel, type Point } from "./coordinates.ts";
+import type { Anchor, Desktop, DesktopWindow, ResolveElement } from "./desktop.ts";
 import { chord, literal, pointerModifiers, typing } from "./keyboard.ts";
 
 type Step = NonNullable<Args["steps"]>[number];
@@ -26,7 +26,7 @@ export function schedule(fractions: number[], durationMs?: number) {
   return { samples, endUs, minDistance: timed ? 0 : 8 };
 }
 
-export function pointerCommand(step: Step | Args, from: Point | undefined, to: Point | undefined, animated: boolean) {
+export function pointerCommand(step: Step | Args, from: Point | undefined, to: Point | undefined, animated: boolean, anchor?: Anchor) {
   const { action, button, count, mode, delta } = step;
   if (action === "scroll" && !delta) throw new Error("Use a nonzero scroll delta");
   const custom = timing(step);
@@ -38,13 +38,14 @@ export function pointerCommand(step: Step | Args, from: Point | undefined, to: P
   const durationMs = custom ? step.durationMs ?? Math.round(((fractions?.length ?? 0) + 1) * 1000 / 60) : undefined;
   return {
     action: nativeAction, ...to, holdMs: step.holdMs, button: button ?? "left",
+    ...(anchor && action !== "move" && { anchor }),
     motion: fractions && { ...schedule(fractions, durationMs), ...(step.trajectory && { trajectory: step.trajectory }) },
     count: action === "doubleclick" ? 2 : count ?? 1, delta, modifiers: pointerModifiers(step.modifiers),
   };
 }
 
 const movement = ["mode", "durationMs", "moveSteps", "easing", "trajectory"];
-const pointFields = ["x", "y", "window", "monitor", ...movement];
+const pointFields = ["x", "y", "window", "monitor", "element", ...movement];
 const fields: Record<Step["action"], string[]> = {
   drag: [...pointFields, "button", "toX", "toY", "modifiers"],
   mousedown: [...pointFields, "button", "modifiers"],
@@ -111,16 +112,16 @@ export function sequenceFailure(error: unknown, total: number, source?: number[]
 
 // Validate the complete gesture before dispatching anything. Never leave a
 // button held between tool calls, where the next call might not arrive.
-export function planSequence(args: Args, d: Desktop, animated: boolean) {
-  try { return buildSequence(args, d, animated); }
+export async function planSequence(args: Args, d: Desktop, animated: boolean, resolve?: ResolveElement) {
+  try { return await buildSequence(args, d, animated, resolve); }
   catch (error) { throw sequenceFailure(error, args.steps?.length ?? 0); }
 }
 
-function buildSequence(args: Args, d: Desktop, animated: boolean) {
+async function buildSequence(args: Args, d: Desktop, animated: boolean, resolve?: ResolveElement) {
   if (!args.steps?.length || args.steps.length > 128) throw new Error("Use 1–128 sequence steps");
   timing(args);
   for (const key of Object.keys(args)) {
-    if (!["action", "steps", ...movement, "window", "monitor", "waitFor", "captureAfter", "settleMs", "path", "verifyChange", "diffOnly", "minChangedPixels", "minChangedWidth", "minChangedHeight", "verifyRegions", "tolerance"].includes(key)) throw new Error("Unexpected sequence field: " + key);
+    if (!["action", "steps", ...movement, "window", "monitor", "element", "waitFor", "captureAfter", "settleMs", "path", "verifyChange", "diffOnly", "minChangedPixels", "minChangedWidth", "minChangedHeight", "verifyRegions", "tolerance"].includes(key)) throw new Error("Unexpected sequence field: " + key);
   }
   let cursor = d.cursor;
   let held: Step["button"];
@@ -138,6 +139,7 @@ function buildSequence(args: Args, d: Desktop, animated: boolean) {
     if (!Object.hasOwn(fields, action)) throw new Error(prefix + "Unknown sequence action");
     const extra = Object.keys(step).find(k => k !== "action" && !fields[action].includes(k));
     if (extra) throw new Error(prefix + "Unexpected " + action + " field: " + extra);
+    if (step.element && !references(step, "element")) throw new Error(prefix + "Use element with element.* coordinates");
     source.push(index + 1);
     if (action !== "drag") return [step];
     if ([x, y, toX, toY].includes(undefined)) throw new Error(prefix + "drag needs x,y,toX,toY");
@@ -153,7 +155,7 @@ function buildSequence(args: Args, d: Desktop, animated: boolean) {
     const step = expanded[i];
     return (step?.window ?? defaultWindow) === window ? step : undefined;
   };
-  const result = expanded.map((step, index) => {
+  const plan = async (step: Step, index: number) => {
     try {
       const { action, x, y, mode, button, delta, ms, focusId } = step;
       if (held && !["move", "wait", "mouseup"].includes(action)) throw new Error("Release the held button with mouseup first");
@@ -166,7 +168,12 @@ function buildSequence(args: Args, d: Desktop, animated: boolean) {
       const window = step.window ?? (held ? heldWindow : defaultWindow);
       if (held && window !== heldWindow) throw new Error("Cannot change windows while a button is held");
       if (multi && !window) throw new Error("Specify a window for each input step or set a sequence default");
-      const context = geometry({ ...d, cursor }, { x, y, window, monitor: step.monitor ?? args.monitor });
+      // Both ends of a drag use the original reference. Even a reference used
+      // only by the endpoint must be checked before the initial press.
+      const original = args.steps![source[index] - 1];
+      const anchor = action !== "mouseup" && references(original, "element")
+        ? await resolve?.(d, window, original.element ?? args.element) : undefined;
+      const context = geometry({ ...d, cursor }, { x, y, window, monitor: step.monitor ?? args.monitor }, anchor?.bounds);
       stepGuards.push(window === defaultWindow ? null : context.win!);
       if (action === "key" || action === "type") {
         if (!d.keyboard || !d.focusAvailable) throw new Error("Keyboard or focus unavailable. " + d.notes.join(" "));
@@ -207,7 +214,7 @@ function buildSequence(args: Args, d: Desktop, animated: boolean) {
         durationMs: step.durationMs ?? (inherit ? args.durationMs : undefined),
         moveSteps: step.moveSteps ?? (inherit ? args.moveSteps : undefined),
         easing: step.easing ?? (inherit ? args.easing : undefined),
-      }, cursor, point, animated || !!held);
+      }, cursor, point, animated || !!held, anchor);
       if (action === "mousedown") {
         held = command.button;
         heldWindow = window;
@@ -220,7 +227,9 @@ function buildSequence(args: Args, d: Desktop, animated: boolean) {
     } catch (error) {
       throw new Error("Step " + source[index] + ": " + (error instanceof Error ? error.message : String(error)));
     }
-  });
+  };
+  const result = [];
+  for (const [i, step] of expanded.entries()) result.push(await plan(step, i));
   if (held) throw new Error("End the sequence with a matching mouseup");
   // Leave time for the helper to start and release input before its 25 s timeout.
   if (duration > 18_000) throw new Error("Sequence too long. Shorten waits or split it between gestures.");

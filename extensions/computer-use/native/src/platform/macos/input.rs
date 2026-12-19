@@ -269,6 +269,9 @@ impl Gesture<'_> {
         if self.held.is_some() {
             return Ok(());
         }
+        if let Some(anchor) = &p.anchor {
+            anchor.check(self.guard, |w, id| focus::element_bounds(self.d, w, id))?;
+        }
         self.check(point)?;
         if matches!(step, Step::Move(_)) {
             return Ok(());

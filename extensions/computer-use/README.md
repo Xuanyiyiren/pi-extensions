@@ -7,7 +7,8 @@ Let Pi operate your desktop and show you what changed.
 > Draw three lines on the blank canvas, check each stroke, and show me only the changed area.
 
 - Watch the animated pointer while Pi clicks, drags and types. Pi can choose curved travel or precise straight segments, including continuous polylines.
-- Capture a window or region and compare before-and-after screenshots. `status.capabilities` shows what the current session can use. Attach `waitFor` to one input to check a transition, or use read-only `waitUntil` to check state. Confirm `matched`; a timeout never replays input.
+- Capture a window or region and compare before-and-after screenshots. `verifyRegions` accepts expressions like `window.left + 20` to check specific parts of the image. `status.capabilities` shows what the current session can use. Attach `waitFor` to one input to check a transition, or use read-only `waitUntil` to check state. Confirm `matched`; a timeout never replays input.
+- Use `element.centerX`, `element.bottom + 10` and other [control coordinates](https://github.com/99percentpeople/pi-extensions/blob/master/extensions/computer-use/REFERENCE.md#native-control-coordinates) for pointer input, captures and verification with a native control reference and its window (Windows, macOS and X11).
 - Target different windows in one sequence, including owned Windows panels. Pointer presses check the actual hit; keyboard steps can activate the named window.
 - Focus the editor before typing. One `type` targets one field and never transfers remaining characters to another receiver. If focus changes, inspect what arrived before continuing.
 - Manage windows and operate inspected UIA, AX or AT-SPI controls without bringing the window to the front. On Windows, `Button` and `ControlType.Button` match the same role. A search marked `scanIncomplete` cannot establish that an item is missing.

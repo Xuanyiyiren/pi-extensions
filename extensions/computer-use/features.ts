@@ -1,5 +1,6 @@
 import type { Args } from "./computer.ts";
 import { isBrowserRead } from "./browser.ts";
+import { references } from "./coordinates.ts";
 
 // These are capabilities of this tool, not an OS sandbox. Never accept a
 // grant from a model argument, desktop response or stored conversation.
@@ -37,6 +38,14 @@ export function withGrants(defaults: Scope, args: string[]): Scope {
   return Object.freeze(scope);
 }
 
+export function elementCoordinates(args: Args) {
+  const crop = typeof args.captureAfter === "object" ? args.captureAfter : undefined;
+  return (args.element !== undefined && !["browser", "control", "uia"].includes(args.action)) || references(args, "element")
+    || crop?.element !== undefined || (crop && references(crop, "element"))
+    || args.steps?.some(s => s.element !== undefined || references(s, "element"))
+    || args.verifyRegions?.some(r => references(r, "element"));
+}
+
 export function authorize(args: Args, scope: Scope) {
   const need = (id: Feature) => {
     if (!scope[id]) throw new Error(`Computer feature ${id} is disabled for this session.`);
@@ -57,7 +66,7 @@ export function authorize(args: Args, scope: Scope) {
       if (args.operation === "click") need("pointer");
     }
   }
-  if (["inspect", "find", "uia", "control"].includes(args.action)
+  if (["inspect", "find", "uia", "control"].includes(args.action) || elementCoordinates(args)
     || args.condition?.startsWith("control") || args.waitFor?.event.startsWith("control")) need("controls");
   for (const step of args.action === "sequence" ? args.steps ?? [] : [args]) {
     if (step.action === "type" || step.action === "key" || step.modifiers?.length) need("keyboard");

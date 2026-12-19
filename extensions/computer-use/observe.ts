@@ -20,19 +20,20 @@ function bounded(value: number, min: number, max: number, name: string) {
 }
 
 type Thresholds = Pick<Args, "minChangedPixels" | "minChangedWidth" | "minChangedHeight">;
+export type Comparison = Thresholds & Pick<Args, "tolerance" | "diffOnly"> & { verifyRegions?: (Rect & Thresholds)[] };
+
 function checkThresholds(area: Rect, thresholds: Thresholds) {
   bounded(thresholds.minChangedPixels ?? 1, 1, area.width * area.height, "minChangedPixels");
   bounded(thresholds.minChangedWidth ?? 1, 1, area.width, "minChangedWidth");
   bounded(thresholds.minChangedHeight ?? 1, 1, area.height, "minChangedHeight");
 }
 
-export function checkComparison(area: Rect, args: Args) {
+export function checkComparison(area: Rect, args: Comparison) {
   // Decoding holds two RGBA frames plus scratch storage. Prefer small crops.
   const size = area.width * area.height;
   if (size > 9_000_000) throw new Error("Pixel comparison is limited to 9 MP. Use a smaller captureAfter region.");
   checkThresholds(area, args);
   if (args.verifyRegions !== undefined) {
-    if (!Array.isArray(args.verifyRegions) || !args.verifyRegions.length || args.verifyRegions.length > 16) throw new Error("Use 1–16 verifyRegions");
     let budget = 9_000_000;
     for (const region of args.verifyRegions) {
       if (!region || ![region.x, region.y, region.width, region.height].every(Number.isSafeInteger) || region.width < 1 || region.height < 1 ||
@@ -47,7 +48,7 @@ export function checkComparison(area: Rect, args: Args) {
   bounded(args.tolerance ?? 0, 0, 254, "tolerance");
 }
 
-export function frame(result: Result, args: Args): Frame {
+export function frame(result: Result, args: Comparison): Frame {
   const { area } = result.data as { area: Rect };
   checkComparison(area, args);
   const png = result.png!;
@@ -65,7 +66,7 @@ export function frame(result: Result, args: Args): Frame {
 
 // Compare decoded RGB, not file bytes: ancillary chunks, palettes and PNG
 // compression can vary even when every visible pixel is identical.
-function compare(before: Frame, after: Frame, args: Args) {
+function compare(before: Frame, after: Frame, args: Comparison) {
   const { x, y, width, height } = before.area;
   const area = after.area;
   if (x !== area.x || y !== area.y || width !== area.width || height !== area.height) {
@@ -97,7 +98,7 @@ function compare(before: Frame, after: Frame, args: Args) {
   return { ...full, regions, changed: full.changed && regions.every(r => r.changed) };
 }
 
-export function verified(before: Frame, result: Result, args: Args): Result {
+export function verified(before: Frame, result: Result, args: Comparison): Result {
   const after = frame(result, args);
   const diff = compare(before, after, args);
   const data = { ...result.data, ...diff };
@@ -299,7 +300,7 @@ export async function beforeWait(spec: EventWait, observe: Observation): Promise
   return {};
 }
 
-export async function pollWait(args: Args, spec: EventWait, signal: AbortSignal, observe: Observation, prior: Prior = {}) {
+export async function pollWait(args: Comparison, spec: EventWait, signal: AbortSignal, observe: Observation, prior: Prior = {}) {
   const { condition, timeoutMs, intervalMs } = spec;
   const start = performance.now();
   const elapsed = () => performance.now() - start;
@@ -313,12 +314,12 @@ export async function pollWait(args: Args, spec: EventWait, signal: AbortSignal,
   // worker instead would revoke its portal grant or X11 selection.
   const deadline = observe.persistent ? undefined : AbortSignal.timeout(timeoutMs);
   const poll = deadline ? AbortSignal.any([signal, deadline]) : signal;
-  // Region assertions belong to the final before/after check. Stability
-  // requires a quiet crop, not merely one unchanged region among several.
-  const thresholds = condition === "stable" && args.verifyRegions ? { ...args, verifyRegions: undefined } : args;
   async function sample() {
     if (visual(spec)) {
       capture = await observe.capture(poll);
+      // The first capture binds region expressions. Stability still measures
+      // the entire crop; region assertions apply to the final verification.
+      const thresholds = condition === "stable" && args.verifyRegions ? { ...args, verifyRegions: undefined } : args;
       const current = frame(capture, thresholds);
       if (!baseline) {
         baseline = current;

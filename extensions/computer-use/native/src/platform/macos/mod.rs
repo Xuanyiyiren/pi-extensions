@@ -174,6 +174,11 @@ pub(super) fn execute(req: Request, cancelled: &AtomicBool, serve: bool) -> Resu
                 focus::insert(&d, text, focus_id)?;
                 json!({"sent":true,"typeMethod":"replaceSelection"})
             }
+            Action::ElementBounds { element } => json!(focus::element_bounds(
+                &d,
+                req.guard.as_ref().context("Select an AX window")?,
+                element,
+            )?),
             Action::Inspect | Action::Uia { .. } => focus::controls(&d, &req)?,
             Action::Input(_) | Action::Sequence { .. } => input::run(&d, &req)?,
         };
