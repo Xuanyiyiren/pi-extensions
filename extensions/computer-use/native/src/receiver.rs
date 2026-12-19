@@ -27,10 +27,19 @@ mod guarded {
     use anyhow::{Result, ensure};
     use serde::Deserialize;
 
-    // A provider's explicit writable/read-only state takes precedence over
-    // its control type. Do not require a separate text-reading capability.
-    pub fn text_receiver(role: &str, native: bool, writable: Option<bool>) -> bool {
-        writable.unwrap_or(native || role == "ControlType.Edit")
+    // A writable value need not be text, and a text pattern can be read-only.
+    // Outside known editors require both signals from the focused element.
+    pub fn text_receiver(
+        role: &str,
+        native: bool,
+        writable: Option<bool>,
+        has_text_pattern: bool,
+    ) -> bool {
+        match writable {
+            Some(false) => false,
+            Some(true) if has_text_pattern => true,
+            _ => native || role == "ControlType.Edit",
+        }
     }
 
     #[derive(Clone, Deserialize, PartialEq, Eq)]
@@ -354,21 +363,38 @@ mod tests {
     }
 
     #[test]
-    fn literal_text_needs_a_field_not_just_keyboard_focus() {
+    fn writable_values_alone_are_not_text_fields() {
         for role in [
+            "ControlType.Slider",
+            "ControlType.RadioButton",
             "ControlType.Window",
             "ControlType.DataItem",
             "ControlType.Pane",
             "ControlType.Document",
+            "ControlType.Custom",
         ] {
-            assert!(!text_receiver(role, false, None));
-            assert!(text_receiver(role, false, Some(true)));
-            assert!(!text_receiver(role, true, Some(false)));
+            assert!(!text_receiver(role, false, None, false));
+            assert!(!text_receiver(role, false, Some(true), false));
         }
-        assert!(!text_receiver("ControlType.Edit", true, Some(false)));
-        assert!(text_receiver("ControlType.Edit", false, None));
-        assert!(text_receiver("ControlType.Document", true, None));
-        assert!(text_receiver("ControlType.Custom", false, Some(true)));
+    }
+
+    #[test]
+    fn nonstandard_editors_need_both_text_and_writability() {
+        for role in ["ControlType.Document", "ControlType.Custom"] {
+            assert!(text_receiver(role, false, Some(true), true));
+            assert!(!text_receiver(role, false, None, true));
+            assert!(!text_receiver(role, false, Some(false), true));
+        }
+    }
+
+    #[test]
+    fn known_editors_need_no_text_pattern_but_respect_read_only() {
+        for (role, native) in [("ControlType.Edit", false), ("ControlType.Document", true)] {
+            assert!(text_receiver(role, native, None, false));
+            assert!(text_receiver(role, native, Some(true), false));
+            assert!(!text_receiver(role, native, Some(false), false));
+            assert!(!text_receiver(role, native, Some(false), true));
+        }
     }
 
     #[test]

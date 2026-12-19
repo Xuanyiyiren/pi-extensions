@@ -136,7 +136,7 @@ pub(super) fn role(id: i32) -> String {
     format!("ControlType.{name}")
 }
 
-#[derive(Serialize)]
+#[derive(PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Focus {
     pub window: Window,
@@ -147,6 +147,8 @@ pub struct Focus {
     pub handles: (HWND, HWND),
     #[serde(skip)]
     pub(super) has_runtime_id: bool,
+    #[serde(skip)]
+    has_text_pattern: bool,
 }
 
 impl Focus {
@@ -213,11 +215,7 @@ impl Focus {
     pub(super) fn recheck_document(&self) -> Result<()> {
         let current = read_details(false)?;
         ensure!(
-            current.window == self.window
-                && current.handles == self.handles
-                && current.focus_id == self.focus_id
-                && current.element == self.element
-                && !current.protected(),
+            current == *self && !current.protected(),
             "Selected tab or editor changed. Observe again."
         );
         Ok(())
@@ -232,6 +230,7 @@ impl Focus {
                     e["role"].as_str().unwrap_or_default(),
                     native,
                     e["writable"].as_bool(),
+                    self.has_text_pattern,
                 )
             })
     }
@@ -307,7 +306,7 @@ impl Desktop {
                 Ok(())
             },
             || read_details(false).ok().filter(|f| f.matches(w, transition)),
-            |a, b| a.window == b.window && a.focus_id == b.focus_id && a.handles == b.handles && a.element == b.element,
+            PartialEq::eq,
         )?
         .context(if allowed {
             "Focus changed or did not settle in the requested window. Check focus or select the new dialog."
@@ -359,6 +358,7 @@ fn read_details(metadata: bool) -> Result<Focus> {
         window.owner.as_deref().unwrap_or("-")
     );
     let mut has_runtime_id = false;
+    let mut has_text_pattern = false;
     let element = AUTOMATION.with(|uia| -> Option<Value> {
         let (uia, _) = uia.as_ref()?;
         unsafe {
@@ -381,12 +381,20 @@ fn read_details(metadata: bool) -> Result<Focus> {
                 "role": role(e.CurrentControlType().map(|id| id.0).unwrap_or(0)),
                 "enabled": e.CurrentIsEnabled().is_ok_and(|v| v.as_bool())
             });
-            // Query only the provider's read-only flag, never Value or text.
+            // Query capability flags only, never request a pattern or its contents.
             if !password
                 && info["enabled"] == true
                 && let Ok(Some(read_only)) = super::uia::boolean(&e, UIA_ValueIsReadOnlyPropertyId)
             {
                 info["writable"] = (!read_only).into();
+                if !read_only && info["role"] != "ControlType.Edit" {
+                    has_text_pattern = [
+                        UIA_IsTextPatternAvailablePropertyId,
+                        UIA_IsTextEditPatternAvailablePropertyId,
+                    ]
+                    .into_iter()
+                    .any(|id| matches!(super::uia::boolean(&e, id), Ok(Some(true))));
+                }
             }
             if !metadata {
                 return Some(info);
@@ -414,5 +422,6 @@ fn read_details(metadata: bool) -> Result<Focus> {
         element,
         handles: pair,
         has_runtime_id,
+        has_text_pattern,
     })
 }

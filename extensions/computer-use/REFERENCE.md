@@ -1040,11 +1040,11 @@ field ID across a focus change.
 - Enter uses the same focus checks as other keys. If the next step depends on
   a transition, observe it or use `waitFor` rather than assuming a fixed delay.
 - On Windows, `focus.textInput` indicates whether literal input, including
-  `method:"paste"`, is available. A control that explicitly reports itself
-  writable need not expose a text-reading pattern or a particular role. If
-  that flag is unavailable, a supported native editor or UIA Edit qualifies.
-  Disabled, password and explicitly read-only controls do not. Focus the actual
-  editor and verify the selection.
+  `method:"paste"`, is available. A supported native editor or UIA Edit qualifies.
+  Other controls must report both a writable value and UIA Text or TextEdit
+  pattern support. Only capability flags are checked, not field contents.
+  Disabled, password and explicitly read-only controls never qualify. Focus
+  the actual editor and verify the selection.
   For individual key steps, check `imeMode` from `action:"focus"`.
   This read-only Windows IME hint is `native` (native script or full-width),
   `alphanumeric`, `closed`, or `unknown`. Legacy IME reports can be incomplete;
