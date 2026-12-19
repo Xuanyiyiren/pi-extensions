@@ -15,6 +15,7 @@ export interface Target {
   remote: boolean;
   /** Negotiated with the current worker, never inferred from the OS alone. */
   readonly inlineRegion?: boolean;
+  readonly persistent?: boolean;
   readonly windowsEvents?: boolean;
   bindWindowsSession?(id: number | undefined): void;
   close?(): Promise<void>;
@@ -99,6 +100,7 @@ export function createTarget(remote?: Remote, reuse = false, options: TargetOpti
       windowsSessionId = id;
     } : undefined,
     get inlineRegion() { return !!worker && inlineRegion; },
+    get persistent() { return !!worker; },
     async close() {
       closed = true;
       await worker?.close();

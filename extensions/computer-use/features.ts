@@ -8,7 +8,7 @@ export const features = {
   pointer: ["Pointer", "Move, click, drag and scroll.", true],
   keyboard: ["Keyboard", "Type text and send shortcuts.", true],
   windowManagement: ["Manage windows", "Activate, arrange, minimize or request closure of application windows.", true],
-  controls: ["Accessibility controls", "Inspect and operate supported native application controls.", true],
+  controls: ["Accessibility controls", "Inspect and operate native controls. On Wayland this includes AT-SPI windows across the session, even on other monitors.", true],
   browserRead: ["Browser inspection", "List pages, find elements and read container text and links via a local CDP debugging port, including internal pages.", true],
   browserInput: ["Browser input", "Operate inspected elements on the foreground page. Requires browser inspection.", false],
   clipboardRead: ["Read clipboard", "Check formats, allow pasting existing contents or expose text to the model and session history.", false],

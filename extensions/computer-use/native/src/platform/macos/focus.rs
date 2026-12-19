@@ -211,7 +211,9 @@ pub(super) fn insert(d: &Desktop, text: &str, id: &str) -> Result<()> {
 pub(super) fn hint() -> Option<crate::receiver::Hint> {
     let f = read().ok()?;
     Some(crate::receiver::Hint {
-        window: f.window.id,
+        text_input: f.can_type(),
+        native_insert: f.native_insert(),
+        window: Some(f.window.id),
         focus_id: f.focus_id,
         role: f.element.map(|e| e.role),
     })

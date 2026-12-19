@@ -1,5 +1,6 @@
 //! One transient system-portal grant per PI1 worker. Never use DISPLAY, an
 //! unscoped PipeWire socket, or a compositor-private remote-control service.
+mod accessibility;
 mod capture;
 mod focus;
 mod input;
@@ -66,14 +67,35 @@ impl Wayland {
             req.lease.is_none(),
             "Wayland uses the system sharing indicator"
         );
-        if let Action::WaylandStart { pointer, keyboard } = req.action {
+        ensure!(
+            req.guard.is_none(),
+            "Wayland cannot use a geometric window guard"
+        );
+        ensure!(
+            req.accessible_window.is_none()
+                || matches!(req.action, Action::Inspect | Action::Uia { .. }),
+            "Wayland window IDs are only for accessibility"
+        );
+        if let Action::WaylandStart {
+            pointer,
+            keyboard,
+            controls,
+        } = req.action
+        {
             ensure!(
                 serve,
                 "Wayland requires a persistent desktop worker (duplex SSH)"
             );
             ensure!(self.0.is_none(), "Wayland session already started");
             pending()?;
-            self.0 = Some(Portal::open(pointer, keyboard, cancelled)?);
+            let mut portal = Portal::open(pointer, keyboard, cancelled)?;
+            if controls {
+                // The same AT-SPI connection supplies windows and controls.
+                // Missing accessibility must not prevent screen capture.
+                portal.live(cancelled)?;
+                portal.accessibility = accessibility::Access::open().ok();
+            }
+            self.0 = Some(portal);
         }
         let Some(portal) = &self.0 else {
             ensure!(
@@ -83,17 +105,24 @@ impl Wayland {
             return Ok(serde_json::to_vec(&pending()?)?);
         };
         portal.live(cancelled)?;
-        ensure!(
-            req.guard.is_none(),
-            "Window targeting is unavailable through the Wayland portal"
-        );
-        let result = match &req.action {
+        let access = portal.accessibility.as_ref();
+        let mut result = match &req.action {
             Action::WaylandStart { .. } | Action::Status => portal.status(),
+            Action::Windows => {
+                let mut status = portal.status();
+                access
+                    .context("Wayland accessibility unavailable")?
+                    .list(&mut status, || portal.live(cancelled))?;
+                status
+            }
+            Action::Inspect | Action::Uia { .. } => access
+                .context("Wayland accessibility unavailable")?
+                .controls(&req, portal.pointer, || portal.live(cancelled))?,
             Action::Focus => {
                 ensure!(portal.keyboard, "Wayland focus requires a keyboard grant");
                 let mut status = portal.status();
                 let receiver = focus::Receiver::current(|| portal.live(cancelled))?;
-                status["focused"] = receiver.summary()?;
+                status["focused"] = receiver.summary(access)?;
                 status
             }
             Action::Screenshot(area) => return portal.capture(*area, cancelled),
@@ -121,6 +150,23 @@ impl Wayland {
                 "This operation is unavailable through the Wayland portal. Use a screen capture and screen coordinates."
             ),
         };
+        crate::receiver::after(&req.action, &mut result, || {
+            if !portal.keyboard {
+                return Ok(None);
+            }
+            // Never use an old receiver across a click or a modal transition.
+            // A missing AT-SPI hint is not a failed input; revoked access is.
+            let live = || portal.live(cancelled);
+            crate::receiver::settle(
+                live,
+                || {
+                    focus::Receiver::current(live)
+                        .and_then(|r| r.hint(access))
+                        .ok()
+                },
+                PartialEq::eq,
+            )
+        })?;
         portal.live(cancelled)?;
         Ok(serde_json::to_vec(&result)?)
     }
@@ -129,10 +175,14 @@ impl Wayland {
 impl Portal {
     fn status(&self) -> Value {
         let Rect { width, height, .. } = self.screen;
-        json!({"platform":"wayland", "portal":"active", "capture":true, "mouse":self.pointer,
+        let mut status = json!({"platform":"wayland", "portal":"active", "capture":true, "mouse":self.pointer,
             "keyboard":self.keyboard,"focusAvailable":self.keyboard,"nativeText":self.keyboard,
-            "listWindows":false, "uia":false,
-            "monitors":[{"id":"0", "primary":true, "x":0, "y":0, "width":width, "height":height}]})
+            "listWindows":self.accessibility.is_some(), "uia":false,
+            "monitors":[{"id":"0", "primary":true, "x":0, "y":0, "width":width, "height":height}]});
+        if self.accessibility.is_some() {
+            status["controls"] = json!("atspi");
+        }
+        status
     }
 
     fn capture(&self, area: Rect, cancelled: &AtomicBool) -> Result<Vec<u8>> {

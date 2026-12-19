@@ -24,7 +24,7 @@ import type { ResolveArtifact } from "../extensions/computer-use/artifacts.ts";
 import { windowsArchitecture, windowsCache } from "../extensions/computer-use/windows-cache.ts";
 import { perform, type Args } from "../extensions/computer-use/computer.ts";
 import { approach, coordinate, geometry, travel } from "../extensions/computer-use/coordinates.ts";
-import { desktopResult, type Desktop, type Focus } from "../extensions/computer-use/desktop.ts";
+import { capabilities, desktopResult, type Desktop, type Focus } from "../extensions/computer-use/desktop.ts";
 import { chord, literal } from "../extensions/computer-use/keyboard.ts";
 import { authorize, featureDefaults, withGrants } from "../extensions/computer-use/features.ts";
 import { createTarget, resolveTarget, type Target } from "../extensions/computer-use/transport.ts";
@@ -233,7 +233,11 @@ w.show_all(); entry.grab_focus(); Gtk.main()
   assert.doesNotMatch(JSON.stringify(inspect), /omitted-label/);
   const find = async (name: string) => (await run({ action: "find", window, control: { name } })).elements[0];
   const b = (await find("Second")).bounds;
-  const clicked = await run({ action: "click", window, x: b.x + 15, y: b.y + Math.floor(b.height / 2), mode: "instant" });
+  const clicked = await run({ action: "click", window, x: b.x + 15, y: b.y + Math.floor(b.height / 2), mode: "instant",
+    waitFor: { event: "focusChanged" } });
+  assert.ok(clicked.sent && clicked.focusChanged && clicked.textInput && clicked.nativeInsert);
+  assert.equal(clicked.waitFor.source, "poll");
+  assert.equal(clicked.verification, "matched");
   assert.equal(clicked.focusWindow, window);
   assert.match(clicked.focusId, /:atspi:/);
   assert.notEqual(clicked.focusId, focus.focusId);
@@ -286,7 +290,11 @@ w.show_all(); entry.grab_focus(); Gtk.main()
   const box = await find("Preview");
   assert.deepEqual(box.operations, ["toggle"]);
   const toggle = { action: "control", operation: "toggle", element: box.element, window } as const;
-  await run(toggle);
+  const state = { name: "Preview", toggle: "On" } as const;
+  const toggled = await run({ ...toggle, waitFor: { event: "controlState", control: state } });
+  assert.ok(toggled.waitFor.matched);
+  assert.equal(toggled.waitFor.control.toggle, "On");
+  assert.ok((await run({ action: "waitUntil", condition: "controlState", window, control: state })).matched);
   await observe(async () => (await find("Preview")).toggle === "On");
   await assert.rejects(run(toggle), /Stale|changed/);
   await run({ action: "control", operation: "invoke", element: (await find("Switch")).element, window });
@@ -310,7 +318,9 @@ w.show_all(); entry.grab_focus(); Gtk.main()
   await manage("restore");
   await observe(visible);
   await manage("activate");
-  await manage("close");
+  assert.ok((await run({ action: "waitUntil", condition: "foreground", window })).matched);
+  const closed = await manage("close", { waitFor: { event: "windowClosed", window } });
+  assert.ok(closed.waitFor.matched);
   await observe(async () => app.exitCode === 0);
   await target.close?.();
   await assert.rejects(perform(createTarget(), { action: "clipboard", operation: "read" }, t.signal), /empty/);
@@ -679,6 +689,20 @@ test("desktop probes distinguish a shared Wayland stream from a windowed desktop
   const active = { ...pending, portal: "active", capture: true, monitors: [desktop.monitors[1]] };
   assert.equal(parse(pending).portal, "pending");
   assert.equal(parse(active).portal, "active");
+  const window = { provider: "atspi", title: "Fixture", id: `wl:${"d".repeat(24)}` };
+  const stream = { ...active, listWindows: true, controls: "atspi" };
+  const list = (windows: object[], activeWindow?: string) => desktopResult(target, "windows",
+    Buffer.from(JSON.stringify({ ...stream, windows, activeWindow })));
+  const snapshot = list([window], window.id);
+  assert.deepEqual(snapshot.windows, [window]);
+  assert.throws(() => geometry(snapshot, { window: window.id }), /no screen geometry/);
+  assert.throws(() => list([{ ...window, ...desktop.monitors[1] }]), /No valid desktop/);
+  assert.throws(() => list([window, window]), /No valid desktop/);
+  assert.throws(() => list([window], "123"), /No valid desktop/);
+  assert.throws(() => list([{ ...window, id: "0x123" }]), /No valid desktop/);
+  assert.throws(() => parse({ ...pending, listWindows: true }), /No valid desktop/);
+  assert.throws(() => parse({ ...active, controls: "atspi" }), /No valid desktop/);
+  assert.throws(() => parse({ ...active, listWindows: true }), /No valid desktop/);
   assert.throws(() => parse(pending, "focus"), /No valid desktop/);
   for (const raw of [
     { ...pending, mouse: true }, { ...pending, monitors: active.monitors }, { ...active, capture: false },
@@ -686,6 +710,26 @@ test("desktop probes distinguish a shared Wayland stream from a windowed desktop
     { ...active, monitors: [desktop.monitors[0]] }, { ...active, platform: "x11" },
   ]) assert.throws(() => parse(raw), /No valid desktop/);
   assert.deepEqual(parse({ ...desktop, platform: "x11" }).monitors, desktop.monitors);
+});
+
+test("effective capabilities distinguish desktop support, grants, read-only access and unprobed CDP", () => {
+  const target: Target = { label: "fixture", remote: true, persistent: false, async invoke() { assert.fail("passive"); } };
+  const d: Desktop = { ...desktop, platform: "x11", controls: "atspi", uia: false, nativeText: true };
+  const access = { session: "active", features: featureDefaults({ clipboardWrite: true, paste: true }), readOnly: false };
+  const enabled = capabilities(d, target, access);
+  assert.ok(enabled.controlInput && enabled.keyboard && enabled.verifyText && enabled.paste);
+  assert.ok(!enabled.clipboardWrite && !enabled.clipboardRead);
+  assert.equal(enabled.browserRead, "unprobed");
+  assert.ok(enabled.waitFor.includes("windowClosed") && enabled.waitUntil.includes("controlState"));
+  const restricted = capabilities(d, target, { ...access, features: featureDefaults({ capture: false, controls: false, keyboard: false }) });
+  assert.ok(!restricted.verifyText && !restricted.waitFor.includes("stable") && !restricted.waitUntil.includes("controlState"));
+  assert.ok(restricted.windows && restricted.waitUntil.includes("window"), "native X11 windows are independent of controls");
+  const view = capabilities(d, target, { ...access, readOnly: true });
+  assert.ok(view.capture && view.controls && !view.controlInput && !view.pointer && !view.windowManagement && !view.paste);
+  assert.deepEqual(view.waitFor, []);
+  assert.deepEqual(capabilities(d, target, { ...access, session: "stopped" }).waitUntil, []);
+  const mac = capabilities({ ...d, platform: "darwin", controls: "ax" }, target, access);
+  assert.ok(mac.nativeText && !mac.verifyText && mac.clipboardWrite);
 });
 
 test("screen coordinates preserve monitor origins, window crops and absolute input", () => {
@@ -767,11 +811,21 @@ function harness(resolve = resolveMock) {
     registerTool(t: unknown) { tool = t; },
   } as unknown as ExtensionAPI;
   computer(pi, resolve);
+  const execute = (args: Args, id = "id", cancel?: AbortSignal) => tool.execute(id, args, cancel, undefined, ctx);
   return {
     bus, hooks, notices, pi, ctx, tool, settingsCommand,
     start() { hooks.emit("session_start", {}, ctx); },
     end: () => Promise.all(hooks.listeners("agent_end").map(listener => listener())),
-    run: (args: Args, id = "id", cancel?: AbortSignal) => tool.execute(id, args, cancel, undefined, ctx),
+    execute,
+    // Most tests expect rejection on failure. Also assert Pi's returned-error
+    // contract; use execute directly when checking structured progress.
+    async run(args: Args, id = "id", cancel?: AbortSignal) {
+      const result = await execute(args, id, cancel);
+      if (!result.isError) return result;
+      const data = JSON.parse(result.content[0].text);
+      assert.deepEqual(data.progress, result.details.progress);
+      throw new Error(data.error);
+    },
     command: (mode: string) => command.handler(mode, ctx),
     shutdown: async () => { await Promise.all(hooks.listeners("session_shutdown").map(listener => listener())); },
   };
@@ -948,12 +1002,16 @@ test("tool start and stop share one indicator across observations and input, the
 
 // Model a persistent PI1 process, not a desktop-wide grant. Every new worker
 // starts without a monitor; a separate passive probe must never see a grant.
+const wlEditor = { id: `wl:${"a".repeat(24)}`, title: "Editor", provider: "atspi" };
+const wlDialog = { ...wlEditor, id: `wl:${"b".repeat(24)}`, title: "Settings" };
+const wlToggle = `atspi:${"c".repeat(24)}`;
 function portalHarness() {
   const h = harness();
   const requests: any[] = [];
   const pending = { platform: "wayland", portal: "pending", monitors: [], mouse: false, keyboard: false,
     focusAvailable: false, capture: false, listWindows: false, uia: false };
   const fixture = { deny: false, revoke: false, loseClick: false, pause: false, starts: 0, closes: 0,
+    pointerDenied: false, noBus: false, ambiguous: false, truncated: false, longTitle: false, popup: false, on: false,
     chooser: Promise.withResolvers<void>() };
   const client = {
     transport: "rsh" as const,
@@ -972,7 +1030,8 @@ function portalHarness() {
         const data = Buffer.isBuffer(value) ? value : Buffer.from(JSON.stringify(value));
         opts.onStdout(Buffer.concat([Buffer.from(`PI1 ${data.length}\n`), data]));
       };
-      let grant: object | undefined;
+      let grant: { listWindows: boolean; mouse: boolean; controls?: string; [key: string]: unknown } | undefined;
+      let focusId = "wayland:initial";
       opts.onStdin((line?: Buffer) => {
         if (!line) return done.resolve();
         const req = JSON.parse(Buffer.from(line.toString(), "base64").toString());
@@ -987,16 +1046,46 @@ function portalHarness() {
           fixture.chooser.resolve();
           if (fixture.pause) return;
           if (fixture.deny) return reply(Buffer.from("!Wayland portal authorization failed: cancelled"));
-          grant = { ...pending, portal: "active", monitors: [desktop.monitors[1]], capture: true, mouse: req.pointer,
-            keyboard: req.keyboard, focusAvailable: req.keyboard, nativeText: req.keyboard };
+          assert.equal(typeof req.controls, "boolean");
+          assert.ok(!("accessibility" in req));
+          const listWindows = req.controls && !fixture.noBus;
+          grant = { ...pending, portal: "active", monitors: [desktop.monitors[1]], capture: true, mouse: req.pointer && !fixture.pointerDenied,
+            keyboard: req.keyboard, focusAvailable: req.keyboard, nativeText: req.keyboard, listWindows,
+            ...(listWindows && { controls: "atspi" }) };
           return reply(grant);
         }
         assert.ok(grant, "No input or pixels before sharing");
-        if (req.action === "focus") return reply({ ...grant, focused: { focusId: "wayland:field", textInput: true, nativeInsert: true } });
+        const active = () => fixture.popup ? wlDialog : wlEditor;
+        if (req.action === "windows") {
+          assert.ok(grant.listWindows);
+          const editor = fixture.longTitle ? { ...wlEditor, title: "窗".repeat(240), titleTruncated: true } : wlEditor;
+          return reply({ ...grant, windows: fixture.popup ? [editor, wlDialog] : [editor], windowsTruncated: fixture.truncated,
+            activeWindow: fixture.ambiguous ? undefined : active().id });
+        }
+        if (req.action === "inspect" || req.action === "uia") {
+          assert.equal(grant.controls, "atspi");
+          assert.equal(req.guard, undefined);
+          if (req.accessibleWindow !== wlEditor.id) return reply(Buffer.from("!Stale Wayland window"));
+          if (req.action === "inspect") {
+            return reply({ elements: [{ role: "CheckBox", name: "Preview", toggle: fixture.on ? "On" : "Off",
+              ...(grant.mouse && { element: wlToggle, operations: ["toggle"] }) }], truncated: false });
+          }
+          assert.ok(grant.mouse && req.operation === "toggle" && req.element === wlToggle);
+          fixture.on = !fixture.on;
+          return reply({ sent: true });
+        }
+        if (req.action === "focus") return reply({ ...grant, focused: { focusId, textInput: true, nativeInsert: true,
+          ...(grant.listWindows && { window: active() }), element: { role: "Text" } } });
         if (req.action === "screenshot") return reply(PNG.sync.write(new PNG({ width: req.width, height: req.height })));
         if (req.action === "click" && fixture.loseClick) return done.resolve();
         assert.ok(["click", "sequence", "insert", "type", "key"].includes(req.action));
-        return reply({ sent: true, completed: req.steps?.length, verified: req.verifyText, typeMethod: req.action === "insert" ? "insertText" : "keyboard" });
+        if (req.action === "click") {
+          focusId = "wayland:field";
+          if (grant.listWindows) fixture.popup = !fixture.popup;
+        }
+        return reply({ sent: true, completed: req.steps?.length, verified: req.verifyText, typeMethod: req.action === "insert" ? "insertText" : "keyboard",
+          focusAfter: { focusId, role: "Text", textInput: true, nativeInsert: true, name: "not for output",
+            ...(grant.listWindows && { window: active().id }) } });
       });
       reply(Buffer.alloc(0));
       await done.promise;
@@ -1015,10 +1104,11 @@ test("Wayland: passive status, CDP reads and unsupported targets never prompt; o
   h.start();
   const status = await h.data({ action: "status" });
   assert.equal(status.portal, "pending");
+  assert.deepEqual(status.capabilities.waitFor, []);
   assert.deepEqual(status.monitors, []);
   assert.equal(status.screen, undefined);
   await assert.rejects(h.command("preview"), /system sharing indicator/);
-  await assert.rejects(h.run({ action: "windows" }), /Wayland does not expose/);
+  await assert.rejects(h.run({ action: "screenshot", window: "123" }), /Wayland window IDs/);
   await h.run({ action: "browser", operation: "tabs" });
   assert.equal(h.fixture.starts, 0);
   assert.equal(h.notices.length, 0);
@@ -1026,22 +1116,34 @@ test("Wayland: passive status, CDP reads and unsupported targets never prompt; o
   assert.equal(opened.sharing, "wayland-portal");
   assert.equal(opened.indicator, false);
   assert.ok(opened.mouse && opened.keyboard);
+  assert.ok(opened.features.controls && opened.capabilities.controls && opened.capabilities.windows);
+  assert.deepEqual(opened.capabilities.waitFor, ["changed", "stable", "focusChanged", "windowOpened", "windowClosed",
+    "foregroundChanged", "controlAppeared", "controlGone", "controlState"]);
+  assert.ok(!opened.capabilities.windowManagement && opened.capabilities.verifyText);
   await h.run({ action: "start" });
   await h.command("status");
   assert.match(h.notices.at(-1)!, /1920×1080/);
   const click = await h.data({ action: "click", x: "screen.centerX", y: 21, settleMs: 0,
-    captureAfter: { x: 20, y: 10, width: 30, height: 40 } });
+    waitFor: { event: "focusChanged" }, captureAfter: { x: 20, y: 10, width: 30, height: 40 } });
+  assert.equal(click.focusId, "wayland:field");
+  assert.ok(click.focusChanged && click.waitFor.matched && click.textInput && click.nativeInsert);
+  assert.equal(click.focusRole, "Text");
+  assert.equal(click.focusWindow, wlDialog.id);
+  assert.doesNotMatch(JSON.stringify(click), /not for output/);
   assert.deepEqual(click.requestedPoint, { x: 960, y: 21 });
   assert.equal(click.area.width, 30);
   assert.ok(!("cursor" in click) && !("systemCursor" in click));
   await assert.rejects(h.run({ action: "click", x: "cursor.x", y: 1 }), /Invalid x/);
   const focus = await h.data({ action: "focus" });
-  assert.equal(focus.window, undefined);
+  assert.deepEqual(focus.window, wlDialog);
   await assert.rejects(h.run({ action: "key", key: "Enter", focusId: "stale" }), /Focus changed/);
   await h.run({ action: "key", key: "Enter", focusId: focus.focusId });
   assert.equal(h.requests.at(-1).focusId, "wayland:field");
   const text = await h.data({ action: "type", text: "你好", verifyText: true });
   assert.equal(text.verified, true);
+  assert.equal(text.verification, "matched");
+  assert.equal(text.focusChanged, false);
+  assert.equal(text.inputFocusId, text.focusId);
   assert.equal(h.requests.at(-1).action, "insert");
   await h.run({ action: "type", text: "hello" });
   assert.equal(h.requests.at(-1).action, "insert");
@@ -1055,12 +1157,180 @@ test("Wayland: passive status, CDP reads and unsupported targets never prompt; o
   assert.equal(h.fixture.closes, 2); // Unsupported request and the shared worker.
 });
 
+test("Wayland: unsupported waits never prompt or dispatch, a pixel timeout preserves sharing", async t => {
+  const h = portalHarness();
+  t.after(h.shutdown);
+  const click = { action: "click", x: 11, y: 21 } as const;
+  await assert.rejects(h.run({ ...click, waitFor: { event: "windowOpened", window: "0x42" } }), /Wayland window IDs/);
+  await assert.rejects(h.run({ action: "waitUntil", condition: "foreground", window: "123" }), /Wayland window IDs/);
+  assert.equal(h.fixture.starts, 0);
+  await h.run({ action: "start" });
+  await assert.rejects(h.run({ ...click, waitFor: { event: "controlGone", window: "123", control: { name: "Apply" } } }), /Wayland window IDs/);
+  assert.ok(!h.requests.some(r => r.action === "click"));
+  const timeout = await h.data({ ...click, waitFor: { event: "changed", intervalMs: 50, timeoutMs: 80 },
+    captureAfter: { x: 0, y: 0, width: 8, height: 8 } });
+  assert.ok(timeout.sent && timeout.waitFor.timedOut && timeout.verification === "unmatched");
+  assert.equal(h.requests.filter(r => r.action === "click").length, 1);
+  assert.equal((await h.data({ action: "status" })).portal, "active");
+  assert.equal(h.fixture.starts, 1);
+});
+
+test("Wayland: controls cover AT-SPI windows by default, independently of geometry and window management", async t => {
+  const h = portalHarness();
+  t.after(h.shutdown);
+  h.start();
+  const window = wlEditor.id;
+  const query = { action: "find", window, control: { name: "Preview" } } as const;
+  await h.command("start +browserInput");
+  const status = await h.data({ action: "status" });
+  const caps = status.capabilities;
+  assert.ok(caps.windows && caps.controls && caps.controlInput && caps.waitUntil.includes("foreground"));
+  assert.ok(!caps.windowManagement && !caps.browserInput && !caps.paste);
+  assert.match(h.notices.join(" "), /other monitors/);
+  const list = await h.data({ action: "windows" });
+  assert.equal(list.activeWindow, window);
+  assert.deepEqual(list.windows, [wlEditor]);
+  for (const args of [
+    { action: "click", x: 1, y: 1, window }, { action: "window", operation: "activate", window },
+    { action: "screenshot", window }, { action: "click", x: 2, y: 1, captureAfter: { window } },
+    { action: "sequence", steps: [{ action: "key", window, key: "Tab" }] },
+    { action: "waitUntil", condition: "windowGone", window: "123" },
+    { ...query, window: "0x30" },
+  ] as Args[]) await assert.rejects(h.run(args), /Wayland/);
+  assert.ok(!h.requests.some(r => ["click", "sequence", "window", "inspect", "screenshot"].includes(r.action)));
+  const focus = await h.data({ action: "focus" });
+  assert.deepEqual(focus.window, wlEditor);
+  await assert.rejects(h.run({ action: "key", key: "Tab", window: wlDialog.id }), /Focus changed/);
+  const input = await h.data({ action: "key", key: "Tab", window, focusId: focus.focusId });
+  assert.equal(input.focusWindow, window);
+  assert.equal(input.inputFocusId, focus.focusId);
+  assert.equal(h.requests.filter(r => r.action === "key").length, 1);
+  assert.ok(!h.requests.some(r => r.action === "prepareKeyboard"));
+  const probeCount = h.requests.filter(r => r.action === "windows").length;
+  const item = (await h.data(query)).elements[0];
+  assert.equal(item.bounds, undefined);
+  assert.equal(item.element, wlToggle);
+  const operation = { action: "control", window, element: item.element, operation: "toggle",
+    waitFor: { event: "controlState", control: { name: "Preview", toggle: "On" } } } as const;
+  const result = await h.data({ ...operation, captureAfter: true, settleMs: 0 });
+  assert.ok(result.sent && result.waitFor.matched && result.verification === "matched");
+  assert.equal(result.area.width, 1920);
+  assert.equal(result.waitFor.control.toggle, "On");
+  await assert.rejects(h.run(operation), /already met/);
+  await assert.rejects(h.run({ ...query, window: wlDialog.id }), /Stale/);
+  assert.equal(h.requests.filter(r => r.action === "uia").length, 1);
+  assert.equal(h.requests.filter(r => r.action === "windows").length, probeCount, "targeted reads do not fetch all titles");
+  assert.ok(!h.requests.some(r => r.guard));
+  await h.end();
+  assert.equal(h.fixture.starts, 1);
+});
+
+test("Wayland: accessible window transitions and unique foreground do not require a keyboard receiver", async t => {
+  const h = portalHarness();
+  t.after(h.shutdown);
+  await h.command("start");
+  const click = { action: "click", x: 20, y: 10 } as const;
+  const appeared = await h.data({ ...click, waitFor: { event: "windowOpened", title: "settings" } });
+  assert.equal(appeared.waitFor.window.id, wlDialog.id);
+  const closed = await h.data({ ...click, waitFor: { event: "windowClosed", window: wlDialog.id } });
+  assert.ok(closed.waitFor.matched);
+  const active = await h.data({ ...click, waitFor: { event: "foregroundChanged", window: wlDialog.id } });
+  assert.ok(active.waitFor.matched && active.focusWindow === wlDialog.id);
+  assert.ok((await h.data({ action: "waitUntil", condition: "foreground", title: "Settings" })).matched);
+  h.fixture.ambiguous = true;
+  const unresolved = await h.data({ action: "waitUntil", condition: "foreground", window: wlEditor.id, timeoutMs: 60 });
+  assert.ok(!unresolved.matched && unresolved.timedOut);
+  await assert.rejects(h.run({ ...click, waitFor: { event: "foregroundChanged" } }), /unique active/);
+  h.fixture.longTitle = true;
+  await assert.rejects(h.run({ action: "waitUntil", condition: "windowGone", title: "Missing" }), /title truncated/);
+  assert.ok((await h.data({ action: "waitUntil", condition: "window", window: wlEditor.id })).matched);
+  h.fixture.truncated = true;
+  await assert.rejects(h.run({ action: "waitUntil", condition: "windowGone", title: "Missing" }), /list truncated/);
+  assert.equal(h.requests.filter(r => r.action === "click").length, 3);
+  assert.ok(!h.requests.some(r => r.action === "focus"));
+});
+
+test("Wayland: disabling controls hides windows and blocks waits before sharing, but preserves keyboard checks", async t => {
+  const file = join(testAgentDir, "99extensions.json");
+  t.after(() => rm(file, { force: true }));
+  // Obsolete settings cannot re-enable access or add a separate permission.
+  await writeFile(file, JSON.stringify({ "computer-use": { features: { controls: false, waylandAccessibility: true } } }));
+  const h = portalHarness();
+  t.after(h.shutdown);
+  h.start();
+  const window = wlEditor.id;
+  const click = { action: "click", x: 8, y: 10 } as const;
+  const blocked: Args[] = [
+    { action: "windows" }, { action: "focus", window }, { action: "key", key: "Enter", window },
+    { action: "inspect", window }, { action: "find", window, control: { name: "Preview" } },
+    { action: "control", window, element: wlToggle, operation: "toggle" },
+    { action: "waitUntil", condition: "foreground", title: "Editor" },
+    { action: "waitUntil", condition: "windowGone", window },
+    { ...click, waitFor: { event: "windowOpened", title: "Editor" } },
+    { ...click, waitFor: { event: "controlGone", window, control: { name: "Preview" } } },
+  ];
+  for (const args of blocked) await assert.rejects(h.run(args), /controls is disabled/);
+  assert.equal(h.fixture.starts, 0);
+  const opened = await h.data({ action: "start" });
+  assert.ok(!("waylandAccessibility" in opened.features));
+  assert.equal(h.requests.find(r => r.action === "waylandStart").controls, false);
+  assert.ok(!opened.capabilities.controls && !opened.capabilities.windows && opened.capabilities.keyboard);
+  assert.deepEqual(opened.capabilities.waitFor, ["changed", "stable", "focusChanged"]);
+  assert.doesNotMatch(h.notices.join(" "), /other monitors/);
+  for (const args of blocked) await assert.rejects(h.run(args), /controls is disabled/);
+  assert.ok(!h.requests.some(r => ["inspect", "uia", "windows", "click", "key", "focus"].includes(r.action)));
+  const focus = await h.data({ action: "focus" });
+  assert.equal(focus.window, undefined);
+  const change = await h.data({ ...click, waitFor: { event: "focusChanged" } });
+  assert.ok(change.focusChanged && change.waitFor.matched && !change.focusWindow);
+  await assert.rejects(h.run({ action: "key", key: "Tab", focusId: focus.focusId }), /Focus changed/);
+  assert.ok((await h.data({ action: "type", text: "ok", focusId: change.focusId, verifyText: true })).verified);
+  await h.end();
+  await h.command("start +controls");
+  assert.equal((await h.data({ action: "windows" })).activeWindow, window);
+  assert.ok((await h.data({ action: "inspect", window })).elements.length);
+  await h.end();
+  await assert.rejects(h.run({ action: "windows" }), /controls is disabled/);
+  assert.equal(h.fixture.starts, 2);
+});
+
+test("Wayland: view-only AT-SPI, denied pointer and unavailable service do not grant actions", async t => {
+  const window = wlEditor.id;
+  const op = { action: "control", window, element: wlToggle, operation: "toggle" } as const;
+  for (const mode of ["view", "pointerDenied", "noBus"] as const) {
+    const h = portalHarness();
+    t.after(h.shutdown);
+    h.fixture.pointerDenied = mode === "pointerDenied";
+    h.fixture.noBus = mode === "noBus";
+    await h.command(mode === "view" ? "view" : "start");
+    const { capabilities: caps } = await h.data({ action: "status" });
+    assert.ok(!caps.controlInput && caps.capture);
+    assert.equal(caps.windows, mode !== "noBus");
+    assert.equal(caps.controls, mode === "view" || mode === "pointerDenied");
+    if (caps.controls) {
+      assert.ok((await h.data({ action: "waitUntil", condition: "foreground", window })).matched);
+      const [item] = (await h.data({ action: "inspect", window })).elements;
+      assert.equal(item.element, undefined);
+      assert.equal(item.operations, undefined);
+      assert.ok((await h.data({ action: "waitUntil", condition: "controlState", window, control: { name: "Preview", toggle: "Off" } })).matched);
+    } else {
+      await assert.rejects(h.run({ action: "inspect", window }), /controls.*(unavailable|disabled)/);
+    }
+    await assert.rejects(h.run(op), /view-only|pointer grant|controls.*(unavailable|disabled)/);
+    assert.ok(!h.requests.some(r => r.action === "uia"));
+    await h.end();
+  }
+});
+
 test("Wayland: view requests no devices and switching back requires a fresh grant", async t => {
   const h = portalHarness();
   t.after(h.shutdown);
   await h.command("view");
   const d = await h.data({ action: "status" });
   assert.ok(d.readOnly && d.capture && !d.mouse && !d.keyboard);
+  assert.deepEqual(d.capabilities.waitUntil, ["changed", "stable", "window", "windowGone", "foreground",
+    "controlAppeared", "controlGone", "controlState"]);
+  assert.deepEqual(d.capabilities.waitFor, []);
   await h.run({ action: "screenshot", x: 0, y: 0, width: 10, height: 10 });
   await assert.rejects(h.run({ action: "click", x: 1, y: 1 }), /view-only/);
   await h.command("start");
@@ -1086,7 +1356,11 @@ test("Wayland: disabling the Pi indicator cannot bypass device permissions or th
   t.after(h.shutdown);
   await h.run({ action: "browser", operation: "tabs" });
   assert.equal(h.fixture.starts, 0);
-  await h.run({ action: "click", x: 5, y: 8 });
+  const pointerOnly = await h.data({ action: "click", x: 5, y: 8 });
+  assert.equal(pointerOnly.focusStatus, "unavailable");
+  assert.equal(pointerOnly.focusId, undefined);
+  await assert.rejects(h.run({ action: "click", x: 5, y: 8, waitFor: { event: "focusChanged" } }), /keyboard grant/);
+  assert.equal(h.requests.filter(r => r.action === "click").length, 1);
   const grant = h.requests.find(r => r.action === "waylandStart");
   assert.ok(grant.pointer && !grant.keyboard);
   await assert.rejects(h.run({ action: "click", x: 5, y: 8, modifiers: ["ctrl"] }), /keyboard is disabled/);
@@ -1472,7 +1746,7 @@ test("Windows activate accepts a confirmed no-op and never clicks, keys or repea
   const activate = () => perform(target, { action: "window", window: window.id, operation: "activate" }, t.signal);
   for (const sent of [false, true]) {
     response = { sent, foreground: true };
-    assert.deepEqual((await activate()).data, { sent, foreground: true, window: window.id, operation: "activate" });
+    assert.deepEqual((await activate()).data, { sent, foreground: true, window: window.id, operation: "activate", verification: "matched" });
   }
   response = { sent: true };
   await assert.rejects(activate(), /Foreground not confirmed/);
@@ -1668,7 +1942,8 @@ test("literal input stays pinned across all parts and refuses an unverified text
   const type = (args: Partial<Args>) => perform(target, { action: "type", text: "abc", ...args }, t.signal);
   for (const args of [{}, { window: frame.id }, { window: frame.id, focusId: "field" }, { window: frame.id, text: "a".repeat(1025) }]) {
     const { data } = await type(args);
-    assert.equal(data.focusId, "field");
+    assert.equal(data.inputFocusId, "field");
+    assert.equal(data.focusId, undefined, "a stale input pin is not a post-action observation");
     assert.equal(data.window, frame.id);
   }
   view.focused.textInput = false;
@@ -2432,6 +2707,125 @@ test("visual waits use a fixed baseline, reset quiet time on change and return o
   await assert.rejects(perform(target, { ...args, timeoutMs: 30001 }, t.signal), /timeoutMs/);
 });
 
+test("attached pixel waits reuse pre-input and last frames, avoid inline capture and never replay", async t => {
+  const { target, area, inputs, replies, makePng } = pixelFixture();
+  const click = { action: "click", x: 20, y: 40, captureAfter: area } as const;
+  const run = (args: Partial<Args>) => perform({ ...target, windowsEvents: true, inlineRegion: true }, { ...click, ...args }, t.signal);
+  const changed = { event: "changed", intervalMs: 50, timeoutMs: 1500 } as const;
+  await assert.rejects(run({ waitFor: changed, captureAfter: false }), /captureAfter/);
+  await assert.rejects(run({ waitFor: { ...changed, stableMs: 100 } }), /Unexpected/);
+  await assert.rejects(run({ waitFor: changed, minChangedPixels: 49 }), /minChangedPixels/);
+  assert.deepEqual(inputs, []);
+  replies.push(makePng(), makePng(1), makePng(5), makePng(9));
+  const result = await run({ waitFor: changed, tolerance: 2, minChangedPixels: 2, verifyChange: true });
+  const info = result.data as any;
+  assert.equal(info.verification, "matched");
+  assert.ok(info.sent && info.changed && info.waitFor.matched);
+  assert.equal(info.waitFor.samples, 2);
+  assert.equal(info.waitFor.source, "poll");
+  assert.deepEqual(result.png, makePng(5));
+  assert.equal(replies.length, 1);
+  const stable = await run({ waitFor: { ...changed, event: "stable", stableMs: 50 }, verifyChange: true });
+  assert.ok((stable.data as any).waitFor.matched && (stable.data as any).changed);
+  assert.equal((stable.data as any).verification, "matched");
+  assert.deepEqual(inputs, ["click", "click"]);
+  replies.push(makePng(), Buffer.from("not a PNG"));
+  await assert.rejects(run({ waitFor: changed }), /Input dispatched but wait failed.*do not replay/);
+  assert.equal(inputs.length, 3);
+});
+
+test("polled transitions take a baseline and only match a new window, foreground or focus", async t => {
+  const first = { ...desktop.windows![0], id: "0xabc" }, next = { ...first, id: "0xdef" };
+  let visible = [first], active = first, clicks = 0, truncated = false;
+  let effect = () => { visible = [first, next]; };
+  const target: Target = { label: "fixture", remote: true, async invoke(req) {
+    assert.equal(req.eventWait, undefined);
+    if (req.action === "click") {
+      clicks++; effect();
+      return Buffer.from(JSON.stringify({ cursor: { x: 20, y: 110 }, focusAfter: { window: first.id, focusId: "old" } }));
+    }
+    const focused = { focusId: active === first ? "old" : "new", window: active, textInput: true, nativeInsert: true,
+      element: { role: "Entry", name: "not for output" } };
+    return Buffer.from(JSON.stringify({ ...desktop, platform: "x11", windows: visible, windowsTruncated: truncated, focused }));
+  } };
+  const click = async (waitFor: Args["waitFor"]) => (await perform(target, { action: "click", x: 20, y: 110, waitFor }, t.signal)).data as any;
+  const opened = await click({ event: "windowOpened", title: "EDITOR" });
+  assert.equal(opened.waitFor.window.id, next.id);
+  assert.equal(opened.waitFor.source, "poll");
+  effect = () => { active = next; };
+  const foreground = await click({ event: "foregroundChanged", window: next.id });
+  assert.equal(foreground.focusWindow, next.id);
+  assert.ok(foreground.waitFor.matched && foreground.focusChanged && foreground.nativeInsert);
+  assert.equal(foreground.focusStatus, "observed");
+  assert.doesNotMatch(JSON.stringify(foreground), /not for output/);
+  effect = () => { active = first; visible = [first]; };
+  const closed = await click({ event: "windowClosed", window: next.id });
+  assert.ok(closed.waitFor.matched && closed.waitFor.window === null);
+  await assert.rejects(click({ event: "windowClosed", window: next.id }), /No matching window/);
+  const same = await click({ event: "windowOpened", title: "Editor", timeoutMs: 70 });
+  assert.ok(same.waitFor.timedOut && same.verification === "unmatched");
+  truncated = true;
+  await assert.rejects(click({ event: "windowOpened", title: "Editor" }), /truncated/);
+  await assert.rejects(perform(target, { action: "waitUntil", condition: "windowGone", window: next.id }, t.signal), /truncated/);
+  assert.equal(clicks, 4);
+});
+
+test("AX and AT-SPI control waits require a unique complete identity before testing state", async t => {
+  for (const provider of ["ax", "atspi"] as const) {
+    const window = provider === "ax" ? "123" : "0x123";
+    const control = { name: "Preview", role: provider === "ax" ? "AXCheckBox" : "CheckBox" };
+    const on = { ...control, toggle: "On" } as const;
+    const off = { ...control, toggle: "Off" };
+    let elements: object[] = [off, on], truncated = false, clicks = 0;
+    const target: Target = { label: "fixture", remote: false, async invoke(req) {
+      const json = (value: unknown) => Buffer.from(JSON.stringify(value));
+      if (req.action === "windows") return json({ ...desktop, windows: [{ ...desktop.windows![0], id: window }], controls: provider, uia: false });
+      if (req.action === "inspect") {
+        assert.deepEqual(req.control, control);
+        return json({ elements, truncated });
+      }
+      assert.equal(req.action, "click");
+      clicks++; elements = [on];
+      return json({ cursor: { x: 20, y: 110 } });
+    } };
+    const click = () => perform(target, { action: "click", x: 20, y: 110, window, waitFor: { event: "controlState", control: on } }, t.signal);
+    await assert.rejects(click(), /Ambiguous/);
+    elements = [on];
+    await assert.rejects(click(), /already met/);
+    const wait = (condition: "controlGone" | "controlAppeared") => perform(target, { action: "waitUntil", condition, window, control }, t.signal);
+    assert.ok((await wait("controlAppeared")).data.matched);
+    elements = []; truncated = true;
+    await assert.rejects(wait("controlGone"), /incomplete/);
+    await assert.rejects(click(), /incomplete/);
+    assert.equal(clicks, 0);
+    truncated = false;
+    assert.ok((await wait("controlGone")).data.matched);
+    elements = [off];
+    const result = (await click()).data as any;
+    assert.ok(result.waitFor.matched && result.waitFor.control.toggle === "On");
+    assert.equal(clicks, 1);
+  }
+});
+
+test("wait deadlines interrupt a one-shot read but never revoke a shared worker; user stop wins", async t => {
+  const args = { action: "waitUntil", condition: "window", title: "Editor", timeoutMs: 60 } as const;
+  for (const persistent of [false, true]) {
+    let interrupted = false;
+    const target: Target = { remote: false, label: "fixture", persistent, async invoke(_req, signal) {
+      try { await delay(100, undefined, { signal }); }
+      catch (e) { interrupted = true; throw e; }
+      return Buffer.from(JSON.stringify(desktop));
+    } };
+    const result = (await perform(target, args, t.signal)).data as any;
+    assert.ok(result.timedOut && !result.matched);
+    assert.equal(interrupted, !persistent);
+    const stop = new AbortController();
+    const pending = perform(target, args, stop.signal);
+    stop.abort(new Error("operator stopped"));
+    await assert.rejects(pending, /operator stopped/);
+  }
+});
+
 test("window and focus waits are read-only, bounded and abortable, and reject unrelated fields", async t => {
   const h = harness();
   t.after(h.shutdown);
@@ -2479,7 +2873,7 @@ test("Windows UIA dispatch guards the element and window, validates selectors an
   await assert.rejects(run({ ...action, waitFor: { event: "controlState", control: { name: "Preview" } } }), /controlState/);
   await assert.rejects(run({ ...wait, control }), /controlState/);
   await assert.rejects(run({ ...wait, control: { role: "ControlType.Button" } }), /name or automationId/);
-  await assert.rejects(perform({ ...target, windowsEvents: false }, wait, t.signal), /require Windows/);
+  await assert.rejects(run({ ...wait, window: "0x12" }), /window ID/);
   assert.equal(requests.length, 0);
   assert.equal((await run({ action: "inspect", window: "123" })).elements[0].element, element);
   const result = await run({ ...action, waitFor: { ...action.waitFor, control: { ...control, role: "CheckBox" } } });
@@ -2505,7 +2899,7 @@ test("Windows UIA dispatch guards the element and window, validates selectors an
 
 test("click and sequence return only the stable new focus, including dialogs, with no follow-up command", async t => {
   const calls: string[] = [];
-  let focusAfter: unknown = { window: "456", focusId: "new-dialog", role: "ControlType.Edit", name: "private", text: "private" };
+  let focusAfter: unknown = { window: "456", focusId: "new-dialog", role: "ControlType.Edit", textInput: true, nativeInsert: false, name: "private", text: "private" };
   const target: Target = { label: "fixture", remote: true, windowsEvents: true, async invoke(req) {
     calls.push(req.action);
     if (req.action === "windows") return Buffer.from(JSON.stringify(desktop));
@@ -2514,6 +2908,9 @@ test("click and sequence return only the stable new focus, including dialogs, wi
   const click = { action: "click", window: "123", x: 50, y: 150 } as const;
   const run = async (args: Args) => (await perform(target, args, t.signal)).data as any;
   const first = await run(click);
+  assert.ok(first.sent && first.textInput && !first.nativeInsert);
+  assert.equal(first.focusStatus, "stable");
+  assert.equal(first.verification, "notRequested");
   assert.equal(first.focusId, "new-dialog");
   assert.equal(first.focusWindow, "456");
   assert.equal(first.focusRole, "ControlType.Edit");
@@ -2551,7 +2948,7 @@ test("Windows event waits validate before input, share dispatch, preserve focus 
   };
   const run = async (args: Args) => (await perform(target, args, t.signal, undefined, { lease: "lease" })).data as any;
   const key = { action: "key", focusId: "field-1", key: "Tab", waitFor: { event: "focusChanged" } } as const;
-  await assert.rejects(perform({ ...target, windowsEvents: false }, key, t.signal), /requires Windows/);
+  await assert.rejects(run({ ...key, waitFor: { ...key.waitFor, intervalMs: 0 } }), /intervalMs/);
   await assert.rejects(run({ ...key, waitFor: { event: "windowClosed" } }), /window ID or title/);
   await assert.rejects(run({ ...key, waitFor: { ...key.waitFor, title: "Editor" } }), /Unexpected/);
   await assert.rejects(run({ ...key, waitFor: { ...key.waitFor, timeoutMs: 30001 } }), /timeoutMs/);
@@ -2563,6 +2960,7 @@ test("Windows event waits validate before input, share dispatch, preserve focus 
   assert.equal(calls[0].lease, "lease");
   const focus = await run(key);
   assert.equal(focus.inputFocusId, "field-1");
+  assert.ok(focus.focusChanged && focus.verification === "matched");
   assert.equal(focus.waitFor.focusId, "field-2");
   assert.equal(focus.focusId, "field-3");
   assert.equal(focus.focusWindow, "123");
@@ -2574,6 +2972,9 @@ test("Windows event waits validate before input, share dispatch, preserve focus 
   assert.equal(calls.at(-1).eventWait.window, undefined);
   assert.equal(calls.at(-1).guard.id, "123");
   assert.deepEqual(calls.map(c => c.action), ["waitUntil", "focus", "key", "windows", "sequence"]);
+  const current = await run({ action: "waitUntil", condition: "foreground", window: "123" });
+  assert.equal(calls.at(-1).eventWait.condition, "foregroundChanged");
+  assert.ok(current.matched && current.condition === "foreground");
   supported = false;
   await assert.rejects(run(key), /no input sent/);
   missing = supported = true;
@@ -2612,9 +3013,15 @@ test("straight drags preserve step numbers, preflight the endpoint and count the
     return true;
   });
   errors.sequence = "Step 6: preflight failed before any input: Window changed";
-  await assert.rejects(h.run(args), /Step 3: preflight failed before any input: Window changed$/);
+  const pre = await h.execute(args);
+  assert.equal(pre.isError, true);
+  assert.match(pre.details.error, /Step 3: preflight failed before any input: Window changed$/);
+  assert.deepEqual(pre.details.progress, { phase: "preflight", failedStep: 3, completed: 0, total: 3, mayHaveRun: false });
   errors.sequence = "Step 6: Target window is covered";
-  await assert.rejects(h.run(args), /Step 3: Target window is covered.*Completed 2\/.*do not replay/);
+  const partial = await h.execute(args);
+  assert.equal(partial.isError, true);
+  assert.match(partial.details.error, /Step 3: Target window is covered.*Completed 2\/.*do not replay/);
+  assert.deepEqual(JSON.parse(partial.content[0].text).progress, { phase: "dispatch", failedStep: 3, completed: 2, total: 3, mayHaveRun: true });
 });
 
 test("Windows one-shot helpers pin the session across probes, HUD and input; a switch requires explicit resume", async t => {

@@ -1,4 +1,4 @@
-use super::{Rect, capture};
+use super::{Rect, accessibility::Access, capture};
 use crate::platform::unix::check_pipe;
 use anyhow::{Context, Result, bail, ensure};
 use ashpd::{
@@ -33,6 +33,7 @@ pub(super) struct Portal {
     stopped: Cell<bool>,
     node: u32,
     logical: Option<(i32, i32)>,
+    pub(super) accessibility: Option<Access>,
     pub(super) screen: Rect,
     pub(super) pointer: bool,
     pub(super) keyboard: bool,
@@ -174,6 +175,7 @@ impl Portal {
                 width: 0,
                 height: 0,
             },
+            accessibility: None,
             pointer: devices.contains(DeviceType::Pointer) && logical.is_some(),
             keyboard: devices.contains(DeviceType::Keyboard),
         })

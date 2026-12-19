@@ -150,12 +150,16 @@ pub struct Focus {
 }
 
 impl Focus {
-    pub(super) fn snapshot(&self) -> Value {
-        let mut result = json!(self);
+    fn text_support(&self) -> (bool, bool) {
         let native = super::editor::available(self);
         let writable = self.writable(native);
-        result["textInput"] = writable.into();
-        result["nativeInsert"] = (writable && native).into();
+        (writable, writable && native)
+    }
+    pub(super) fn snapshot(&self) -> Value {
+        let mut result = json!(self);
+        let (text_input, native_insert) = self.text_support();
+        result["textInput"] = text_input.into();
+        result["nativeInsert"] = native_insert.into();
         result
     }
     // Explicit focus observation only. The IME belongs to the foreground
@@ -324,10 +328,13 @@ pub(super) fn hint() -> Option<crate::receiver::Hint> {
         .as_ref()
         .and_then(|e| e["role"].as_str())
         .map(str::to_owned);
+    let (text_input, native_insert) = f.text_support();
     Some(crate::receiver::Hint {
-        window: f.window.id,
+        window: Some(f.window.id),
         focus_id: f.focus_id,
         role,
+        text_input,
+        native_insert,
     })
 }
 

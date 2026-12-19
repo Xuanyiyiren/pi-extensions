@@ -1,17 +1,21 @@
 //! Local AT-SPI primitives shared by both Linux backends. The caller must
 //! identify the receiver and recheck it immediately before acting.
+mod tree;
 use anyhow::{Context, Result, ensure};
 use atspi_common::{Role, State, StateSet};
 use serde_json::{Value, json};
 use std::{env, time::Duration};
+pub(super) use tree::{Binding, extent};
 use zbus::{
     blocking::{Connection as Bus, Proxy, connection::Builder},
     zvariant::OwnedObjectPath,
 };
 
+pub(super) const COMPONENT: &str = "org.a11y.atspi.Component";
 pub(super) const ACCESS: &str = "org.a11y.atspi.Accessible";
 pub(super) const TEXT: &str = "org.a11y.atspi.Text";
 pub(super) const EDIT: &str = "org.a11y.atspi.EditableText";
+const REGISTRY: &str = "org.a11y.atspi.Registry";
 const ROOT: &str = "/org/a11y/atspi/accessible/root";
 pub(super) type Ref = (String, OwnedObjectPath);
 
@@ -43,9 +47,20 @@ pub(super) fn proxy<'a>(bus: &'a Bus, node: &'a Ref, kind: &'static str) -> Resu
         .build()?)
 }
 
-pub(super) fn applications(bus: &Bus) -> Result<Vec<Ref>> {
+// Opening a screen share is not a window query. Check for the service
+// without enumerating applications, including on a lazily activated bus.
+pub(super) fn registry_available(bus: &Bus) -> Result<bool> {
+    let dbus = zbus::blocking::fdo::DBusProxy::new(bus)?;
+    Ok(dbus.name_has_owner(REGISTRY.try_into()?)?
+        || dbus
+            .list_activatable_names()?
+            .iter()
+            .any(|name| name.as_str() == REGISTRY))
+}
+
+fn applications(bus: &Bus) -> Result<Vec<Ref>> {
     // The registry root need not implement the Accessible properties.
-    let registry = Proxy::new(bus, "org.a11y.atspi.Registry", ROOT, ACCESS)?;
+    let registry = Proxy::new(bus, REGISTRY, ROOT, ACCESS)?;
     let apps: Vec<Ref> = registry
         .call("GetChildren", &())
         .context("Cannot list AT-SPI applications")?;
@@ -53,7 +68,50 @@ pub(super) fn applications(bus: &Bus) -> Result<Vec<Ref>> {
     Ok(apps)
 }
 
-pub(super) fn children(node: &Proxy, limit: usize, limit_error: &'static str) -> Result<Vec<Ref>> {
+pub(super) fn process_id(bus: &Bus, sender: &str) -> Result<i32> {
+    ensure!(sender.starts_with(':'), "Missing AT-SPI sender");
+    let dbus = Proxy::new(
+        bus,
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+    )?;
+    let pid: u32 = dbus.call("GetConnectionUnixProcessID", &(sender,))?;
+    ensure!(pid > 0, "Invalid AT-SPI PID");
+    Ok(pid.try_into()?)
+}
+
+// Restrict X11 to the client's PID before looking at any application tree.
+// No window names or bounds are fetched during discovery or focus checks.
+pub(super) fn visit_windows(
+    bus: &Bus,
+    pid: Option<i32>,
+    live: impl Fn() -> Result<()>,
+    mut visit: impl FnMut(&Ref, &Proxy) -> Result<()>,
+) -> Result<()> {
+    for app in applications(bus)? {
+        live()?;
+        if pid.is_some() && process_id(bus, &app.0).ok() != pid {
+            continue;
+        }
+        ensure!(
+            app.0.starts_with(':'),
+            "Missing AT-SPI application identity"
+        );
+        let root = proxy(bus, &app, ACCESS)?;
+        for top in children(&root, 150, "Too many accessible windows")? {
+            live()?;
+            ensure!(top.0 == app.0, "Foreign AT-SPI window");
+            let node = proxy(bus, &top, ACCESS)?;
+            if top_level(role(&node)?) {
+                visit(&top, &node)?;
+            }
+        }
+    }
+    live()
+}
+
+fn children(node: &Proxy, limit: usize, limit_error: &'static str) -> Result<Vec<Ref>> {
     let count = node.get_property::<i32>("ChildCount")?;
     ensure!((0..=limit as i32).contains(&count), limit_error);
     if count == 0 {
@@ -89,6 +147,53 @@ pub(super) fn writable(role: Role, state: StateSet) -> bool {
         && state.contains(State::Enabled)
         && !state.contains(State::ReadOnly)
         && !state.contains(State::Defunct)
+}
+
+// X11 can prove the keyboard window itself and needs the editable child.
+// Wayland relies on AT-SPI for the identity of every keyboard receiver.
+pub(super) enum FocusKind {
+    Editable,
+    Any,
+}
+
+pub(super) fn focused(
+    bus: &Bus,
+    top: &Ref,
+    which: FocusKind,
+    live: impl Fn() -> Result<()>,
+) -> Result<Option<(Ref, Role)>> {
+    let mut stack = vec![(top.clone(), 0)];
+    let mut found = None;
+    let mut remaining = 512;
+    while let Some((field, depth)) = stack.pop() {
+        live()?;
+        ensure!(
+            field.0 == top.0 && depth < 32 && remaining > 0,
+            "Cannot verify focus across an embedded or oversized AT-SPI tree"
+        );
+        remaining -= 1;
+        let node = proxy(bus, &field, ACCESS)?;
+        let kind = role(&node)?;
+        if protected(kind) && matches!(which, FocusKind::Editable) {
+            continue;
+        }
+        let s = state(&node)?;
+        if s.contains(State::Focused)
+            && (matches!(which, FocusKind::Any) || s.contains(State::Editable))
+        {
+            ensure!(
+                !protected(kind) && found.is_none(),
+                "Protected or ambiguous AT-SPI focus"
+            );
+            drop(node);
+            found = Some((field, kind));
+        } else if !protected(kind) {
+            let nodes = children(&node, remaining, "Cannot verify a large AT-SPI focus tree")?;
+            stack.extend(nodes.into_iter().map(|child| (child, depth + 1)));
+        }
+    }
+    live()?;
+    Ok(found)
 }
 
 pub(super) fn native_insert(bus: &Bus, field: &Ref) -> Result<bool> {

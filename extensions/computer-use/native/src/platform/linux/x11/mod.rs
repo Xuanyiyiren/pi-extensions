@@ -32,6 +32,10 @@ struct Desktop<'a> {
 }
 
 pub(super) fn execute(req: Request, cancelled: &AtomicBool, serve: bool) -> Result<Vec<u8>> {
+    ensure!(
+        req.accessible_window.is_none(),
+        "X11 requires a native window guard"
+    );
     super::check_x11_display(req.remote)?;
     let lease = req.lease.as_deref().map(unix::lease_dir).transpose()?;
     // Each request owns its X resources. Closing this connection also frees any
@@ -173,18 +177,26 @@ impl<'a> Desktop<'a> {
         // In particular, status never reads titles, focus metadata or pixels.
         match action {
             Action::Windows => {
-                result["windows"] = json!(self.windows()?);
+                let (visible, truncated) = self.windows()?;
+                result["windows"] = json!(visible);
+                result["windowsTruncated"] = truncated.into();
                 result["minimized"] = json!(self.minimized()?);
             }
             Action::Focus => {
                 let (window, mut id) = self.focus()?;
-                let mut direct = false;
-                if let Ok(field) = self.check_editable(&window) {
+                let field = self.check_editable(&window).ok();
+                let mut focused =
+                    json!({"window":window,"textInput":field.is_some(),"nativeInsert":false});
+                if let Some(field) = field {
                     id = field.identity(&id);
-                    direct = field.native_insert().unwrap_or(false);
+                    focused["nativeInsert"] = field.native_insert().unwrap_or(false).into();
+                    if let Ok(role) = field.role_name() {
+                        focused["element"] = json!({"role":role});
+                    }
                 }
                 self.live()?;
-                result["focused"] = json!({"window":window,"focusId":id,"nativeInsert":direct});
+                focused["focusId"] = id.into();
+                result["focused"] = focused;
             }
             _ => {}
         }

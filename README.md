@@ -297,8 +297,9 @@ Windows, Linux or macOS 14+, on x64 or ARM64. SSH targets need no internet acces
 
 On [Wayland](extensions/computer-use/REFERENCE.md#linux-wayland), approve one
 monitor in the target desktop's sharing dialog. Capture uses PipeWire and
-GStreamer; keyboard input also needs AT-SPI. Use the system sharing controls
-instead of the animated indicator, preview or Esc shortcut.
+GStreamer; keyboard input also needs AT-SPI. The default **Accessibility controls**
+permission includes AT-SPI windows and controls on other monitors. Use the
+system sharing controls instead of the animated indicator, preview or Esc shortcut.
 
 [Quick start and examples →](extensions/computer-use/README.md#quick-start)
 

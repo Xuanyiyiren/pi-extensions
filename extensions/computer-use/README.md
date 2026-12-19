@@ -7,12 +7,12 @@ Let Pi operate your desktop and show you what changed.
 > Draw three lines on the blank canvas, check each stroke, and show me only the changed area.
 
 - Watch the animated pointer while Pi clicks, drags and types. Pi can choose curved travel or precise straight segments, including continuous polylines.
-- Capture a window or region and compare before-and-after screenshots.
+- Capture a window or region and compare before-and-after screenshots. `status.capabilities` shows what the current session can use. Attach `waitFor` to one input to check a transition, or use read-only `waitUntil` to check state. Confirm `matched`; a timeout never replays input.
 - Target different windows in one sequence, including owned Windows panels. Pointer presses check the actual hit; keyboard steps can activate the named window.
 - Focus the editor before typing. One `type` targets one field and never transfers remaining characters to another receiver. If focus changes, inspect what arrived before continuing.
 - Manage windows and operate inspected UIA, AX or AT-SPI controls without bringing the window to the front. On Windows, `Button` and `ControlType.Button` match the same role. A search marked `scanIncomplete` cannot establish that an item is missing.
 - Type long text or use direct editor insertion with optional target-side verification.
-- For keyboard input, specify `window` to follow focus inside that window. `focusId` is an optional exact lock. Click, key and sequence results include `focusWindow` and `focusId` when stable. A new dialog needs its own target; never reuse the previous field's ID.
+- When supported, specify `window` to follow keyboard focus inside it. `inputFocusId` identifies the original receiver. A fresh `focusId` can pin the current field. Check `focusRole`, `textInput` and `nativeInsert` when available. A new dialog needs its own target; never reuse the previous field's ID.
 - Pi can choose desktop input, native controls or optional browser operations. With a local CDP debugging port, `action:"browser"` can [find any HTML tag or ARIA role](https://github.com/99percentpeople/pi-extensions/blob/master/extensions/computer-use/REFERENCE.md#read-only-browser-inspection), including on internal pages. `find` returns container previews and link addresses. Use `read` on a container for its text and links, or search inside it. Returned URLs include credentials, query parameters and fragments, which can reach the model and session history. Results are paged (default 50, up to 200, 32 KiB per page); pass `nextOffset` as `offset` to continue. No whole-page DOM dump.
 - Browser input and clipboard access are separate opt-ins. For browser input use a `dom:` reference, the foreground `window`, `tab` and a listed `click`, `focus` or `type` operation.
 
@@ -40,7 +40,9 @@ Set defaults in `/99settings` → **Computer Use** → **Permissions**. Scope is
 
 Supports Linux (X11 and Wayland), Windows (same unlocked session) and macOS 14+, on x64 and ARM64. X11 needs AT-SPI for literal text and controls. For remote desktops, install [SSH Remote](https://www.npmjs.com/package/@99percentpeople/pi-ssh-remote) 0.8.0 or newer.
 
-**[Wayland](https://github.com/99percentpeople/pi-extensions/blob/master/extensions/computer-use/REFERENCE.md#linux-wayland):** `/computer status` does not prompt. To start, approve one monitor in the target's system dialog. Use `/computer view` for capture only. The target needs XDG Desktop Portal, PipeWire and GStreamer, plus AT-SPI for keyboard input. Use pixels of the shared monitor and `focusId`, not window IDs or a global cursor. The system sharing indicator replaces Pi's banner and preview. No XWayland fallback. SSH requires a duplex worker.
+**[Wayland](https://github.com/99percentpeople/pi-extensions/blob/master/extensions/computer-use/REFERENCE.md#linux-wayland):** `/computer status` does not prompt. To start, approve one monitor in the target's system dialog. Use `/computer view` for observation only. The target needs XDG Desktop Portal, PipeWire and GStreamer, plus AT-SPI for keyboard input. Use shared-monitor pixels and `focusId`. The system sharing indicator replaces Pi's banner and preview. No XWayland fallback. SSH requires a duplex worker.
+
+Wayland windows and controls use the existing **Accessibility controls** (`controls`) permission, on by default. AT-SPI can expose **accessible apps across the session, including other monitors**. Disable this permission in `/99settings` to exclude window titles and control trees. `wl:` IDs identify AT-SPI windows for inspection, actions and waits, not screen positions. Control actions also need a pointer grant. No window management or window screenshots on Wayland.
 
 Install only the main package. On first explicit use (including `/computer status`), Pi fetches the matching version of `@99percentpeople/pi-computer-use-native` from npm, verifies it and caches the bridge. Automatic SSH checks never download or install anything. The target needs no internet access, Node.js or Rust installation.
 

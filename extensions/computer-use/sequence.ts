@@ -81,9 +81,42 @@ function titlePin(win: DesktopWindow, step: Step, next: Step | undefined) {
   }
 }
 
+// Keep the PI1 error channel (including lease and disconnect errors) intact.
+// The host knows which expanded steps belong to one user-visible gesture.
+export class SequenceFailure extends Error {
+  constructor(message: string, readonly progress: {
+    phase: "preflight" | "dispatch"; completed: number; total: number; failedStep: number; mayHaveRun: boolean;
+  }) { super(message); }
+}
+
+export function sequenceFailure(error: unknown, total: number, source?: number[]) {
+  if (!(error instanceof Error)) return error;
+  const match = /^Step (\d+):/.exec(error.message);
+  if (!match) return error;
+  const index = Number(match[1]) - 1;
+  const failedStep = source ? source[index] : index + 1;
+  if (!failedStep || failedStep > total) return error;
+  const preflight = !source || error.message.startsWith(`${match[0]} preflight failed before any input:`);
+  const phase = preflight ? "preflight" : "dispatch";
+  const completed = preflight ? 0 : failedStep - 1;
+  const mayHaveRun = !preflight && !error.message.includes("No text sent.");
+  let message = error.message.replace(match[0], `Step ${failedStep}:`);
+  if (!preflight) {
+    message += ` Completed ${completed}/${total} steps before this step.`;
+    if (mayHaveRun) message += " The failed step may have partially executed.";
+    message += " Observe before continuing; do not replay.";
+  }
+  return new SequenceFailure(message, { phase, completed, total, failedStep, mayHaveRun });
+}
+
 // Validate the complete gesture before dispatching anything. Never leave a
 // button held between tool calls, where the next call might not arrive.
 export function planSequence(args: Args, d: Desktop, animated: boolean) {
+  try { return buildSequence(args, d, animated); }
+  catch (error) { throw sequenceFailure(error, args.steps?.length ?? 0); }
+}
+
+function buildSequence(args: Args, d: Desktop, animated: boolean) {
   if (!args.steps?.length || args.steps.length > 128) throw new Error("Use 1–128 sequence steps");
   timing(args);
   for (const key of Object.keys(args)) {

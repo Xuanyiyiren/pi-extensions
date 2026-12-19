@@ -161,7 +161,7 @@ impl Desktop<'_> {
         Ok(())
     }
 
-    pub(super) fn windows(&self) -> Result<Vec<Window>> {
+    pub(super) fn windows(&self) -> Result<(Vec<Window>, bool)> {
         let mut ids = self.property(
             self.root,
             self.atom(b"_NET_CLIENT_LIST_STACKING")?,
@@ -172,13 +172,17 @@ impl Desktop<'_> {
         if fallback {
             ids = x::query_tree(&self.conn, self.root)?.reply()?.children;
         }
-        Ok(ids
+        // The cap applies before discarding unmapped clients. An incomplete
+        // list can contain fewer than 150 entries and cannot prove absence.
+        let truncated = ids.len() > 150;
+        let visible = ids
             .into_iter()
             .rev()
             .take(150)
             .filter_map(|id| self.window(id).ok())
             .filter(|w| w.title != "Pi Computer Use HUD" && (!fallback || !w.title.is_empty()))
-            .collect())
+            .collect();
+        Ok((visible, truncated))
     }
 
     pub(super) fn prepare_keyboard(&self, w: &Window, allowed: bool) -> Result<()> {

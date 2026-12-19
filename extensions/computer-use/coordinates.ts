@@ -148,7 +148,9 @@ export function geometry(d: Desktop, args: Selection) {
     ? d.monitors.find(m => m.primary) ?? d.monitors[0]
     : d.monitors.find(m => m.id === args.monitor);
   if (!monitor) throw new Error("Unknown monitor ID. Run status again.");
-  const win = d.windows?.find(w => w.id === args.window);
+  if (d.portal && args.window !== undefined) throw new Error("Wayland windows have no screen geometry. Use shared-monitor pixels.");
+  const selected = d.windows?.find(w => w.id === args.window);
+  const win = selected && !("provider" in selected) ? selected : undefined;
   if (args.window !== undefined && (!win || !isRect(win))) throw new Error("Window not visible. Run windows again.");
   const vars = new Map<string, number>();
   function add(name: string, r: Rect) {

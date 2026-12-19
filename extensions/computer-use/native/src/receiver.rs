@@ -1,6 +1,6 @@
 //! Generic keyboard receiver guards and post-dispatch observations. The host
 //! decides which checks to request. Never acquire focus or replay input here.
-use crate::protocol::{Action, Step, WindowOp};
+use crate::protocol::{Action, ClipboardOp, Step};
 use anyhow::Result;
 use serde::Serialize;
 use serde_json::Value;
@@ -10,9 +10,12 @@ use std::time::{Duration, Instant};
 #[serde(rename_all = "camelCase")]
 pub struct Hint {
     pub focus_id: String,
-    pub window: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
+    pub text_input: bool,
+    pub native_insert: bool,
 }
 
 #[cfg(any(windows, test))]
@@ -183,10 +186,14 @@ pub fn after(
 ) -> Result<()> {
     if matches!(
         action,
-        Action::Input(Step::Click(_) | Step::Key { .. })
+        Action::Input(Step::Click(_) | Step::Key { .. } | Step::Type { .. })
             | Action::Sequence { .. }
-            | Action::Window {
-                op: WindowOp::Activate
+            | Action::Window { .. }
+            | Action::Insert { .. }
+            | Action::Clipboard {
+                op: ClipboardOp::Copy { .. }
+                    | ClipboardOp::PasteCurrent { .. }
+                    | ClipboardOp::Paste { .. }
             }
             | Action::Browser(_)
             | Action::Uia { .. }
@@ -227,6 +234,33 @@ mod tests {
             json!({"id":"5", "pid":7, "title":title, "x":1,"y":2,"width":800,"height":600}),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn insertion_reports_only_receiver_capabilities_even_without_a_window() {
+        let action = Action::Insert {
+            text: "private".into(),
+            focus_id: "old".into(),
+            verify_text: false,
+        };
+        let mut value = json!({"sent":true});
+        let hint = |id: &str| Hint {
+            focus_id: id.into(),
+            window: None,
+            role: Some("Text".into()),
+            text_input: true,
+            native_insert: false,
+        };
+        after(&action, &mut value, || Ok(Some(hint("new")))).unwrap();
+        assert_eq!(
+            value,
+            json!({"sent":true,"focusAfter":{"focusId":"new","role":"Text",
+            "textInput":true,"nativeInsert":false}})
+        );
+        after(&action, &mut value, || Ok(Some(hint("bad\nid")))).unwrap();
+        assert_eq!(value, json!({"sent":true,"focusAfter":null}));
+        after(&Action::Status, &mut value, || panic!("passive probe")).unwrap();
+        assert!(after(&action, &mut value, || bail!("revoked")).is_err());
     }
 
     #[test]

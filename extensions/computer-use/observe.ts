@@ -2,14 +2,16 @@ import { setTimeout as delay } from "node:timers/promises";
 import { read as decodePng, write as encodePng } from "pngjs/lib/png-sync.js";
 import type { Args } from "./computer.ts";
 import type { Rect } from "./coordinates.ts";
-import type { Desktop } from "./desktop.ts";
+import { checkedFocus, waylandWindow, type Desktop, type WindowInfo } from "./desktop.ts";
 
 export interface Result { data: object; png?: Buffer }
 interface Frame { area: Rect; pixels: Buffer }
-interface Observation {
-  nativeWait?(request: EventWait): Promise<Result>;
-  capture(signal: AbortSignal): Promise<Result>;
-  probe(action: "windows" | "focus", signal: AbortSignal): Promise<Desktop>;
+export interface Observation {
+  readonly persistent?: boolean;
+  readonly wayland?: boolean;
+  capture(signal?: AbortSignal): Promise<Result>;
+  probe(action: "windows" | "focus", signal?: AbortSignal): Promise<Desktop>;
+  find(window: string, control: NonNullable<Args["control"]>, signal?: AbortSignal): Promise<Result>;
 }
 
 function bounded(value: number, min: number, max: number, name: string) {
@@ -134,52 +136,90 @@ export function uiaQuery(control: NonNullable<Args["control"]>) {
 }
 
 export function nativeWaitSpec(wait?: EventWait) {
-  return wait?.control ? { ...wait, control: uiaQuery(wait.control) } : wait;
+  if (!wait) return;
+  if (wait.condition === "foreground") return { ...wait, condition: "foregroundChanged" as const };
+  return wait.control ? { ...wait, control: uiaQuery(wait.control) } : wait;
 }
 
 type ControlCondition = "controlAppeared" | "controlGone" | "controlState";
 function isControl(condition: unknown): condition is ControlCondition {
   return condition === "controlAppeared" || condition === "controlGone" || condition === "controlState";
 }
-function controlWait(condition: ControlCondition, window: string | undefined, control: Args["control"], timeoutMs: number, intervalMs: number): EventWait {
-  if (!window || !/^\d{1,20}$/.test(window)) throw new Error("Control waits require a Windows window ID");
+function validWindow(window: string, windows: boolean) {
+  return typeof window === "string" && (/^\d{1,20}$/.test(window) || (!windows && (/^0x[0-9a-f]{1,8}$/i.test(window) || waylandWindow(window))));
+}
+
+function controlWait(condition: ControlCondition, window: string | undefined, control: Args["control"], windows: boolean, timing: Timing): EventWait {
+  if (!window || !validWindow(window, windows)) throw new Error("Control waits require a window ID");
   if (!control || (!control.name && !control.automationId)) throw new Error("Specify an exact control name or automationId");
   const { name, automationId, role, enabled, selected, toggle } = control;
   if (Object.keys(control).some(k => !["name", "automationId", "role", "enabled", "selected", "toggle"].includes(k)) ||
       [name, automationId].some(s => s !== undefined && (typeof s !== "string" || !s.trim() || s.length > 160)) ||
-      (role !== undefined && typeof role !== "string") ||
+      (role !== undefined && (typeof role !== "string" || !role.trim() || role.length > 80)) ||
       [enabled, selected].some(b => b !== undefined && typeof b !== "boolean") ||
-      (toggle !== undefined && !["On", "Off", "Indeterminate"].includes(toggle))) throw new Error("Invalid UIA control selector");
+      (toggle !== undefined && !["On", "Off", "Indeterminate"].includes(toggle))) throw new Error("Invalid control selector");
   const state = enabled !== undefined || selected !== undefined || toggle !== undefined;
   if (state !== (condition === "controlState")) throw new Error("Only controlState requires enabled, selected or toggle");
-  return { condition, window, control: uiaSelector(control), timeoutMs, intervalMs };
+  return { condition, window, control: windows ? uiaSelector(control) : control, ...timing };
 }
 
-export interface EventWait {
-  condition: "window" | "windowGone" | "focusChanged" | "foregroundChanged" | ControlCondition;
+interface Timing { timeoutMs: number; intervalMs: number; stableMs?: number }
+export interface EventWait extends Timing {
+  condition: NonNullable<Args["condition"]> | "foregroundChanged";
   control?: Args["control"];
   title?: string;
   window?: string;
   focusId?: string;
-  timeoutMs: number;
-  intervalMs: number;
 }
 
-export function inputWait(spec: NonNullable<Args["waitFor"]>, guard?: string): EventWait {
-  if (isControl(spec?.event)) {
-    if (Object.keys(spec).some(k => !["event", "window", "control", "timeoutMs"].includes(k))) throw new Error("Unexpected control wait field");
-    return controlWait(spec.event, spec.window ?? guard, spec.control, bounded(spec.timeoutMs ?? 5000, 50, 30_000, "timeoutMs"), 1000);
+export function visual(wait?: EventWait) {
+  return wait?.condition === "changed" || wait?.condition === "stable";
+}
+
+// Both APIs use the same predicates. Only attached waits take a pre-input
+// baseline. Validate the entire request before preparing or sending input.
+export function waitSpec(args: Args, windows: boolean): EventWait | undefined {
+  const spec = args.waitFor;
+  if (spec === undefined && args.action !== "waitUntil") return;
+  if (spec !== undefined && (!spec || typeof spec !== "object" || !spec.event || ["window", "windowGone", "foreground"].includes(spec.event))) {
+    throw new Error("Unknown waitFor event");
   }
-  const conditions = { windowOpened: "window", windowClosed: "windowGone", focusChanged: "focusChanged",
-    foregroundChanged: "foregroundChanged" } as const;
-  if (!spec || !Object.hasOwn(conditions, spec.event)) throw new Error("Unknown waitFor event");
-  const { event, title, window } = spec;
-  const fields = event === "focusChanged" ? ["event", "timeoutMs"] : ["event", "timeoutMs", "title", "window"];
-  if (Object.keys(spec).some(k => !fields.includes(k))) throw new Error("Unexpected waitFor field for " + event);
-  if (title !== undefined && (typeof title !== "string" || !title.trim() || title.length > 240)) throw new Error("Invalid waitFor title");
-  if (window !== undefined && (typeof window !== "string" || !/^\d{1,20}$/.test(window))) throw new Error("Invalid waitFor window ID");
-  if ((event === "windowOpened" || event === "windowClosed") && !window && !title) throw new Error("Specify a waitFor window ID or title");
-  return { condition: conditions[event], title, window, timeoutMs: bounded(spec.timeoutMs ?? 5000, 50, 30_000, "timeoutMs"), intervalMs: 1000 };
+  const condition = spec?.event === "windowOpened" ? "window" : spec?.event === "windowClosed" ? "windowGone"
+    : spec ? spec.event : args.condition;
+  if (!condition) throw new Error("Specify a waitUntil condition");
+  const options = spec ?? args;
+  const { title, window } = options;
+  const allowed = spec ? ["event", "timeoutMs", "intervalMs"] : ["action", "condition", "timeoutMs", "intervalMs"];
+  const only = (...fields: string[]) => {
+    const extra = Object.keys(options).find(k => !allowed.includes(k) && !fields.includes(k));
+    if (extra) throw new Error(`Unexpected ${condition} wait field: ${extra}`);
+  };
+  const pixels = condition === "changed" || condition === "stable";
+  const timing = {
+    timeoutMs: bounded(options.timeoutMs ?? 5000, 50, 30_000, "timeoutMs"),
+    intervalMs: bounded(options.intervalMs ?? (windows && !pixels ? 1000 : 250), 50, 5000, "intervalMs"),
+  };
+  if (pixels) {
+    only(...(condition === "stable" ? ["stableMs"] : []), ...(spec ? [] : ["captureAfter", "minChangedPixels", "minChangedWidth", "minChangedHeight", "tolerance", "verifyRegions"]));
+    if (condition === "stable" && args.verifyRegions && !args.verifyChange) throw new Error("For stable, verifyRegions requires verifyChange");
+    if (!args.captureAfter) throw new Error("Specify captureAfter for a visual wait");
+    return { condition, ...timing, ...(condition === "stable" && { stableMs: bounded(options.stableMs ?? 500, 50, 30_000, "stableMs") }) };
+  }
+  if (isControl(condition)) {
+    only("window", "control");
+    return controlWait(condition, window ?? args.window, options.control, windows, timing);
+  }
+  if (condition === "focusChanged") {
+    only(...(spec ? [] : ["focusId"]));
+    if (!spec && !args.focusId) throw new Error("Specify the previous focusId");
+    return { condition, ...timing, ...(!spec && { focusId: args.focusId }) };
+  }
+  if (!["window", "windowGone", "foreground", "foregroundChanged"].includes(condition)) throw new Error("Unknown wait condition");
+  only("window", "title");
+  if (title !== undefined && (typeof title !== "string" || !title.trim() || title.length > 240)) throw new Error("Invalid wait title");
+  if (window !== undefined && !validWindow(window, windows)) throw new Error("Invalid wait window ID");
+  if (condition !== "foregroundChanged" && !window && !title) throw new Error("Specify a window ID or title substring");
+  return { condition, title, window, ...timing };
 }
 
 export function eventResult(data: any, wait: EventWait) {
@@ -188,91 +228,145 @@ export function eventResult(data: any, wait: EventWait) {
       Object.entries(wait.control).every(([key, value]) => value === undefined || data.control[key] === value);
     if (data?.window?.id !== wait.window || (data.matched && !valid)) throw new Error("Invalid UIA wait result. Inspect before retrying.");
   }
-  if (data?.source !== (wait.control ? "uia" : "winEvent") || data.condition !== wait.condition || typeof data.matched !== "boolean" ||
+  const expected = wait.condition === "foreground" ? "foregroundChanged" : wait.condition;
+  if (data?.source !== (wait.control ? "uia" : "winEvent") || data.condition !== expected || typeof data.matched !== "boolean" ||
       data.timedOut !== !data.matched || ![data.waitedMs, data.samples, data.signals].every(n => Number.isSafeInteger(n) && n >= 0) ||
       !data.samples || (data.matched && wait.condition !== "windowGone" && !data.window?.id) ||
       (data.matched && wait.condition === "focusChanged" && !data.focusId)) {
     throw new Error("Invalid Windows event response. Observe before retrying.");
   }
-  return data;
+  return { ...data, condition: wait.condition };
 }
 
-export async function waitUntil(args: Args, signal: AbortSignal, observe: Observation): Promise<Result> {
-  const { condition, title, window, focusId } = args;
-  const visual = condition === "changed" || condition === "stable";
-  const byWindow = condition === "window" || condition === "windowGone";
-  if (isControl(condition)) {
-    if (!observe.nativeWait) throw new Error("UIA waits require Windows");
-    if (Object.keys(args).some(k => !["action", "condition", "window", "control", "timeoutMs", "intervalMs"].includes(k))) throw new Error("Unexpected control wait field");
-    return observe.nativeWait(controlWait(condition, window, args.control, bounded(args.timeoutMs ?? 5000, 50, 30000, "timeoutMs"),
-      bounded(args.intervalMs ?? 1000, 50, 5000, "intervalMs")));
+interface Prior { ids?: Set<string>; focusId?: string; foreground?: string; frame?: Frame }
+
+function matches(w: WindowInfo, spec: EventWait) {
+  return (!spec.window || w.id === spec.window) && (!spec.title || w.title.toLowerCase().includes(spec.title.toLowerCase()));
+}
+
+async function windowsMatching(spec: EventWait, observe: Observation, requireComplete: boolean, signal?: AbortSignal) {
+  const d = await observe.probe("windows", signal);
+  if (!d.listWindows || !d.windows) throw new Error("Window listing unavailable");
+  if (spec.window && !!d.portal !== waylandWindow(spec.window)) throw new Error("Wait window belongs to a different backend");
+  if (requireComplete && (d.windowsTruncated ?? d.windows.length >= 150)) throw new Error("Window list truncated; cannot verify change");
+  if (requireComplete && spec.title && d.windows.some(w => "titleTruncated" in w && w.titleTruncated
+    && (!spec.window || w.id === spec.window) && !matches(w, spec))) {
+    throw new Error("Window title truncated; use the observed ID to verify change");
   }
-  if (!visual && !byWindow && condition !== "focusChanged") throw new Error("Specify a waitUntil condition");
-  const allowed = ["action", "condition", "timeoutMs", "intervalMs", ...(byWindow ? ["title", "window"]
-    : visual ? ["captureAfter", "minChangedPixels", "minChangedWidth", "minChangedHeight", "tolerance", ...(condition === "stable" ? ["stableMs"] : [])] : ["focusId"])];
-  const extra = Object.keys(args).find(key => !allowed.includes(key));
-  if (extra) throw new Error(`Unexpected ${condition} wait field: ${extra}`);
-  if (visual && !args.captureAfter) throw new Error("Specify captureAfter for a visual wait");
-  if (byWindow && !window && !title?.trim()) throw new Error("Specify a window ID or title substring");
-  if (condition === "focusChanged" && !focusId) throw new Error("Specify the previous focusId");
-  const timeout = bounded(args.timeoutMs ?? 5000, 50, 30_000, "timeoutMs");
-  const interval = bounded(args.intervalMs ?? 250, 50, 5000, "intervalMs");
-  const stable = bounded(args.stableMs ?? 500, 50, 30_000, "stableMs");
-  if (observe.nativeWait && !visual) {
-    return observe.nativeWait({ condition, window, title, focusId, timeoutMs: timeout, intervalMs: args.intervalMs ?? 1000 });
+  return d.windows.filter(w => matches(w, spec));
+}
+
+// An active AT-SPI top level need not have a keyboard receiver (for
+// example, a dialog without a focused child, or a read-only session).
+async function activeWindow(observe: Observation, signal?: AbortSignal) {
+  const d = await observe.probe("windows", signal);
+  if (!d.portal || !d.listWindows || !d.windows) throw new Error("Wayland window observation unavailable");
+  return d.windows.find(w => w.id === d.activeWindow);
+}
+
+async function controlSample(spec: EventWait, observe: Observation, signal?: AbortSignal) {
+  // Resolve a unique identity *before* testing state. Filtering by state on
+  // the provider would hide duplicates or turn a state change into absence.
+  const { enabled, selected, toggle, ...identity } = spec.control!;
+  const { data } = await observe.find(spec.window!, identity, signal);
+  const result = data as { elements: Record<string, unknown>[]; truncated: boolean; virtualizationPossible?: boolean };
+  if (result.elements.length > 1) throw new Error("Ambiguous control selector. Specify a unique name, role or automationId.");
+  const item = result.elements[0];
+  if (result.truncated || (!item && result.virtualizationPossible)) throw new Error("Control scan incomplete; cannot verify condition");
+  const matched = spec.condition === "controlGone" ? !item : !!item &&
+    Object.entries({ enabled, selected, toggle }).every(([k, v]) => v === undefined || item[k] === v);
+  return { matched, data: { window: { id: spec.window }, control: item ?? null } };
+}
+
+// The fallback observes state transitions, not OS notifications. No input is
+// sent if we cannot establish the requested starting state.
+export async function beforeWait(spec: EventWait, observe: Observation): Promise<Prior> {
+  if (spec.control) {
+    if ((await controlSample(spec, observe)).matched) throw new Error("Control condition already met before input. Inspect again.");
+  } else if (spec.condition === "window" || spec.condition === "windowGone") {
+    const prior = await windowsMatching(spec, observe, true);
+    if (spec.condition === "window") return { ids: new Set(prior.map(w => w.id)) };
+    if (!prior.length) throw new Error("No matching window to close before input");
+  } else if (spec.condition === "foregroundChanged" && observe.wayland) {
+    const window = await activeWindow(observe);
+    if (!window) throw new Error("Cannot identify a unique active AT-SPI window before input");
+    return { foreground: window.id };
+  } else if (!visual(spec)) {
+    const focus = checkedFocus(await observe.probe("focus"), {});
+    if (spec.condition === "foregroundChanged" && !focus.window) throw new Error("Cannot identify foreground window");
+    return { focusId: focus.focusId, foreground: focus.window?.id };
   }
+  return {};
+}
+
+export async function pollWait(args: Args, spec: EventWait, signal: AbortSignal, observe: Observation, prior: Prior = {}) {
+  const { condition, timeoutMs, intervalMs } = spec;
   const start = performance.now();
   const elapsed = () => performance.now() - start;
-  const deadline = AbortSignal.timeout(timeout);
-  const poll = AbortSignal.any([signal, deadline]);
   let samples = 0, quietSince = 0;
-  let baseline: Frame | undefined;
-  let last: Result = { data: {} };
-  const finish = (matched: boolean): Result => ({ ...last, data: { ...last.data,
-    condition, matched, timedOut: !matched, waitedMs: Math.round(elapsed()), samples } });
-  try {
-    while (elapsed() < timeout) {
-      poll.throwIfAborted();
-      let matched = false;
-      if (visual) {
-        const result = await observe.capture(poll);
-        const current = frame(result, args);
-        if (!baseline) {
+  let baseline = condition === "changed" ? prior.frame : undefined;
+  let capture: Result | undefined;
+  let focus: ReturnType<typeof checkedFocus> | undefined;
+  let details: object = {};
+  let matched = false;
+  // Cancel one-shot reads at the deadline. Killing an in-flight shared
+  // worker instead would revoke its portal grant or X11 selection.
+  const deadline = observe.persistent ? undefined : AbortSignal.timeout(timeoutMs);
+  const poll = deadline ? AbortSignal.any([signal, deadline]) : signal;
+  // Region assertions belong to the final before/after check. Stability
+  // requires a quiet crop, not merely one unchanged region among several.
+  const thresholds = condition === "stable" && args.verifyRegions ? { ...args, verifyRegions: undefined } : args;
+  async function sample() {
+    if (visual(spec)) {
+      capture = await observe.capture(poll);
+      const current = frame(capture, thresholds);
+      if (!baseline) {
+        baseline = current;
+        quietSince = elapsed();
+      } else {
+        const diff = compare(baseline, current, thresholds);
+        details = diff;
+        if (condition === "changed") matched = diff.changed;
+        else if (diff.changed) {
           baseline = current;
           quietSince = elapsed();
-          last = result;
-        } else {
-          const diff = compare(baseline, current, args);
-          if (condition === "changed") matched = diff.changed;
-          else if (diff.changed) {
-            baseline = current;
-            quietSince = elapsed();
-          } else matched = elapsed() - quietSince >= stable;
-          last = { ...result, data: { ...result.data, ...diff } };
-        }
-      } else if (byWindow) {
-        const d = await observe.probe("windows", poll);
-        const found = d.windows!.find(w => (!window || w.id === window)
-          && (!title || w.title.toLowerCase().includes(title.toLowerCase())));
-        if (!found && condition === "windowGone" && d.windows!.length >= 150) throw new Error("Window list truncated; cannot confirm disappearance");
-        matched = condition === "window" ? !!found : !found;
-        last = { data: { window: found ?? null } };
-      } else {
-        const d = await observe.probe("focus", poll);
-        if (!d.focusAvailable || !d.focused?.focusId) throw new Error("Cannot identify keyboard focus");
-        matched = d.focused.focusId !== focusId;
-        last = { data: { focusId: d.focused.focusId, window: d.focused.window } };
+        } else matched = elapsed() - quietSince >= spec.stableMs!;
       }
+    } else if (spec.control) {
+      ({ matched, data: details } = await controlSample(spec, observe, poll));
+    } else if (condition === "window" || condition === "windowGone") {
+      const windows = await windowsMatching(spec, observe, condition === "windowGone", poll);
+      const found = windows.find(w => !prior.ids?.has(w.id));
+      matched = condition === "window" ? !!found : !found;
+      details = { window: found ?? null };
+    } else if (observe.wayland && condition !== "focusChanged") {
+      const window = await activeWindow(observe, poll);
+      matched = !!window && window.id !== prior.foreground && matches(window, spec);
+      details = { window: window ?? null };
+    } else {
+      focus = checkedFocus(await observe.probe("focus", poll), {});
+      if (condition === "focusChanged") matched = focus.focusId !== (prior.focusId ?? spec.focusId);
+      else {
+        if (!focus.window) throw new Error("Cannot identify foreground window");
+        matched = focus.window.id !== prior.foreground && matches(focus.window, spec);
+      }
+      details = { focusId: focus.focusId, window: focus.window };
+    }
+  }
+  try {
+    while (elapsed() < timeoutMs) {
+      poll.throwIfAborted();
+      await sample();
       samples++;
       signal.throwIfAborted();
-      if (elapsed() >= timeout) break;
-      if (matched) return finish(true);
-      await delay(Math.min(interval, timeout - elapsed()), undefined, { signal: poll });
+      if (elapsed() >= timeoutMs) { matched = false; break; }
+      if (matched) break;
+      await delay(Math.min(intervalMs, timeoutMs - elapsed()), undefined, { signal: poll });
     }
   } catch (error) {
     signal.throwIfAborted();
-    if (!deadline.aborted) throw error;
+    if (!deadline?.aborted) throw error;
   }
   signal.throwIfAborted();
-  return finish(false);
+  return { capture, focus, data: { ...details, source: "poll", condition, matched, timedOut: !matched, waitedMs: Math.round(elapsed()), samples } };
 }

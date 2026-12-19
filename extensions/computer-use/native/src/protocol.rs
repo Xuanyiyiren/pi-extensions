@@ -81,6 +81,10 @@ pub struct Request {
     pub after: Option<AfterRegion>,
     pub lease: Option<String>,
     pub guard: Option<Window>,
+    // An AT-SPI top level is never a geometric guard or activation target.
+    #[cfg(target_os = "linux")]
+    #[serde(rename = "accessibleWindow")]
+    pub accessible_window: Option<String>,
     pub control: Option<crate::controls::Selector>,
     #[serde(default)]
     pub monitors: Vec<Rect>,
@@ -107,6 +111,8 @@ pub enum Action {
     WaylandStart {
         pointer: bool,
         keyboard: bool,
+        #[serde(default)]
+        controls: bool,
     },
     Windows,
     Focus,
@@ -402,6 +408,21 @@ mod tests {
         other.title = "● Other".into();
         assert!(!base.edit_marker_changed(&other));
     }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wayland_controls_use_one_grant_independent_of_input_devices() {
+        let mut start =
+            serde_json::json!({"action":"waylandStart","pointer":false,"keyboard":false});
+        for expected in [false, true] {
+            let command = serde_json::from_value::<Command>(start.clone()).unwrap();
+            assert!(
+                matches!(command, Command::Desktop(req) if matches!(req.action,
+                Action::WaylandStart { pointer: false, keyboard: false, controls } if controls == expected))
+            );
+            start["controls"] = true.into();
+        }
+    }
+
     #[test]
     fn browser_input_is_always_desktop_bound_and_rejects_arbitrary_commands() {
         let mut message = serde_json::json!({"action":"browser","operation":"click","tab":"abc","port":9222,"element":"dom:0123456789abcdef01234567","remote":true,"lease":"lease","guard":{"id":"123","title":"Test","x":0,"y":0,"width":600,"height":400}});

@@ -3,11 +3,11 @@ import { StringEnum } from "@earendil-works/pi-ai";
 import { Type, type Static } from "typebox";
 import { browserQuery, browserResult, checkBrowserTarget, contentRoles, isBrowserRead, pageSize } from "./browser.ts";
 import { geometry } from "./coordinates.ts";
-import { checkedFocus, decode, desktop, desktopResult, observedFocus, type Desktop, type DesktopWindow } from "./desktop.ts";
+import { capabilities, checkedFocus, decode, desktop, desktopResult, observedFocus, waylandWindow, type AccessState, type Desktop, type DesktopWindow } from "./desktop.ts";
 import { chord, literal, textChunks } from "./keyboard.ts";
-import { planSequence, pointerCommand, sequenceWindow } from "./sequence.ts";
+import { planSequence, pointerCommand, sequenceFailure, sequenceWindow } from "./sequence.ts";
 import type { Target } from "./transport.ts";
-import { checkComparison, eventResult, frame, inputWait, nativeWaitSpec, uiaQuery, uiaSelector, verified, waitUntil, type Result } from "./observe.ts";
+import { beforeWait, checkComparison, eventResult, frame, nativeWaitSpec, pollWait, uiaQuery, uiaSelector, verified, visual, waitSpec, type Observation, type Result } from "./observe.ts";
 
 function choices<const T extends readonly string[]>(values: T, description: string) {
   return Type.Unsafe<T[number]>(StringEnum([...values], { description }));
@@ -74,7 +74,7 @@ export const parameters = Type.Object({
   steps: Type.Optional(Type.Array(step, { minItems: 1, maxItems: 128, description: "For sequence only, up to 128 steps and 18 seconds estimated input. x, y, toX and toY accept expressions such as window.x + 20 or screen.centerY. Set window ID for window.*. Use drag for straight strokes; mousedown, moves and mouseup for paths." })),
   scope: Type.Optional(choices(["monitor", "all", "region", "window"], "Screenshot scope. Defaults to primary monitor, or infers region/window from fields.")),
   monitor: Type.Optional(Type.String({ minLength: 1, description: "Monitor ID from status, for capture or monitor variables." })),
-  window: Type.Optional(Type.String({ minLength: 1, description: "Observed window ID. Guards pointer hits, binds window.* and sets the sequence default. Keyboard input may activate this window if permitted." })),
+  window: Type.Optional(Type.String({ minLength: 1, description: "Observed window ID. Native IDs guard pointer hits, bind window.* and may activate keyboard targets. Wayland wl: IDs only select AT-SPI controls, waits or the already focused keyboard window." })),
   ...pointer, ...keyboard, width: coord, height: coord, ms: waitMs,
   text: Type.Optional(Type.String({ minLength: 1, maxLength: 16384, description: "Standalone type (LF may submit), clipboard write, or browser type. Never send secrets." })),
   method: Type.Optional(choices(["auto", "keyboard", "native", "paste"], "Standalone type. Auto never uses the clipboard; paste requires that feature. Native refuses keyboard fallback.")),
@@ -85,23 +85,25 @@ export const parameters = Type.Object({
   captureAfter: Type.Optional(Type.Union([Type.Boolean(), captureOptions], {
     description: "After input or wait, return a PNG. true uses the specified window or monitor; use an object for another area.",
   })),
-  settleMs: Type.Optional(Type.Integer({ minimum: 0, maximum: 5000, description: "Pause after input, before capture. Defaults to 150 with captureAfter, otherwise 0." })),
+  settleMs: Type.Optional(Type.Integer({ minimum: 0, maximum: 5000, description: "Pause before capture. Default 150 ms with captureAfter, 0 for pixel waits or no capture." })),
   verifyChange: Type.Optional(Type.Boolean({ description: "For input with captureAfter, compare the same area before and after. No retry." })),
   diffOnly: Type.Optional(Type.Boolean({ description: "With verifyChange, show only the changed bounding box; no PNG if identical." })),
   ...changeThresholds,
   verifyRegions: Type.Optional(Type.Array(Type.Object({
     x: Type.Integer(), y: Type.Integer(), width: Type.Integer({ minimum: 1 }), height: Type.Integer({ minimum: 1 }), ...changeThresholds,
-  }, { additionalProperties: false }), { minItems: 1, maxItems: 16, description: "With verifyChange only. Absolute rectangles inside captureAfter. Each must meet its own thresholds for changed:true. No retries." })),
+  }, { additionalProperties: false }), { minItems: 1, maxItems: 16, description: "With verifyChange or a changed wait. Absolute rectangles inside captureAfter. Each must meet its thresholds for changed:true." })),
   tolerance: Type.Optional(Type.Integer({ minimum: 0, maximum: 254, description: "Ignore RGB channel differences up to this value. Default 0." })),
   waitFor: Type.Optional(Type.Object({
-    control: Type.Optional(Type.Object(selector, { additionalProperties: false, description: "Windows control waits require name or automationId; optional role and state." })),
-    event: choices(["windowOpened", "windowClosed", "focusChanged", "foregroundChanged", "controlAppeared", "controlGone", "controlState"], "Windows only. Subscribe before input, check the new state after input. Does not retry."),
-    window: Type.Optional(Type.String({ pattern: "^[0-9]{1,20}$", description: "Observed window ID. Control waits require this or the input window. Not for focusChanged." })),
+    control: Type.Optional(Type.Object(selector, { additionalProperties: false, description: "Unique name or automationId; optional role. State filters only for controlState." })),
+    event: choices(["windowOpened", "windowClosed", "focusChanged", "foregroundChanged", "controlAppeared", "controlGone", "controlState", "changed", "stable"], "Wait after one dispatch. Check status.capabilities.waitFor. Pixel waits need captureAfter; stable means quiet, not necessarily changed."),
+    window: Type.Optional(Type.String({ pattern: "^(?:[0-9]{1,20}|0x[0-9a-fA-F]{1,8}|wl:[0-9a-f]{24})$", description: "Observed window ID. Control waits require this or the input window. Not for focusChanged." })),
     title: Type.Optional(Type.String({ minLength: 1, maxLength: 240, description: "Case-insensitive title substring. Open/close need title or window. Not for focusChanged." })),
     timeoutMs: Type.Optional(Type.Integer({ minimum: 50, maximum: 30000, description: "Wait after input, default 5000 ms. Check waitFor.matched before continuing." })),
+    intervalMs: Type.Optional(Type.Integer({ minimum: 50, maximum: 5000, description: "Poll interval, default 250 ms; Windows event reconciliation 1000 ms." })),
+    stableMs: Type.Optional(Type.Integer({ minimum: 50, maximum: 30000, description: "For stable only, required quiet time, default 500 ms." })),
   }, { additionalProperties: false })),
   control,
-  condition: Type.Optional(choices(["window", "windowGone", "focusChanged", "changed", "stable", "controlAppeared", "controlGone", "controlState"],
+  condition: Type.Optional(choices(["window", "windowGone", "foreground", "focusChanged", "changed", "stable", "controlAppeared", "controlGone", "controlState"],
     "waitUntil only. Use title or window for window conditions, previous focusId for focusChanged, captureAfter for pixel conditions.")),
   title: Type.Optional(Type.String({ minLength: 1, maxLength: 240, description: "Case-insensitive window title substring for waitUntil." })),
   timeoutMs: Type.Optional(Type.Integer({ minimum: 50, maximum: 30000, description: "waitUntil deadline, default 5000 ms." })),
@@ -123,10 +125,20 @@ function validatePng(png: Buffer, area: { width: number; height: number }) {
   }
 }
 
+// A dispatch, a stable focus hint and a screenshot are not assertions about
+// the application. Only explicit checks contribute to the verification result.
+function receipt(result: Result, input: boolean): Result {
+  if (!input) return result;
+  const d = result.data as { verified?: boolean; changed?: boolean; waitFor?: { matched: boolean }; foreground?: boolean; clipboardChanged?: boolean };
+  const checks = [d.verified, d.changed, d.waitFor?.matched, d.foreground, d.clipboardChanged].filter(v => v !== undefined);
+  const verification = !checks.length ? "notRequested" : checks.every(Boolean) ? "matched" : "unmatched";
+  return { ...result, data: { ...d, verification } };
+}
+
 export async function perform(
   target: Target, args: Args, signal: AbortSignal,
   beforeInput?: (desktop: Desktop) => Promise<void>,
-  session: { readonly lease?: string; readonly windowManagement?: boolean } = {},
+  session: { readonly lease?: string; readonly windowManagement?: boolean; readonly access?: AccessState } = {},
 ): Promise<Result> {
   const { action } = args;
   checkBrowserTarget(args);
@@ -134,8 +146,9 @@ export async function perform(
     const window = sequenceWindow(args);
     if (window !== args.window) args = { ...args, window };
   }
+  const accessible = waylandWindow(args.window);
   const shot: Args | undefined = args.captureAfter ? {
-    ...(args.captureAfter === true ? { window: action === "window" ? undefined : args.window, monitor: args.monitor } : args.captureAfter), action: "screenshot",
+    ...(args.captureAfter === true ? { window: action === "window" || accessible ? undefined : args.window, monitor: args.monitor } : args.captureAfter), action: "screenshot",
   } : undefined;
   if (shot && args.captureAfter !== true) {
     // Only inherit selectors that the crop actually references. An unrelated
@@ -210,26 +223,36 @@ export async function perform(
     }
     only("window", "element", "operation", ...resultFields);
   } else if (args.element !== undefined || args.operation !== undefined) throw new Error("element and operation require uia, control or browser");
-  const eventWait = args.waitFor === undefined ? undefined : inputWait(args.waitFor, args.window);
   const input = isInput(args) || clipboardKey;
-  if (eventWait && !input) throw new Error("waitFor requires input");
-  if (eventWait && !target.windowsEvents) throw new Error("waitFor requires Windows desktop events");
+  if (args.waitFor !== undefined && !input) throw new Error("waitFor requires input");
+  const wait = waitSpec(args, !!target.windowsEvents);
+  const pixelWait = visual(wait);
+  const eventWait = target.windowsEvents && !pixelWait ? wait : undefined;
+  const polling = eventWait ? undefined : wait;
+  const wayland = session.access?.sharing === "wayland-portal";
+  if (wait?.window && wayland !== waylandWindow(wait.window)) throw new Error("Wait window belongs to a different backend");
+  const observe: Observation = {
+    wayland,
+    get persistent() { return target.persistent; },
+    capture: (poll = signal) => perform(target, shot!, poll, undefined, session),
+    probe: (kind, poll = signal) => desktop(target, kind, poll),
+    find: (window, control, poll = signal) => perform(target, { action: "find", window, control }, poll, undefined, session),
+  };
   if (action === "waitUntil") {
-    return waitUntil(args, signal, {
-      nativeWait: target.windowsEvents ? async wait => {
-        const raw = await target.invoke({ action, eventWait: nativeWaitSpec(wait), lease: session.lease }, signal);
-        signal.throwIfAborted();
-        return { data: eventResult(decode(raw), wait) };
-      } : undefined,
-      capture: poll => perform(target, shot!, poll, undefined, session),
-      probe: (kind, poll) => desktop(target, kind, poll),
-    });
+    if (eventWait) {
+      const raw = await target.invoke({ action, eventWait: nativeWaitSpec(eventWait), lease: session.lease }, signal);
+      signal.throwIfAborted();
+      return { data: eventResult(decode(raw), eventWait) };
+    }
+    const { capture, data } = await pollWait(args, wait!, signal, observe);
+    return { data: { ...capture?.data, ...data }, png: capture?.png };
   }
   if ([args.condition, args.timeoutMs, args.intervalMs, args.stableMs, args.title, action === "find" ? undefined : args.control].some(v => v !== undefined)) {
     throw new Error("Condition options require waitUntil");
   }
   if (args.verifyChange && (!input || !shot)) throw new Error("verifyChange requires input and captureAfter");
-  if (!args.verifyChange && (args.diffOnly || args.verifyRegions !== undefined || args.minChangedPixels !== undefined ||
+  if (args.diffOnly && !args.verifyChange) throw new Error("diffOnly requires verifyChange");
+  if (!args.verifyChange && !pixelWait && (args.verifyRegions !== undefined || args.minChangedPixels !== undefined ||
       args.minChangedWidth !== undefined || args.minChangedHeight !== undefined || args.tolerance !== undefined)) {
     throw new Error("Comparison options require verifyChange or a visual wait");
   }
@@ -245,29 +268,35 @@ export async function perform(
   let baseline: ReturnType<typeof frame> | undefined;
   // Validate the requested crop before sending any input, then resample geometry
   // after the action (the target may have moved or changed its title).
-  const settleMs = args.settleMs ?? (shot && action !== "wait" ? 150 : 0);
+  const settleMs = args.settleMs ?? (shot && !pixelWait && action !== "wait" ? 150 : 0);
+  let prior: Awaited<ReturnType<typeof beforeWait>> = {};
   let afterRegion: { x: number; y: number; width: number; height: number; settleMs: number; monitors: object[] } | undefined;
   let inlinePng: Buffer | undefined;
-  function checkCapture(d: Desktop) {
+  let inputDesktop: Desktop;
+  function checkObservation(d: Desktop) {
+    inputDesktop = d;
+    if (args.verifyText && action === "type" && d.platform === "darwin") throw new Error("Exact AX verification is unavailable. No text sent.");
     if (eventWait && !d.nativeEvents) throw new Error("Windows helper does not support event waits; no input sent");
+    if (args.waitFor && !capabilities(d, target, session.access).waitFor.includes(args.waitFor.event)) {
+      throw new Error(`Wait for ${args.waitFor.event} unavailable on this desktop; no input sent`);
+    }
     if (!shot) return;
     if (!d.capture) throw new Error("Capture unavailable. " + d.notes.join(" "));
     const windows = d.windows ?? (d.focused?.window ? [d.focused.window] : []);
     const area = geometry({ ...d, windows }, shot).capture();
-    if (args.verifyChange) checkComparison(area, args);
+    if (args.verifyChange || pixelWait) checkComparison(area, args);
     // Dynamic expressions, window crops and monitor selections must resolve
     // against a fresh post-action desktop. Only fold literal regions into input.
-    if (target.inlineRegion && !shot.window && !shot.monitor && settleMs <= 1000
+    if (!polling && target.inlineRegion && !shot.window && !shot.monitor && settleMs <= 1000
       && [shot.x, shot.y, shot.width, shot.height].every(Number.isSafeInteger)) {
       const monitors = d.monitors.map(({ x, y, width, height }) => ({ x, y, width, height }));
       afterRegion = { ...area, settleMs, monitors };
     }
   }
   async function sendInput(command: { action: string; [key: string]: unknown }) {
-    if (args.verifyChange) {
-      baseline = frame(await perform(target, shot!, signal, undefined, session), args);
-      signal.throwIfAborted();
-    }
+    if (args.verifyChange || wait?.condition === "changed") baseline = frame(await observe.capture(), args);
+    if (polling) prior = await beforeWait(polling, observe);
+    signal.throwIfAborted();
     const raw = await target.invoke({ ...command, afterRegion, eventWait: nativeWaitSpec(eventWait), lease: session.lease }, signal);
     signal.throwIfAborted();
     if (!afterRegion) return decode(raw);
@@ -283,21 +312,56 @@ export async function perform(
       throw new Error(`Input was dispatched but capture is invalid. Observe before retrying: ${error instanceof Error ? error.message : error}`);
     }
   }
-  async function finish(data: object, reply?: { waitFor?: unknown; focusAfter?: unknown }): Promise<Result> {
-    if (eventWait) data = { ...data, waitFor: { ...eventResult(reply?.waitFor, eventWait), event: args.waitFor!.event } };
-    if (reply?.focusAfter !== undefined) data = { ...data, ...observedFocus(reply.focusAfter) };
-    if (!inlinePng && settleMs) await delay(settleMs, undefined, { signal });
-    if (!shot) return { data };
+  async function finish(data: object, reply?: { waitFor?: unknown; focusAfter?: unknown }, inputFocusId?: string): Promise<Result> {
+    let sampled: Result | undefined;
+    let focus = reply?.focusAfter;
+    let sampledFocus = false;
+    let changedTo: string | undefined;
+    if (wait) {
+      let state;
+      if (eventWait) state = eventResult(reply?.waitFor, eventWait);
+      else {
+        try {
+          if (pixelWait && settleMs) await delay(settleMs, undefined, { signal });
+          const result = await pollWait(args, wait, signal, observe, { ...prior, frame: baseline });
+          sampled = result.capture;
+          state = result.data;
+          // A delayed change can supersede the worker's immediate hint. A
+          // single newer sample is observable but is not a settled pair.
+          const f = result.focus;
+          if (f) {
+            sampledFocus = f.focusId !== (focus as { focusId?: string } | null)?.focusId;
+            focus = { focusId: f.focusId, window: f.window?.id, role: f.element?.role,
+              textInput: f.textInput, nativeInsert: f.nativeInsert };
+          }
+        } catch (error) {
+          signal.throwIfAborted();
+          throw new Error(`Input dispatched but wait failed. Observe before continuing; do not replay: ${error instanceof Error ? error.message : error}`);
+        }
+      }
+      if (wait.condition === "focusChanged" && state.matched) changedTo = state.focusId;
+      data = { ...data, waitFor: { ...state, event: args.waitFor!.event } };
+    }
+    if (inputFocusId) data = { ...data, inputFocusId };
+    if (focus !== undefined) {
+      const hint = observedFocus(focus, inputDesktop, inputFocusId ?? prior.focusId, sampledFocus);
+      data = { ...data, ...(changedTo && hint.focusId === changedTo && { focusChanged: true }), ...hint };
+      if (action === "window" && args.operation === "activate" && !target.windowsEvents && hint.focusWindow) {
+        data = { ...data, foreground: hint.focusWindow === args.window };
+      }
+    }
+    if (!pixelWait && !inlinePng && settleMs) await delay(settleMs, undefined, { signal });
+    if (!shot || (pixelWait && !sampled)) return receipt({ data }, input);
     try {
       let result: Result;
       if (inlinePng && afterRegion) {
         const { x, y, width, height } = afterRegion;
         result = { data: { ...data, area: { x, y, width, height }, mapping }, png: inlinePng };
       } else {
-        const capture = await perform(target, shot, signal, undefined, session);
+        const capture = sampled ?? await observe.capture();
         result = { data: { ...data, ...capture.data }, png: capture.png };
       }
-      return baseline ? verified(baseline, result, args) : result;
+      return receipt(args.verifyChange && baseline ? verified(baseline, result, args) : result, input);
     } catch (error) {
       signal.throwIfAborted();
       throw new Error(`Action completed but capture failed. Observe before retrying: ${error instanceof Error ? error.message : error}`);
@@ -334,12 +398,12 @@ export async function perform(
     // exact receiver once, then pin all parts to it; never reactivate on drift.
     let guard: DesktopWindow | undefined;
     let d: Desktop;
-    if (keyboard && args.window !== undefined) {
+    if (keyboard && args.window !== undefined && !accessible) {
       const list = await desktop(target, "windows", signal);
       guard = geometry(list, { window: args.window }).win!;
       if (!list.keyboard || !list.focusAvailable) throw new Error("Keyboard or focus unavailable. " + list.notes.join(" "));
       if (requireNative && !list.nativeText) throw new Error("Native insertion or verification is unavailable for this request");
-      checkCapture(list);
+      checkObservation(list);
       await beforeInput?.(list);
       signal.throwIfAborted();
       d = desktopResult(target, "focus", await target.invoke({ action: "prepareKeyboard", guard,
@@ -352,21 +416,21 @@ export async function perform(
     if (!d.keyboard) throw new Error("Keyboard input unavailable. " + d.notes.join(" "));
     if ((action === "type" || clipboardKey) && f.element?.password) throw new Error("Cannot type into a protected field or copy from it");
     if (action === "type" && f.textInput === false) {
-      throw new Error("No verified writable text field. No text sent. Focus the editor and check the selection before typing.");
+      throw new Error("No verified writable text field. No text sent. Focus a non-password editor and check the selection before typing.");
     }
     if (d.portal && method === "paste") throw new Error("Clipboard paste is unavailable on Wayland");
     if (clipboardKey) {
-      if (!f.window) throw new Error("Clipboard operations are unavailable on Wayland");
+      if (d.portal || !f.window) throw new Error("Clipboard operations are unavailable on Wayland");
       if (!guard) {
-        checkCapture(shot?.window && shot.window !== f.window.id ? await desktop(target, "windows", signal) : d);
+        checkObservation(shot?.window && shot.window !== f.window.id ? await desktop(target, "windows", signal) : d);
         await beforeInput?.(d);
       }
       signal.throwIfAborted();
       const operation = args.operation;
       const result = await sendInput({ action, operation: operation === "copy" ? "copy" : "pasteCurrent", focusId: f.focusId });
       if (result?.sent !== true) throw new Error("Clipboard shortcut not confirmed. Observe before retrying.");
-      return finish({ sent: true, operation, window: f.window.id, focusId: f.focusId,
-        ...(operation === "copy" && { clipboardChanged: result.clipboardChanged === true }) }, result);
+      return finish({ sent: true, operation, window: f.window.id,
+        ...(operation === "copy" && { clipboardChanged: result.clipboardChanged === true }) }, result, f.focusId);
     }
     const direct = requireNative || (f.nativeInsert === true && (preferNative ||
       (d.portal === "active" && text && method === "auto" && !args.typeDelayMs)));
@@ -380,7 +444,7 @@ export async function perform(
     const parts = !text ? [{ action, chord: key }] : method === "paste" ? [{ action: "clipboard", operation: "paste", text }]
       : direct ? [{ action: "insert", text, verifyText: args.verifyText }] : keys ?? planKeys(text);
     if (!guard) {
-      checkCapture(shot?.window && shot.window !== f.window?.id ? await desktop(target, "windows", signal) : d);
+      checkObservation(shot?.window && shot.window !== f.window?.id ? await desktop(target, "windows", signal) : d);
       await beforeInput?.(d);
     }
     let result;
@@ -393,32 +457,37 @@ export async function perform(
       const command = { ...part, focusId: f.focusId, ...(checkFrame && { guard }) };
       try {
         result = i + 1 === parts.length ? await sendInput(command) : decode(await target.invoke({ ...command, lease: session.lease }, signal));
-        if (result?.sent !== true || (args.verifyText && !result.verified)) throw new Error("Keyboard input was not confirmed. Check focus before retrying.");
+        if (result?.sent !== true || (args.verifyText && result.verified !== true)) throw new Error("Keyboard input was not confirmed. Check focus before retrying.");
       } catch (error) {
         if (!i) throw error;
         throw new Error(`Part ${i + 1} failed after partial input. Observe before retrying: ${error instanceof Error ? error.message : error}`);
       }
     }
     return finish({ sent: true, window: f.window?.id,
-      ...(action === "key" ? { inputFocusId: f.focusId } : { focusId: f.focusId }),
       ...(parts.length > 1 && { parts: parts.length }), ...(args.verifyText && { verified: true }),
       ...(action === "type" && ["replaceSelection", "insertText", "sendInput", "keyboard", "paste"].includes(result.typeMethod) && { typeMethod: result.typeMethod }),
-      ...(inlinePng && { cursor: result.cursor, systemCursor: result.cursor }) }, result);
+      ...(inlinePng && { cursor: result.cursor, systemCursor: result.cursor }) }, result, f.focusId);
   }
   const hasTargets = args.window !== undefined || args.steps?.some(s => s.window !== undefined);
-  const d = await desktop(target, action === "windows" || hasTargets || shot?.window ? "windows" : "status", signal);
+  const controlTarget = accessible && (action === "inspect" || action === "find" || action === "control");
+  // The worker resolves wl: directly, without collecting unrelated titles or
+  // inventing window geometry. A native guard still requires a window probe.
+  const d = await desktop(target, action === "windows" || (hasTargets && !controlTarget) || shot?.window ? "windows" : "status", signal);
   if (d.portal === "pending") {
-    if (action === "status") return { data: d };
+    if (action === "status") return { data: { ...d, capabilities: capabilities(d, target, session.access) } };
     throw new Error("Wayland portal stopped: no active sharing session");
   }
   d.systemCursor = d.cursor;
   const canRestore = action === "window" && (args.operation === "restore" || args.operation === "activate");
-  const { screen, win, point, capture, dimension } = geometry(canRestore ? { ...d, windows: [...(d.windows ?? []), ...(d.minimized ?? [])] } : d, args);
-  if (action === "status" || action === "windows") return { data: { ...d, screen } };
-  const guard = win ? { guard: win } : {};
+  if (controlTarget && (!d.portal || !d.listWindows || !d.controls)) throw new Error("Wayland AT-SPI controls unavailable");
+  const { screen, win, point, capture, dimension } = geometry(canRestore ? { ...d, windows: [...(d.windows ?? []), ...(d.minimized ?? [])] } : d,
+    controlTarget ? { ...args, window: undefined } : args);
+  if (action === "status") return { data: { ...d, screen, capabilities: capabilities(d, target, session.access) } };
+  if (action === "windows") return { data: { ...d, screen } };
+  const guard = controlTarget ? { accessibleWindow: args.window } : win ? { guard: win } : {};
   if (action === "inspect" || action === "find") {
     if (!d.uia && !d.controls) throw new Error("Accessibility inspection unavailable on this desktop");
-    if (!win) throw new Error("Select a visible window ID from windows");
+    if (!win && !controlTarget) throw new Error("Select a visible window ID from windows");
     const uia = d.controls === "uia" || d.uia;
     const control = args.control && uia ? uiaSelector(args.control) : args.control;
     const query = control && uia ? uiaQuery(control) : control;
@@ -444,7 +513,7 @@ export async function perform(
       if (width < 1 || height < 1 || width > 32767 || height > 32767) throw new Error("Invalid window size");
       fields = { width, height };
     }
-    checkCapture(d);
+    checkObservation(d);
     await beforeInput?.(d);
     signal.throwIfAborted();
     const result = await sendInput({ action, ...guard, operation, ...fields });
@@ -456,15 +525,16 @@ export async function perform(
     return finish({ sent: true, window: win.id, operation, ...(args.verifyText && { verified: true }) }, result);
   }
   if (action === "uia" || action === "control") {
-    if (!win || !(d.uia && d.uiaActions || d.controls && d.controls !== "uia")) throw new Error("UI Automation input unavailable. Inspect a visible window first.");
+    if (controlTarget && !capabilities(d, target, session.access).controlInput) throw new Error("Wayland control actions require a pointer grant.");
+    if ((!win && !controlTarget) || !(d.uia && d.uiaActions || d.controls && d.controls !== "uia")) throw new Error("UI Automation input unavailable. Inspect a visible window first.");
     if (!args.element?.startsWith(`${d.controls ?? "uia"}:`)) throw new Error("Wrong element provider. Inspect again.");
-    checkCapture(d);
+    checkObservation(d);
     await beforeInput?.(d);
     signal.throwIfAborted();
     const { element, operation } = args;
     const result = await sendInput({ action: "uia", ...guard, element, operation });
     if (result?.sent !== true) throw new Error("UIA operation not confirmed. Inspect before retrying.");
-    return finish({ sent: true, window: win.id, element, operation }, result);
+    return finish({ sent: true, window: args.window, element, operation }, result);
   }
   if (action === "screenshot") {
     if (!d.capture) throw new Error("Capture unavailable. " + d.notes.join(" "));
@@ -474,7 +544,7 @@ export async function perform(
     return { data: { area, cursor: d.cursor, systemCursor: d.systemCursor, mapping }, png };
   }
   if (!isInput(args)) throw new Error("Unknown computer action");
-  checkCapture(d);
+  checkObservation(d);
   const monitors = d.monitors.map(({ x, y, width, height }) => ({ x, y, width, height }));
   const plan = action === "sequence" ? planSequence(args, d, !!beforeInput) : undefined;
   const steps = plan?.steps;
@@ -486,23 +556,13 @@ export async function perform(
   await beforeInput?.(d);
   signal.throwIfAborted();
   const result = await sendInput({ ...command, ...guard, monitors }).catch(error => {
-    if (plan && error instanceof Error) {
-      const match = /^Step (\d+):/.exec(error.message);
-      const source = match && plan.source[Number(match[1]) - 1];
-      if (source) {
-        const message = error.message.replace(match![0], `Step ${source}:`);
-        if (message.includes(": preflight failed before any input:")) throw new Error(message);
-        const partial = message.includes("No text sent.") ? "" : " The failed step may have partially executed.";
-        throw new Error(`${message} Completed ${source - 1}/${args.steps!.length} steps before this step.${partial} Observe before continuing; do not replay.`);
-      }
-    }
-    throw error;
+    throw plan ? sequenceFailure(error, args.steps!.length, plan.source) : error;
   });
   if (steps && result?.completed !== steps.length) throw new Error("Sequence incomplete. Observe the desktop before retrying.");
   if (d.portal === "active") {
     if (result?.sent !== true) throw new Error("Wayland input not confirmed. Observe before retrying.");
     return finish({ sent: true, ...(steps ? { completed: args.steps!.length } : { requestedPoint: start }) }, result);
   }
-  if (!Number.isSafeInteger(result?.cursor?.x) || !Number.isSafeInteger(result?.cursor?.y)) throw new Error("Cannot verify system cursor position");
-  return finish({ ...start, ...(steps && { completed: args.steps!.length }), cursor: result.cursor, systemCursor: result.cursor }, result);
+  if (result?.sent === false || !Number.isSafeInteger(result?.cursor?.x) || !Number.isSafeInteger(result?.cursor?.y)) throw new Error("Cannot verify system cursor position");
+  return finish({ sent: true, ...start, ...(steps && { completed: args.steps!.length }), cursor: result.cursor, systemCursor: result.cursor }, result);
 }

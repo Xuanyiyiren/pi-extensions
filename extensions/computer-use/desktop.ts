@@ -2,26 +2,34 @@
 // the same desktop model whether the helper is local or reached over SSH.
 import type { Args } from "./computer.ts";
 import { isRect, type Monitor, type Point, type Rect } from "./coordinates.ts";
-import type { Scope } from "./features.ts";
+import { featureDefaults, type Scope } from "./features.ts";
 import type { Target } from "./transport.ts";
 
 export interface DesktopWindow extends Rect { id: string; title: string; pid?: number; owner?: string }
+interface AccessibleWindow { id: string; title: string; titleTruncated?: true; provider: "atspi" }
+export type WindowInfo = DesktopWindow | AccessibleWindow;
+export function waylandWindow(id: unknown): id is `wl:${string}` {
+  return typeof id === "string" && /^wl:[a-f0-9]{24}$/.test(id);
+}
 export interface Focus {
   focusId: string;
   nativeInsert?: boolean;
   textInput?: boolean;
   imeMode?: "native" | "alphanumeric" | "closed" | "unknown";
-  window: DesktopWindow;
+  window: WindowInfo;
   element?: { role?: string; name?: string; password?: boolean; enabled?: boolean; bounds?: Rect };
 }
 export interface Desktop {
+  platform?: "x11" | "wayland" | "darwin" | "win32";
+  windowsTruncated?: boolean;
   /** Wayland exposes a chosen stream, not a global desktop or cursor. */
   portal?: "pending" | "active";
   windowsSessionId?: number;
   monitors: Monitor[];
   cursor?: Point;
   systemCursor?: Point;
-  windows?: DesktopWindow[];
+  windows?: WindowInfo[];
+  activeWindow?: string;
   minimized?: DesktopWindow[];
   controls?: "uia" | "ax" | "atspi";
   nativeText?: boolean;
@@ -38,7 +46,61 @@ export interface Desktop {
 }
 
 type Probe = "status" | "windows" | "focus";
-type NativeDesktop = Omit<Desktop, "notes"> & { platform?: string; inputMonitoring?: boolean };
+type NativeDesktop = Omit<Desktop, "notes"> & { inputMonitoring?: boolean };
+
+// Feature grants are policy, not a promise that the backend can perform an
+// operation. Report their intersection without probing applications or CDP.
+export interface AccessState { features: Scope; readOnly: boolean; session: string; sharing?: string }
+export function capabilities(d: Desktop, target: Target, access?: AccessState) {
+  const scope = access?.features ?? featureDefaults(undefined);
+  const open = access?.session !== "stopped";
+  const input = open && !access?.readOnly;
+  const capture = open && scope.capture && d.capture;
+  const pointer = input && scope.pointer && d.mouse;
+  const focus = open && d.focusAvailable;
+  const keyboard = input && focus && scope.keyboard && d.keyboard;
+  const nativeText = keyboard && !!d.nativeText;
+  // Only Wayland gets its window list from the accessibility provider.
+  const windows = open && d.listWindows && (!d.portal || scope.controls);
+  const windowManagement = input && windows && !d.portal && scope.windowManagement && (d.platform !== "darwin" || focus);
+  const controls = windows && scope.controls && !!(d.controls || d.uia);
+  const controlInput = input && controls && (!d.portal || pointer) && (!d.uia || !!d.uiaActions);
+  const clipboard = input && !d.portal;
+  const events = !target.windowsEvents || d.nativeEvents === true;
+  const waitFor: NonNullable<Args["waitFor"]>["event"][] = [];
+  const waitUntil: NonNullable<Args["condition"]>[] = [];
+  if (capture) {
+    waitFor.push("changed", "stable");
+    waitUntil.push("changed", "stable");
+  }
+  if (events && focus) {
+    waitFor.push("focusChanged");
+    waitUntil.push("focusChanged");
+  }
+  if (events && windows) {
+    waitFor.push("windowOpened", "windowClosed");
+    waitUntil.push("window", "windowGone");
+    if (focus || d.portal === "active") {
+      waitFor.push("foregroundChanged");
+      waitUntil.push("foreground");
+    }
+    if (controls) {
+      waitFor.push("controlAppeared", "controlGone", "controlState");
+      waitUntil.push("controlAppeared", "controlGone", "controlState");
+    }
+  }
+  const browserInput = input && !d.portal && scope.browserRead && scope.browserInput && windows && focus;
+  return {
+    capture, pointer, keyboard, focus, windows, windowManagement, controls, controlInput,
+    nativeText, verifyText: nativeText && d.platform !== "darwin",
+    clipboardRead: clipboard && scope.clipboardRead,
+    clipboardWrite: clipboard && scope.clipboardWrite && (d.platform !== "x11" || target.persistent !== false),
+    paste: clipboard && keyboard && scope.paste,
+    browserRead: open && scope.browserRead ? "unprobed" : false,
+    browserInput: browserInput ? "unprobed" : false,
+    waitFor: pointer || keyboard || windowManagement || controlInput || browserInput ? waitFor : [], waitUntil,
+  };
+}
 
 export function decode(data: Buffer) {
   try {
@@ -55,17 +117,36 @@ export async function desktop(target: Target, action: Probe, signal: AbortSignal
 // Reject unsupported requests before opening the chooser. A preflight error
 // is not a denial or revocation of a sharing session.
 export function waylandDevices(args: Args, selected: Scope, control: boolean) {
-  if (args.window !== undefined || args.steps?.some(step => step.window !== undefined || step.method === "paste")
-    || args.method === "paste" || ["windows", "window", "inspect", "find", "control", "uia", "clipboard", "browser"].includes(args.action)) {
-    throw new Error("Wayland does not expose window IDs, native controls, clipboard or foreground CDP input. Use screen coordinates or focusId.");
+  const wait = args.waitFor?.event ?? args.condition;
+  const windowWait = wait && !["focusChanged", "changed", "stable"].includes(wait);
+  const target = ["inspect", "find", "control"].includes(args.action);
+  const keyboard = ["focus", "key", "type"].includes(args.action);
+  const crop = typeof args.captureAfter === "object" ? args.captureAfter : undefined;
+  if (!selected.controls && (windowWait || target || args.action === "windows" || (keyboard && args.window))) {
+    throw new Error("Computer feature controls is disabled for this session. Wayland windows require AT-SPI controls.");
+  }
+  if ((args.window !== undefined && (!(target || keyboard || args.action === "waitUntil") || !waylandWindow(args.window)))
+    || (args.waitFor?.window !== undefined && !waylandWindow(args.waitFor.window))
+    || (target && !args.window) || crop?.window !== undefined || crop?.scope === "window" || args.scope === "window"
+    || args.steps?.some(step => step.window !== undefined)) {
+    throw new Error("Wayland window IDs (wl:) identify accessible controls, waits or the current keyboard target, never screen coordinates.");
+  }
+  if ((wait === "focusChanged" || args.action === "focus") && (!control || !selected.keyboard)) {
+    throw new Error("Wayland focus requires a keyboard grant.");
+  }
+  if (args.steps?.some(step => step.method === "paste") || args.method === "paste"
+    || ["window", "uia", "clipboard", "browser"].includes(args.action)) {
+    throw new Error("Wayland does not support window management, UIA, clipboard or foreground CDP input.");
   }
   if (!selected.capture) throw new Error("Wayland sharing requires the capture feature.");
-  return { pointer: control && selected.pointer, keyboard: control && selected.keyboard };
+  if (args.action === "control" && !selected.pointer) throw new Error("Wayland control actions require a pointer grant.");
+  return { pointer: control && selected.pointer, keyboard: control && selected.keyboard, controls: selected.controls };
 }
 
-export async function startWayland(target: Target, pointer: boolean, keyboard: boolean, signal: AbortSignal) {
-  const d = desktopResult(target, "status", await target.invoke({ action: "waylandStart", pointer, keyboard }, signal));
-  if (d.portal !== "active" || !d.capture || (d.mouse && !pointer) || (d.keyboard && !keyboard)) {
+export async function startWayland(target: Target, request: ReturnType<typeof waylandDevices>, signal: AbortSignal) {
+  const d = desktopResult(target, "status", await target.invoke({ action: "waylandStart", ...request }, signal));
+  if (d.portal !== "active" || !d.capture || (d.mouse && !request.pointer) || (d.keyboard && !request.keyboard)
+    || (d.listWindows && !request.controls)) {
     throw new Error("Unexpected Wayland portal grant");
   }
   return d;
@@ -74,10 +155,20 @@ export async function startWayland(target: Target, pointer: boolean, keyboard: b
 function validLayout(raw: NativeDesktop, action: Probe): boolean {
   if (!Array.isArray(raw?.monitors) || !raw.monitors.every(isRect)) return false;
   if (raw.platform !== "wayland") return raw.portal === undefined && raw.monitors.length > 0;
-  if (raw.listWindows || raw.uia || raw.cursor || raw.windowsSessionId) return false;
+  if (raw.uia || raw.cursor || raw.windowsSessionId || raw.minimized || raw.focusAvailable !== raw.keyboard
+    || raw.controls !== (raw.listWindows ? "atspi" : undefined)) return false;
   if (raw.portal === "pending") {
-    return action === "status" && !raw.monitors.length && !raw.mouse && !raw.capture && !raw.keyboard && !raw.focusAvailable;
+    return action === "status" && !raw.monitors.length && !raw.mouse && !raw.capture && !raw.keyboard
+      && !raw.listWindows && !raw.windows && !raw.focused && raw.activeWindow === undefined;
   }
+  const valid = (w: WindowInfo) => !!w && typeof w === "object" && "provider" in w && w.provider === "atspi" && waylandWindow(w.id)
+    && typeof w.title === "string" && [...w.title].length <= 240 && (w.titleTruncated === undefined || w.titleTruncated === true)
+    && Object.keys(w).every(k => ["id", "title", "titleTruncated", "provider"].includes(k));
+  if (raw.windowsTruncated !== undefined && typeof raw.windowsTruncated !== "boolean") return false;
+  if (raw.windows !== undefined && (action !== "windows" || !raw.listWindows || !Array.isArray(raw.windows)
+    || raw.windows.length > 150 || !raw.windows.every(valid) || new Set(raw.windows.map(w => w.id)).size !== raw.windows.length)) return false;
+  if (raw.activeWindow !== undefined && !raw.windows?.some(w => w.id === raw.activeWindow)) return false;
+  if (raw.focused && (action !== "focus" || !raw.keyboard || (raw.focused.window && (!raw.listWindows || !valid(raw.focused.window))))) return false;
   // An active Portal has a single stream-local coordinate system.
   return raw.portal === "active" && raw.capture && raw.monitors.length === 1
     && raw.monitors[0].x === 0 && raw.monitors[0].y === 0;
@@ -93,12 +184,14 @@ export function desktopResult(target: Target, action: Probe, data: Buffer): Desk
   // The bridge reports observed capabilities. Permission guidance and the
   // public tool result are owned by the host, not three platform workers.
   const { platform, inputMonitoring, ...state } = raw;
-  const d: Desktop = { ...state, notes: [] };
+  const d: Desktop = { ...state, platform, notes: [] };
   if (platform === "x11" && !d.mouse) d.notes.push("XTEST unavailable");
   if (d.portal === "pending") d.notes.push("Wayland: start to request sharing on the target desktop. No monitor selected yet.");
   else if (d.portal === "active") {
-    d.notes.push("Wayland: coordinates are pixels of the shared monitor. No window IDs or system cursor. Stop via system sharing controls or /computer stop.");
-    if (d.keyboard) d.notes.push("Use focus and focusId without window. Keyboard requires an unambiguous AT-SPI receiver.");
+    d.notes.push("Wayland: use shared-monitor pixels, not window geometry or cursor. Stop via system sharing controls or /computer stop.");
+    if (d.listWindows) d.notes.push("AT-SPI windows can be on other monitors. wl: IDs are not screen coordinates or management handles.");
+    else d.notes.push("Wayland windows require the controls feature and a local AT-SPI service at session start.");
+    if (d.keyboard) d.notes.push("Keyboard requires an unambiguous AT-SPI receiver. Check focus and use focusId.");
   }
   if (d.controls && !["uia", "ax", "atspi"].includes(d.controls)) throw new Error("Invalid control provider");
   if (platform === "darwin") {
@@ -114,11 +207,11 @@ export function desktopResult(target: Target, action: Probe, data: Buffer): Desk
 
 export function checkedFocus(d: Desktop, args: Pick<Args, "window" | "focusId">, guard?: DesktopWindow) {
   const f = d.focused;
-  if (!d.focusAvailable || !f?.focusId || (d.portal !== "active" && (!f.window?.id || !isRect(f.window)))) {
+  if (!d.focusAvailable || !f?.focusId || (d.portal !== "active" && (!f.window?.id || "provider" in f.window || !isRect(f.window)))) {
     throw new Error("No keyboard focus detected. " + d.notes.join(" "));
   }
   // Only Windows can attest an untitled panel owned by the guarded window.
-  const owned = d.windowsSessionId && f.window && f.window.owner === args.window && f.window.title === "" && f.window.pid
+  const owned = d.windowsSessionId && f.window && "owner" in f.window && f.window.owner === args.window && f.window.title === "" && f.window.pid
     && (!guard || f.window.pid === guard.pid);
   if ((args.window !== undefined && args.window !== f.window?.id && !owned)
     || (args.focusId !== undefined && args.focusId !== f.focusId)) {
@@ -127,12 +220,29 @@ export function checkedFocus(d: Desktop, args: Pick<Args, "window" | "focusId">,
   return f;
 }
 
+interface FocusHint {
+  focusStatus: "stable" | "observed" | "unavailable";
+  focusId?: string;
+  focusWindow?: string;
+  focusChanged?: boolean;
+  focusRole?: string;
+  textInput?: boolean;
+  nativeInsert?: boolean;
+}
+
 // Dispatch and post-input focus are separate facts: a dialog may now own
 // focus. An inconclusive sample cannot undo input or justify repeating it.
-export function observedFocus(raw: unknown) {
-  const hint = raw as { focusId?: unknown; window?: unknown; role?: unknown } | null;
+export function observedFocus(raw: unknown, d: Desktop, previous?: string, sampled = false): FocusHint {
+  const hint = raw as { focusId?: unknown; window?: unknown; role?: unknown; textInput?: unknown; nativeInsert?: unknown } | null;
+  const stream = d.portal === "active";
   if (typeof hint?.focusId !== "string" || !hint.focusId || hint.focusId.length > 512 || /[\x00-\x1f\x7f-\x9f]/.test(hint.focusId)
-    || typeof hint.window !== "string" || !/^(?:0x[0-9a-f]+|\d{1,20})$/i.test(hint.window)) return { focusStatus: "unavailable" };
-  const { focusId, window: focusWindow, role } = hint;
-  return { focusId, focusWindow, ...(typeof role === "string" && /^[a-zA-Z.]{1,70}$/.test(role) && { focusRole: role }) };
+    || (stream ? !d.keyboard || (hint.window !== undefined && (!d.listWindows || !waylandWindow(hint.window)))
+      : typeof hint.window !== "string" || !/^(?:0x[0-9a-f]+|\d{1,20})$/i.test(hint.window))) return { focusStatus: "unavailable" };
+  const { focusId, window: focusWindow, role, textInput, nativeInsert } = hint;
+  return { focusStatus: sampled ? "observed" : "stable", focusId, ...(typeof focusWindow === "string" && { focusWindow }),
+    ...(previous && { focusChanged: previous !== focusId }),
+    ...(typeof role === "string" && /^[a-zA-Z.]{1,70}$/.test(role) && { focusRole: role }),
+    ...(typeof textInput === "boolean" && { textInput }),
+    ...(typeof nativeInsert === "boolean" && { nativeInsert: textInput === true && nativeInsert }),
+  };
 }

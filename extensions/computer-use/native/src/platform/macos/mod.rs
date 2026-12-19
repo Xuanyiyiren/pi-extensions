@@ -108,8 +108,10 @@ fn status(action: &Action) -> Result<Value> {
         if ax {
             result["minimized"] = json!(focus::minimized()?);
         }
+        let visible = windows()?;
+        result["windowsTruncated"] = (visible.len() > 150).into();
         result["windows"] = json!(
-            windows()?
+            visible
                 .into_iter()
                 .take(150)
                 .map(|(_, w)| w)
@@ -118,6 +120,7 @@ fn status(action: &Action) -> Result<Value> {
     } else if matches!(action, Action::Focus) && ax {
         let focused = focus::read()?;
         result["focused"] = json!(focused);
+        result["focused"]["textInput"] = focused.can_type().into();
         result["focused"]["nativeInsert"] = focused.native_insert().into();
     }
     Ok(result)

@@ -107,8 +107,10 @@ pub struct Item {
 }
 impl Item {
     pub fn actionable(&self) -> bool {
+        self.bounds.is_some() && self.supports_action()
+    }
+    fn supports_action(&self) -> bool {
         self.enabled
-            && self.bounds.is_some()
             && !self.operations.is_empty()
             && (!self.operations.contains(&Operation::Toggle) || self.toggle.is_some())
             && (!self.operations.contains(&Operation::Select) || self.selected.is_some())
@@ -125,8 +127,24 @@ impl Item {
         runtime: &str,
         class: &str,
     ) {
+        if !self.actionable() {
+            self.element = None;
+            return;
+        }
+        self.bind_identity(provider, window, pid, runtime, class);
+    }
+    // Coordinate-free providers must establish visibility and membership
+    // independently. Never synthesize screen bounds to qualify a reference.
+    pub fn bind_identity(
+        &mut self,
+        provider: &str,
+        window: &str,
+        pid: i32,
+        runtime: &str,
+        class: &str,
+    ) {
         self.element = None;
-        if !self.actionable() || pid <= 0 || runtime.is_empty() {
+        if !self.supports_action() || pid <= 0 || runtime.is_empty() {
             return;
         }
         // DesktopNative.ElementRef: length-prefixed UTF-16LE, including empty
@@ -171,13 +189,17 @@ impl Item {
         self.element = Some(token);
     }
     pub fn verify(&self, wanted: &str, operation: Operation) -> Result<Rect> {
+        self.verify_identity(wanted, operation)?;
+        self.bounds.context("Missing UIA control bounds")
+    }
+    pub fn verify_identity(&self, wanted: &str, operation: Operation) -> Result<()> {
         ensure!(
-            self.actionable()
+            self.supports_action()
                 && self.element.as_deref() == Some(wanted)
                 && self.operations.contains(&operation),
             "UIA element changed. Inspect again."
         );
-        self.bounds.context("Missing UIA control bounds")
+        Ok(())
     }
     fn for_display(mut self) -> Self {
         if self.element.is_none() {
@@ -215,7 +237,7 @@ pub trait Provider {
     fn virtualization_possible(&self) -> bool {
         false
     }
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     fn recheck(&self, node: &Self::Node, wanted: &str, op: Operation) -> Result<Rect> {
         self.live()?;
         ensure!(!self.password(node)?, "Cannot operate a protected element");
