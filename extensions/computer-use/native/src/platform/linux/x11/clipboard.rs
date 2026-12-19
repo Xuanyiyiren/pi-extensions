@@ -1,13 +1,22 @@
 //! An X selection is a live owner, not a server-side string. Keep its X
 //! connection in the PI1 worker, never a detached process on the user's host.
-use super::*;
-use crate::protocol::{ClipboardOp, check_text};
+use super::Desktop;
+use crate::platform::unix::is_live;
+use crate::protocol::{ClipboardOp, Window, check_text};
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Value, json};
 use std::{
+    path::PathBuf,
     thread,
     time::{Duration, Instant},
 };
 use x11rb::{
-    protocol::{Event, xfixes},
+    connection::Connection,
+    protocol::{
+        Event, xfixes,
+        xproto::{self as x, AtomEnum},
+    },
+    rust_connection::RustConnection,
     wrapper::ConnectionExt,
 };
 

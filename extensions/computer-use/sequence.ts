@@ -1,5 +1,6 @@
 import type { Args } from "./computer.ts";
-import { geometry, travel, type Desktop, type DesktopWindow, type Point } from "./coordinates.ts";
+import { geometry, travel, type Point } from "./coordinates.ts";
+import type { Desktop, DesktopWindow } from "./desktop.ts";
 import { chord, literal, pointerModifiers, typing } from "./keyboard.ts";
 
 type Step = NonNullable<Args["steps"]>[number];

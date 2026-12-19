@@ -4,6 +4,7 @@ import { EventEmitter, once } from "node:events";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -22,7 +23,8 @@ import { planSequence, schedule } from "../extensions/computer-use/sequence.ts";
 import type { ResolveArtifact } from "../extensions/computer-use/artifacts.ts";
 import { windowsArchitecture, windowsCache } from "../extensions/computer-use/windows-cache.ts";
 import { perform, type Args } from "../extensions/computer-use/computer.ts";
-import { approach, coordinate, geometry, travel, type Desktop, type Focus } from "../extensions/computer-use/coordinates.ts";
+import { approach, coordinate, geometry, travel } from "../extensions/computer-use/coordinates.ts";
+import { desktopResult, type Desktop, type Focus } from "../extensions/computer-use/desktop.ts";
 import { chord, literal } from "../extensions/computer-use/keyboard.ts";
 import { authorize, featureDefaults, withGrants } from "../extensions/computer-use/features.ts";
 import { createTarget, resolveTarget, type Target } from "../extensions/computer-use/transport.ts";
@@ -109,7 +111,7 @@ test("live isolated Chromium: native CDP reads a headless profile locally and ov
         if (command.includes("mktemp")) uploads++;
         const launch = command.match(/exec "\$bin" (serve|once)/)?.[1];
         if (launch) launches.push(launch);
-        return runner.run({ file: "/bin/sh", args: ["-c", command], env: { ...process.env, HOME: root, DISPLAY: "" } }, options);
+        return runner.run({ file: "/bin/sh", args: ["-c", command], env: { ...process.env, HOME: root, DISPLAY: "", WAYLAND_DISPLAY: "", XDG_SESSION_TYPE: "" } }, options);
       },
     }, true);
     const read = (args: Args) => perform(target, args, t.signal);
@@ -668,6 +670,24 @@ const desktop: Desktop = {
   cursor: { x: 50, y: 110 }, capture: true, listWindows: true, mouse: true, keyboard: true, focusAvailable: true, uia: true, notes: [],
 };
 
+test("desktop probes distinguish a shared Wayland stream from a windowed desktop", () => {
+  const target: Target = { label: "fixture", remote: false, async invoke() { assert.fail("decode only"); } };
+  const parse = (raw: object, action: "status" | "focus" = "status") =>
+    desktopResult(target, action, Buffer.from(JSON.stringify(raw)));
+  const pending = { platform: "wayland", portal: "pending", monitors: [], mouse: false, keyboard: false,
+    focusAvailable: false, capture: false, listWindows: false, uia: false };
+  const active = { ...pending, portal: "active", capture: true, monitors: [desktop.monitors[1]] };
+  assert.equal(parse(pending).portal, "pending");
+  assert.equal(parse(active).portal, "active");
+  assert.throws(() => parse(pending, "focus"), /No valid desktop/);
+  for (const raw of [
+    { ...pending, mouse: true }, { ...pending, monitors: active.monitors }, { ...active, capture: false },
+    { ...active, cursor: desktop.cursor }, { ...active, monitors: desktop.monitors },
+    { ...active, monitors: [desktop.monitors[0]] }, { ...active, platform: "x11" },
+  ]) assert.throws(() => parse(raw), /No valid desktop/);
+  assert.deepEqual(parse({ ...desktop, platform: "x11" }).monitors, desktop.monitors);
+});
+
 test("screen coordinates preserve monitor origins, window crops and absolute input", () => {
   assert.deepEqual(geometry(desktop, {}).capture(), { x: 0, y: 0, width: 1920, height: 1080 });
   assert.deepEqual(geometry(desktop, { scope: "all" }).capture(), { x: -1280, y: -300, width: 3200, height: 1380 });
@@ -926,6 +946,190 @@ test("tool start and stop share one indicator across observations and input, the
   assert.equal(actions().at(-1), "closed");
 });
 
+// Model a persistent PI1 process, not a desktop-wide grant. Every new worker
+// starts without a monitor; a separate passive probe must never see a grant.
+function portalHarness() {
+  const h = harness();
+  const requests: any[] = [];
+  const pending = { platform: "wayland", portal: "pending", monitors: [], mouse: false, keyboard: false,
+    focusAvailable: false, capture: false, listWindows: false, uia: false };
+  const fixture = { deny: false, revoke: false, loseClick: false, pause: false, starts: 0, closes: 0,
+    chooser: Promise.withResolvers<void>() };
+  const client = {
+    transport: "rsh" as const,
+    async runChecked() { throw new Error("Unexpected checked command"); },
+    async run(command: string, opts: any) {
+      if (probe(command, opts)) return ok;
+      if (!opts.onStdin) {
+        const req = JSON.parse(Buffer.from(opts.input.toString(), "base64").toString());
+        assert.equal(req.action, "status");
+        opts.onStdout(Buffer.from(JSON.stringify(pending)));
+        return ok;
+      }
+      assert.equal(command, unixCache("linux", fakeHash, "serve"));
+      const done = Promise.withResolvers<void>();
+      const reply = (value: unknown) => {
+        const data = Buffer.isBuffer(value) ? value : Buffer.from(JSON.stringify(value));
+        opts.onStdout(Buffer.concat([Buffer.from(`PI1 ${data.length}\n`), data]));
+      };
+      let grant: object | undefined;
+      opts.onStdin((line?: Buffer) => {
+        if (!line) return done.resolve();
+        const req = JSON.parse(Buffer.from(line.toString(), "base64").toString());
+        requests.push(req);
+        assert.equal(req.lease, undefined);
+        if (grant && fixture.revoke) return reply(Buffer.from("!Wayland portal stopped: sharing ended"));
+        if (req.action === "tabs") return reply({ tabs: [] });
+        if (req.action === "status") return reply(grant ?? pending);
+        if (req.action === "waylandStart") {
+          assert.equal(grant, undefined);
+          fixture.starts++;
+          fixture.chooser.resolve();
+          if (fixture.pause) return;
+          if (fixture.deny) return reply(Buffer.from("!Wayland portal authorization failed: cancelled"));
+          grant = { ...pending, portal: "active", monitors: [desktop.monitors[1]], capture: true, mouse: req.pointer,
+            keyboard: req.keyboard, focusAvailable: req.keyboard, nativeText: req.keyboard };
+          return reply(grant);
+        }
+        assert.ok(grant, "No input or pixels before sharing");
+        if (req.action === "focus") return reply({ ...grant, focused: { focusId: "wayland:field", textInput: true, nativeInsert: true } });
+        if (req.action === "screenshot") return reply(PNG.sync.write(new PNG({ width: req.width, height: req.height })));
+        if (req.action === "click" && fixture.loseClick) return done.resolve();
+        assert.ok(["click", "sequence", "insert", "type", "key"].includes(req.action));
+        return reply({ sent: true, completed: req.steps?.length, verified: req.verifyText, typeMethod: req.action === "insert" ? "insertText" : "keyboard" });
+      });
+      reply(Buffer.alloc(0));
+      await done.promise;
+      fixture.closes++;
+      return ok;
+    },
+  };
+  const remote = { ...mockRemote([]), client };
+  registerWorkspaceExec(h.pi, () => remote);
+  return { ...h, fixture, requests, data: async (args: Args) => JSON.parse((await h.run(args)).content[0].text) };
+}
+
+test("Wayland: passive status, CDP reads and unsupported targets never prompt; one grant covers pixels, focus and gestures", async t => {
+  const h = portalHarness();
+  t.after(h.shutdown);
+  h.start();
+  const status = await h.data({ action: "status" });
+  assert.equal(status.portal, "pending");
+  assert.deepEqual(status.monitors, []);
+  assert.equal(status.screen, undefined);
+  await assert.rejects(h.command("preview"), /system sharing indicator/);
+  await assert.rejects(h.run({ action: "windows" }), /Wayland does not expose/);
+  await h.run({ action: "browser", operation: "tabs" });
+  assert.equal(h.fixture.starts, 0);
+  assert.equal(h.notices.length, 0);
+  const opened = await h.data({ action: "start" });
+  assert.equal(opened.sharing, "wayland-portal");
+  assert.equal(opened.indicator, false);
+  assert.ok(opened.mouse && opened.keyboard);
+  await h.run({ action: "start" });
+  await h.command("status");
+  assert.match(h.notices.at(-1)!, /1920×1080/);
+  const click = await h.data({ action: "click", x: "screen.centerX", y: 21, settleMs: 0,
+    captureAfter: { x: 20, y: 10, width: 30, height: 40 } });
+  assert.deepEqual(click.requestedPoint, { x: 960, y: 21 });
+  assert.equal(click.area.width, 30);
+  assert.ok(!("cursor" in click) && !("systemCursor" in click));
+  await assert.rejects(h.run({ action: "click", x: "cursor.x", y: 1 }), /Invalid x/);
+  const focus = await h.data({ action: "focus" });
+  assert.equal(focus.window, undefined);
+  await assert.rejects(h.run({ action: "key", key: "Enter", focusId: "stale" }), /Focus changed/);
+  await h.run({ action: "key", key: "Enter", focusId: focus.focusId });
+  assert.equal(h.requests.at(-1).focusId, "wayland:field");
+  const text = await h.data({ action: "type", text: "你好", verifyText: true });
+  assert.equal(text.verified, true);
+  assert.equal(h.requests.at(-1).action, "insert");
+  await h.run({ action: "type", text: "hello" });
+  assert.equal(h.requests.at(-1).action, "insert");
+  await h.run({ action: "type", text: "test", method: "keyboard" });
+  assert.equal(h.requests.at(-1).action, "type");
+  const drag = await h.data({ action: "sequence", steps: [{ action: "drag", x: 8, y: 10, toX: 50, toY: 30 }] });
+  assert.equal(drag.completed, 1);
+  assert.deepEqual(h.requests.at(-1).steps.map((s: any) => s.action), ["mousedown", "move", "mouseup"]);
+  assert.equal(h.fixture.starts, 1);
+  await h.end();
+  assert.equal(h.fixture.closes, 2); // Unsupported request and the shared worker.
+});
+
+test("Wayland: view requests no devices and switching back requires a fresh grant", async t => {
+  const h = portalHarness();
+  t.after(h.shutdown);
+  await h.command("view");
+  const d = await h.data({ action: "status" });
+  assert.ok(d.readOnly && d.capture && !d.mouse && !d.keyboard);
+  await h.run({ action: "screenshot", x: 0, y: 0, width: 10, height: 10 });
+  await assert.rejects(h.run({ action: "click", x: 1, y: 1 }), /view-only/);
+  await h.command("start");
+  assert.deepEqual(h.requests.filter(r => r.action === "waylandStart").map(r => [r.pointer, r.keyboard]), [[false, false], [true, true]]);
+  assert.equal(h.fixture.closes, 1);
+  await h.run({ action: "stop" });
+  assert.equal(h.fixture.closes, 2);
+});
+
+test("Wayland: disabling the Pi indicator cannot bypass device permissions or the capture requirement", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "computer-wayland-settings-"));
+  const old = process.env.PI_CODING_AGENT_DIR;
+  t.after(async () => {
+    if (old === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = old;
+    await rm(dir, { recursive: true, force: true });
+  });
+  process.env.PI_CODING_AGENT_DIR = dir;
+  const settings = (features: object) => writeFile(join(dir, "99extensions.json"),
+    JSON.stringify({ "computer-use": { visuals: false, features } }));
+  await settings({ keyboard: false });
+  const h = portalHarness();
+  t.after(h.shutdown);
+  await h.run({ action: "browser", operation: "tabs" });
+  assert.equal(h.fixture.starts, 0);
+  await h.run({ action: "click", x: 5, y: 8 });
+  const grant = h.requests.find(r => r.action === "waylandStart");
+  assert.ok(grant.pointer && !grant.keyboard);
+  await assert.rejects(h.run({ action: "click", x: 5, y: 8, modifiers: ["ctrl"] }), /keyboard is disabled/);
+  await h.end();
+  await settings({ capture: false });
+  const blocked = portalHarness();
+  t.after(blocked.shutdown);
+  await assert.rejects(blocked.run({ action: "start" }), /requires the capture feature/);
+  assert.equal(blocked.fixture.starts, 0);
+});
+
+test("Wayland: denial, revocation and lost input stop access without opening a new chooser or replaying", async t => {
+  for (const failure of ["deny", "revoke", "loseClick"] as const) {
+    const h = portalHarness();
+    t.after(h.shutdown);
+    if (failure !== "deny") await h.run({ action: "start" });
+    h.fixture[failure] = true;
+    const click = () => h.run({ action: "click", x: 10, y: 10 });
+    await Promise.all([assert.rejects(click(), failure === "deny" ? /authorization failed: cancelled/ : /portal stopped/),
+      assert.rejects(click(), /stopped/)]);
+    const d = await h.data({ action: "status" });
+    assert.equal(d.session, "stopped");
+    await assert.rejects(h.run({ action: "start" }), /stopped/);
+    assert.equal(h.fixture.starts, 1);
+    assert.equal(h.fixture.closes, 1);
+    assert.equal(h.requests.filter(r => r.action === "click").length, failure === "loseClick" ? 1 : 0);
+  }
+});
+
+test("Wayland: user stop closes a pending chooser and a one-shot target never launches one", async t => {
+  const h = portalHarness();
+  t.after(h.shutdown);
+  h.fixture.pause = true;
+  const pending = assert.rejects(h.run({ action: "start" }), /User command/);
+  await h.fixture.chooser.promise;
+  await h.command("stop");
+  await pending;
+  assert.equal(h.fixture.closes, 1);
+  const target = createTarget({ kind: "remote", target: "devbox", shell: "sh", platform: "unix", duplex: false,
+    async run(command, opts) { assert.ok(probe(command, opts), "Unexpected one-shot dispatch"); return ok; } }, true, { artifacts });
+  await assert.rejects(target.invoke({ action: "waylandStart", pointer: true, keyboard: true }, t.signal), /duplex SSH/);
+});
+
 test("disabled features cover nested steps, crops, control waits and browser dependencies", () => {
   const config = { capture: false, pointer: false, keyboard: false, windowManagement: false, controls: false,
     browserRead: false, clipboardWrite: "true" };
@@ -937,6 +1141,7 @@ test("disabled features cover nested steps, crops, control waits and browser dep
     [{ action: "wait", ms: 10, captureAfter: true }, "capture"],
     [{ action: "sequence", steps: [{ action: "drag", x: 0, y: 0, toX: 4, toY: 4 }] }, "pointer"],
     [{ action: "sequence", steps: [{ action: "key", key: "Tab" }] }, "keyboard"],
+    [{ action: "click", x: 12, y: 9, modifiers: ["shift"] }, "keyboard"],
     [{ action: "type", method: "paste", text: "test" }, "keyboard"],
     [{ action: "window", window: "123", operation: "activate" }, "windowManagement"],
     [{ action: "clipboard", operation: "write", text: "test" }, "clipboardWrite"],
@@ -2033,8 +2238,35 @@ test("only recent computer images are forwarded, original files and other tool i
   assert.deepEqual(messages.map(m => m.content.length), [1, 2, 2, 2]);
 });
 
-test("headless or Wayland desktop detection fails with an actionable reason", {
-  skip: process.platform !== "linux" || !!process.env.DISPLAY,
+test("Wayland native status never connects, requests permission or selects XWayland when DISPLAY is also set", {
+  skip: process.platform !== "linux" || !existsSync(new URL(`../extensions/computer-use/native/bin/linux-${process.arch}/pi-computer`, import.meta.url)),
+}, async t => {
+  const root = await mkdtemp(join(tmpdir(), "computer-wayland-"));
+  const path = join(root, "wayland-0");
+  const socket = createServer(c => { c.destroy(); assert.fail("Unexpected connection during passive probe"); });
+  t.after(async () => { socket.close(); await rm(root, { recursive: true, force: true }); });
+  socket.listen(path);
+  await once(socket, "listening");
+  const file = fileURLToPath(new URL(`../extensions/computer-use/native/bin/linux-${process.arch}/pi-computer`, import.meta.url));
+  const run = (request: object, display = "wayland-0", session = "wayland", mode = "once") => execFileSync(file, [mode], {
+    env: { PATH: "", DISPLAY: ":123", WAYLAND_DISPLAY: display, XDG_SESSION_TYPE: session, XDG_RUNTIME_DIR: root,
+      DBUS_SESSION_BUS_ADDRESS: "unix:path=" + path }, timeout: 3000, stdio: "pipe",
+    input: Buffer.from(JSON.stringify({ ...request, remote: true })).toString("base64") + "\n",
+  });
+  const status = JSON.parse(run({ action: "status" }).toString());
+  assert.equal(status.portal, "pending");
+  assert.deepEqual(status.monitors, []);
+  assert.deepEqual(JSON.parse(run({ action: "status" }, "", "wayland").toString()), status);
+  assert.deepEqual(JSON.parse(run({ action: "status" }, "wayland-0", "").toString()), status);
+  assert.throws(() => run({ action: "overlay", monitors: [], preview: false, lease: "a".repeat(32) },
+    "wayland-0", "", "overlay"), /system sharing indicator/);
+  assert.throws(() => run({ action: "status" }, "missing"), /Wayland display unavailable/);
+  assert.throws(() => run({ action: "waylandStart", pointer: true, keyboard: true }), /persistent desktop worker/);
+  assert.throws(() => run({ action: "screenshot", x: 0, y: 0, width: 1, height: 1 }), /portal stopped/);
+});
+
+test("headless desktop detection fails with an actionable reason", {
+  skip: process.platform !== "linux" || !!process.env.DISPLAY || !!process.env.WAYLAND_DISPLAY || process.env.XDG_SESSION_TYPE === "wayland",
 }, async t => {
   const built = existsSync(new URL(`../extensions/computer-use/native/bin/linux-${process.arch}/pi-computer`, import.meta.url));
   await assert.rejects(perform(createTarget(), { action: "status" }, t.signal), built ? /DISPLAY|Wayland/ : /No native build/);

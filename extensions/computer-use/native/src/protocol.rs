@@ -102,6 +102,12 @@ pub struct AfterRegion {
 #[serde(tag = "action", rename_all = "lowercase")]
 pub enum Action {
     Status,
+    #[cfg(target_os = "linux")]
+    #[serde(rename = "waylandStart")]
+    WaylandStart {
+        pointer: bool,
+        keyboard: bool,
+    },
     Windows,
     Focus,
     #[serde(rename = "prepareKeyboard", rename_all = "camelCase")]

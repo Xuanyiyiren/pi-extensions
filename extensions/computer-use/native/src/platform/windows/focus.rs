@@ -1,5 +1,10 @@
-use super::{Window, describe};
-use crate::receiver::Transition;
+use super::{
+    Desktop,
+    display::rect,
+    keys,
+    window::{self, describe},
+};
+use crate::{protocol::Window, receiver::Transition};
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -9,7 +14,10 @@ use windows::Win32::{
 };
 use windows_sys::Win32::{
     Foundation::HWND,
-    UI::{Input::Ime::ImmGetDefaultIMEWnd, WindowsAndMessaging::*},
+    UI::{
+        Input::{Ime::ImmGetDefaultIMEWnd, KeyboardAndMouse::IsWindowEnabled},
+        WindowsAndMessaging::*,
+    },
 };
 
 struct Apartment;
@@ -158,7 +166,7 @@ impl Focus {
             return "unknown";
         }
         let ime = unsafe { ImmGetDefaultIMEWnd(self.handles.1) };
-        if ime.is_null() || super::process(ime) != Some(self.window.pid) {
+        if ime.is_null() || window::process(ime) != Some(self.window.pid) {
             return "unknown";
         }
         const IMC_GETOPENSTATUS: usize = 5;
@@ -178,9 +186,7 @@ impl Focus {
             };
             (ok != 0).then_some(result)
         };
-        let mode = crate::windows_keys::ime_mode(query(IMC_GETOPENSTATUS), || {
-            query(IMC_GETCONVERSIONMODE)
-        });
+        let mode = keys::ime_mode(query(IMC_GETOPENSTATUS), || query(IMC_GETCONVERSIONMODE));
         if handles().ok() == Some(self.handles) {
             mode
         } else {
@@ -190,7 +196,7 @@ impl Focus {
     fn matches(&self, guard: &Window, transition: Transition<'_>) -> bool {
         transition.accepts_frame(guard, &self.window, true)
             || (!matches!(transition, Transition::Pinned(_))
-                && super::owned_panel(guard, &self.window)
+                && window::owned_panel(guard, &self.window)
                 && self.element.as_ref().is_some_and(|e| {
                     e["role"] == "ControlType.Edit"
                         && e["enabled"] == true
@@ -259,13 +265,13 @@ pub(super) fn prepared(guard: &Window) -> Result<Focus> {
     let target = read_details(false)?;
     ensure!(
         target.matches(guard, Transition::Initial)
-            && unsafe { super::IsWindowEnabled(target.handles.0) } != 0,
+            && unsafe { IsWindowEnabled(target.handles.0) } != 0,
         "Focus changed. Check the target window again."
     );
     Ok(target)
 }
 
-impl super::Desktop {
+impl Desktop {
     pub(super) fn keyboard_target(
         &self,
         guard: Option<&Window>,
@@ -276,7 +282,7 @@ impl super::Desktop {
             return read();
         };
         if allowed {
-            super::window::activate(self, w, true)?;
+            window::activate(self, w, true)?;
         }
         // The foreground HWND may already be right while a previous click or
         // Ctrl+L is still changing the UIA receiver. Pin the settled field for
@@ -291,7 +297,7 @@ impl super::Desktop {
                 let foreground = unsafe { GetForegroundWindow() } == hwnd;
                 ensure!(transition.accepts_frame(w, &current, foreground), "Window changed. Observe again.");
                 ensure!(
-                    unsafe { super::IsWindowEnabled(hwnd) } != 0,
+                    unsafe { IsWindowEnabled(hwnd) } != 0,
                     "Window disabled. Select the active dialog."
                 );
                 Ok(())
@@ -335,7 +341,7 @@ fn read_details(metadata: bool) -> Result<Focus> {
         unsafe { IsIconic(pair.0) } == 0,
         "Foreground window is minimized. Check windows before continuing."
     );
-    let window = super::describe_window(pair.0)?;
+    let window = window::describe_window(pair.0)?;
     // Include the process and direct owner so a reparented palette cannot
     // reuse the preparation token on the actual dispatch or a later part.
     let mut focus_id = format!(
@@ -382,7 +388,7 @@ fn read_details(metadata: bool) -> Result<Focus> {
                 info["name"] = json!(name.to_string().chars().take(160).collect::<String>());
             }
             if let Ok(r) = e.CurrentBoundingRectangle()
-                && let Some(bounds) = super::rect(windows_sys::Win32::Foundation::RECT {
+                && let Some(bounds) = rect(windows_sys::Win32::Foundation::RECT {
                     left: r.left,
                     top: r.top,
                     right: r.right,

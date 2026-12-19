@@ -1,4 +1,4 @@
-use super::super::{Monitor, bitmap::Surface};
+use super::super::{capture::Surface, display::Monitor};
 use crate::hud::{Frame, art};
 use anyhow::{Result, ensure};
 use std::ptr::{null, null_mut};

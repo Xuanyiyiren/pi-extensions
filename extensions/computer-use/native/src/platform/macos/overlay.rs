@@ -1,11 +1,16 @@
 //! AppKit runs only in this process, on its main thread. None of the panels
 //! activate the app, receive keystrokes or intercept pointer events.
-use super::{Monitor, capture::bitmap, cg_rect, cursor, input, layout, monitors, session};
+use super::{
+    capture::bitmap,
+    display::{Monitor, cg_rect, cursor, layout, monitors},
+    input,
+    quartz::Layers,
+    session,
+};
 use crate::{
     hud::{Follower, Frame, art},
+    platform::unix::{Indicator, LIFETIME, Lease, PREVIEW, PULSE, TICK, control, lease_dir, now},
     protocol::{Rect, read_message},
-    quartz::Layers,
-    unix::{Indicator, LIFETIME, Lease, PREVIEW, PULSE, TICK, control, lease_dir, now},
 };
 use anyhow::{Context, Result, ensure};
 use objc2::{

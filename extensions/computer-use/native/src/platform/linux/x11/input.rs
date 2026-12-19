@@ -1,17 +1,17 @@
-use super::{Desktop, window_id};
+mod keyboard;
+
+use super::{Desktop, window::window_id};
 use crate::plan::{Targets, validate};
+use crate::platform::linux::keysym;
 use crate::protocol::{Button, Pointer, Rect, Step, Window};
 use anyhow::{Context, Result, bail, ensure};
 use rustix::time::{ClockId, clock_gettime};
 use serde_json::{Value, json};
 use std::{
-    fs, thread,
+    fs,
     time::{Duration, Instant},
 };
 use x11rb::protocol::{xproto as x, xtest};
-
-#[path = "keyboard.rs"]
-mod keyboard;
 
 const fn number(button: Button) -> u8 {
     match button {
@@ -75,7 +75,7 @@ impl Desktop<'_> {
         sequence: bool,
     ) -> Result<Value> {
         validate(steps, monitors, sequence, |c| {
-            keyboard::chord(&c.x11).map(drop)
+            keysym::chord(&c.x11).map(drop)
         })?;
         let mut input = self.begin_input(targets.default, monitors)?;
         for (i, step) in steps.iter().enumerate() {
@@ -123,14 +123,7 @@ impl Input<'_> {
     }
 
     fn wait_until(&self, deadline: Instant) -> Result<()> {
-        loop {
-            self.desktop.live()?;
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Ok(());
-            }
-            thread::sleep(remaining.min(Duration::from_millis(20)));
-        }
+        crate::platform::wait_until(deadline, 20, || self.desktop.live())
     }
 
     fn wait(&self, ms: u16) -> Result<()> {

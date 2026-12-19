@@ -1,6 +1,6 @@
 //! Emergency stop on the indicator's message-loop thread. Observe only Esc;
 //! never consume input, store key history, or send key data to the worker.
-use crate::windows_keys::EscapeState;
+use super::super::keys::EscapeState;
 use std::{
     cell::Cell,
     ptr::{null, null_mut},

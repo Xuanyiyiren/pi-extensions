@@ -3,7 +3,8 @@
 mod escape;
 mod layers;
 use super::{
-    cursor, events, input, layout,
+    display::{cursor, layout},
+    events, input,
     lease::{Lease, frequency, timestamp},
     session::{Session, current_id},
 };

@@ -54,7 +54,7 @@ impl IUIAutomationStructureChangedEventHandler_Impl for Wake_Impl {
     }
 }
 
-pub(in crate::platform) struct Watch {
+pub(in crate::platform::windows) struct Watch {
     root: Root,
     wake: Receiver<()>,
     structure: IUIAutomationStructureChangedEventHandler,

@@ -88,6 +88,7 @@ export function createTarget(remote?: Remote, reuse = false, options: TargetOpti
   let duplex = reuse && (!remote || remote.duplex === true);
   let closed = false;
   let inlineRegion = false;
+  let sharing = false;
   let windowsSessionId: number | undefined;
   return {
     windowsEvents: windows,
@@ -106,7 +107,8 @@ export function createTarget(remote?: Remote, reuse = false, options: TargetOpti
     remote: !!remote,
     async invoke(request, signal, stream) {
       const browser = request.action === "tabs" || request.action === "browserFind";
-      const waitMs = request.eventWait?.timeoutMs ?? 0;
+      // The chooser is interactive, unlike a normal frame or input request.
+      const waitMs = request.action === "waylandStart" ? 50_000 : request.eventWait?.timeoutMs ?? 0;
       const control = request.action === "dismiss" || request.action === "renew";
       const overlay = request.action === "overlay" || control;
       if ((overlay || request.lease !== undefined) && (typeof request.lease !== "string" || !/^[a-f0-9]{32}$/.test(request.lease))) {
@@ -147,13 +149,21 @@ export function createTarget(remote?: Remote, reuse = false, options: TargetOpti
           catch (error) {
             await worker.close();
             worker = undefined;
+            // Grants belong to one process. A replacement worker must not
+            // inherit an active session after a lost or malformed reply.
+            if (sharing) {
+              closed = true;
+              throw new Error(`Wayland portal stopped: ${cleanError(error)}`);
+            }
             throw new Error(cleanError(error));
           }
           // A complete error frame is a request failure, not a broken pipe.
           if (reply[0] === 0x21) throw new Error(cleanError(reply.subarray(1, 4097).toString()));
+          if (request.action === "waylandStart") sharing = true;
           return reply;
         }
       }
+      if (request.action === "waylandStart") throw new Error("Wayland requires a persistent desktop worker (duplex SSH).");
       const mode = overlay ? "overlay" : "once";
       const launch = remote ? native.command(mode) : await native.local(signal);
       check();

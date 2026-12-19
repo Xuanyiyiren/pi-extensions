@@ -1,5 +1,6 @@
 //! Top-down, 32-bit GDI surfaces for both screen reads and layered HUD windows.
-use super::{Desktop, Rect};
+use super::Desktop;
+use crate::protocol::Rect;
 use anyhow::{Result, ensure};
 use std::{ptr::null_mut, sync::atomic::Ordering::SeqCst};
 use windows_sys::Win32::{Graphics::Gdi::*, UI::WindowsAndMessaging::*};

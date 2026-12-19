@@ -1,10 +1,11 @@
 //! AX focus, windows and controls. Never request editable AXValue,
 //! selected text, a password field's title or an unknown field's label.
+mod management;
 mod tree;
-mod window;
-use super::{Desktop, Window, rect, windows};
-use crate::{protocol::Rect, quartz::Element};
+use super::{Desktop, display::rect, quartz::Element, window::windows};
+use crate::protocol::{Rect, Window};
 use anyhow::{Context, Result, ensure};
+pub(super) use management::{manage, minimized};
 use objc2_core_foundation::{
     CFBoolean, CFEqual, CFGetTypeID, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize,
 };
@@ -14,7 +15,6 @@ use std::{
     ptr::{NonNull, null_mut},
 };
 pub(super) use tree::controls;
-pub(super) use window::{manage, minimized};
 
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {

@@ -4,7 +4,7 @@
 
 **Let Pi operate a desktop and show you what changed.** The `computer` tool
 can inspect a window, use the mouse and keyboard, then check the result on
-Windows, Linux X11 or macOS. Use it locally or on the active SSH Remote target.
+Windows, Linux (X11 or [Wayland](#linux-wayland)) or macOS. Use it locally or on the active SSH Remote target.
 
 > Draw three horizontal lines on the blank canvas. Check that each line spans
 > the expected width, show me just the changed area, and leave the file unsaved.
@@ -47,7 +47,9 @@ Computer  local  Session 1  Idle
 2560×1440  Capture ✓  Mouse ✓  Keyboard ✓  UIA ✓
 ```
 
-**2. Try observation first.** Run `/computer preview` to see the indicator for
+**2. Try observation first.** On Wayland, skip preview: run `/computer view`,
+approve one monitor in the system dialog and ask Pi for a screenshot.
+On other desktops run `/computer preview` to see the indicator for
 ten seconds without sending input. Once the preview ends, run `/computer view`
 and ask Pi:
 
@@ -60,7 +62,8 @@ test app with a **Preview** checkbox, try:
 > checkbox state. If the control is missing or ambiguous, stop and tell me.
 
 **Stop at any time** with `/computer stop`, or press **Esc** on the controlled
-desktop when the indicator is visible. In Pi's fullscreen mode, click a tool
+desktop when Pi's indicator is visible. On Wayland, use the system's stop-sharing
+control instead of Esc. In Pi's fullscreen mode, click a tool
 result to see the screenshot or full response. Click again to collapse it.
 
 For remote use, install [SSH Remote](https://www.npmjs.com/package/@99percentpeople/pi-ssh-remote)
@@ -77,8 +80,9 @@ control the signed-in desktop.
 
 ## Commands and access
 
-**By default, the first observation or input opens a session without a prompt**,
-including in non-interactive runs. Use `/computer view` before the first request
+**By default, the first observation or input opens a session**, including in
+non-interactive runs. Pi does not add a prompt, but [Wayland](#linux-wayland)
+requires approval on the target desktop. Use `/computer view` before the first request
 to limit the tool to observation. For a persistent restriction, enable **Read only**
 in `/99settings`.
 
@@ -139,6 +143,9 @@ model requests. This does not erase saved session messages. Use an isolated desk
 The extension does not restrict what other tools such as shell commands can do.
 
 ## Control indicator
+
+The following animation and Esc shortcut apply to Windows, X11 and macOS.
+[Wayland](#linux-wayland) uses its own system sharing indicator and stop control.
 
 Run `/computer preview` to see the animation on the selected desktop, including
 SSH Remote and Paxri targets. The preview shows both slower moves and quick
@@ -210,7 +217,7 @@ Esc shortcut. Use `/computer stop` to exit in that case.
 
 ## Desktop requirements
 
-The native bridge supports x64 and ARM64 on Linux X11, Windows and macOS 14+.
+The native bridge supports x64 and ARM64 on Linux, Windows and macOS 14+.
 An SSH target needs no Rust, Python, Swift, Node.js, npm or internet access.
 The same executable provides desktop operations, the independent indicator
 and [read-only browser inspection](#read-only-browser-inspection).
@@ -303,12 +310,12 @@ GTK, Cairo or desktop command-line tools.
   Literal typing and control trees additionally need the target user's local
   AT-SPI bus and an accessible app exposing a matching X11 PID and window.
   Status does not contact applications to prove that a particular field is
-  accessible. The worker refuses a Wayland session even if XWayland supplies
-  `DISPLAY`; these features do not grant compositor access.
+  accessible. In a Wayland session the worker uses the portal even when
+  XWayland also supplies `DISPLAY`.
 - The indicator runs in a separate `pi-computer overlay` process. It draws the
   banner, border and arrow with built-in vector shapes. X Shape 1.1, XFixes 4+,
   XComposite 0.2+ and Render are required. Without an active compositor the
-  glow becomes a thin border. Native Wayland is not supported.
+  glow becomes a thin border.
 - The worker checks that the indicator's private Unix socket is live before
   input. Dismissal and renewal work independently of the worker, including
   over one-shot SSH transports. Esc stops control; a lost connection expires
@@ -321,6 +328,56 @@ GTK, Cairo or desktop command-line tools.
   This needs a writable, executable cache and standard Linux shell utilities
   (`sha256sum`, `stat`, `mktemp`, `mv`). The worker is verified before launch.
   Old versions can be removed from this cache after closing the session.
+
+### Linux Wayland
+
+Use the target user's **active Wayland session** and its local D-Bus session
+bus. The launcher needs that session's `WAYLAND_DISPLAY`, `XDG_RUNTIME_DIR`
+and bus address (or the standard runtime `bus` socket). `XDG_SESSION_TYPE=wayland`
+also selects this backend. A forwarded X display is not a substitute. For SSH,
+the launcher must support a persistent duplex worker in the intended Linux
+session. Connecting to a Windows host does not select a desktop inside WSL.
+
+- Install the desktop's XDG Desktop Portal backend with **ScreenCast** and, for
+  input, **RemoteDesktop** supporting the `NotifyPointer*` / `NotifyKeyboard*`
+  methods. Capture needs PipeWire and `gst-launch-1.0` on `PATH`, with
+  `pipewiresrc`, `videoconvert`, `pngenc` and `fdsink`. On Debian these are
+  provided by `gstreamer1.0-tools`, `gstreamer1.0-pipewire`,
+  `gstreamer1.0-plugins-base` and `gstreamer1.0-plugins-good`.
+- `status` is passive. `portal:"pending"` with no monitors means no source
+  has been selected. This checks the environment, not the portal or codecs.
+  The first desktop request or `/computer start` opens the system dialog.
+  **You must approve sharing on the target** and choose exactly one monitor
+  within 60 seconds. An unattended, invisible dialog cannot be confirmed by Pi.
+  `/computer view` and **Read only** request ScreenCast without input devices.
+- Capture must be enabled. Control requests only the enabled pointer and
+  keyboard devices. Check `portal:"active"`, `capture`, `mouse` and `keyboard`
+  for the actual grant; the portal can grant fewer devices. `sharing` is
+  `wayland-portal`, not a Pi overlay. Use the system's **Stop sharing** or
+  `/computer stop`. There is no Pi banner, cursor overlay, preview or global Esc
+  shortcut. Turning off **Control indicator** does not disable portal approval.
+  The grant lasts for one worker only; Pi saves no restore token. After denial
+  or revocation, explicitly start a new session before continuing.
+- Screenshots and crops use pixels of the selected stream, origin `(0,0)`.
+  The worker opens a fresh portal-provided PipeWire remote for each frame,
+  including a size check before a pointer batch. Absolute motion converts
+  pixels to the stream's logical size. Without that size, pointer input is
+  unavailable. A size change stops the operation; restart and observe again.
+- There is no global cursor query. Specify `x,y` on the first pointer step;
+  a later step in the same sequence can use the last requested point. The
+  first move jumps directly; subsequent moves and drags can follow a path.
+  `requestedPoint` is not a cursor observation. Check `captureAfter` for effects.
+- `focus`, `key` and `type` require a keyboard grant and local AT-SPI with
+  one active top-level window and an unambiguous focused object. Keyboard
+  focus can be outside the shared monitor. Check the actual field and use
+  `focusId` without `window`. Protected or unverifiable targets are refused.
+  Standalone `type` in auto mode prefers direct AT-SPI insertion at a collapsed
+  selection; `verifyText:true` checks only the inserted range. Paced or sequence
+  typing uses portal keysyms, which depend on the compositor, layout and input
+  method. A dispatch receipt is not proof the app accepted the text.
+- No window listing, window targeting, native control tree, clipboard, paste
+  or foreground CDP input is available through this backend. Read-only CDP
+  queries remain independent and do not start screen sharing.
 
 ### Building from source
 
@@ -340,9 +397,27 @@ bun run --cwd extensions/computer-use build:native
 pi -e ./extensions/computer-use/index.ts
 ```
 
+### Source layout
+
+- `desktop.ts` validates helper replies, translates platform capabilities and
+  selects Wayland devices. `index.ts` owns session lifetime; `computer.ts` plans
+  actions and interprets their results.
+- `native/src/main.rs` handles the CLI and `protocol.rs` the PI1 wire format.
+  `platform/mod.rs` selects the OS worker. The platform modules own native
+  capture, input, target rechecks and release on cancellation.
+- `platform/linux/` selects `x11/` or `wayland/` once per worker. Both use
+  `keysym.rs` and `atspi.rs`, but only X11 resolves window IDs and only Wayland
+  holds a portal grant. Neither backend is a fallback for the other.
+- `platform/windows/` and `platform/macos/` keep monitor geometry in
+  `display.rs`, window identity and hit testing in `window.rs`, and input
+  receivers in `focus.rs`. `platform/unix.rs` shares disconnect checks and
+  indicator leases between Linux and macOS.
+
 ## Screen coordinates
 
 All numeric coordinates are absolute. X increases to the right, Y downwards.
+On [Wayland](#linux-wayland), only the selected monitor exists; omit global
+cursor expressions and all window selectors.
 Displays to the left or above the primary display can have negative origins.
 Use `status` for monitor IDs, cursor position, capabilities and the virtual screen bounds.
 Use `windows` for visible window IDs, titles and rectangles. IDs are strings.
@@ -1071,14 +1146,15 @@ loopback connection per query.
 
 Stop, agent end, cancellation and workspace changes close the pipe. A failed
 worker never retries dispatched input. A subsequent call can start a fresh
-worker. Windows and Linux workers can report window or focus guard failures
+worker, but a Wayland grant cannot transfer to it. Windows and Linux workers can report window or focus guard failures
 without restarting. The failed request still stops immediately. On Windows,
 fixed numeric `captureAfter` regions without window or monitor references and
 with at most 1000 ms of settling can share the input request. The helper
 checks the display layout before the crop. Dynamic captures still re-query
 the desktop separately. Remote executors without duplex support (including the file-backed
 Windows `ssh.exe` client) and launchers that cannot complete the initial
-handshake use one-shot execution. This restriction concerns the **client**,
+handshake use one-shot execution. Wayland sharing requires duplex and will
+not open a chooser over such a transport. This restriction concerns the **client**,
 not the Windows desktop: e.g. a Linux SSH client can reuse a Windows worker.
 
 ## SSH Remote

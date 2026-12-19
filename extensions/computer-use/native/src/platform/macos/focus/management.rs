@@ -1,4 +1,4 @@
-use super::super::{list_windows, monitors};
+use super::super::{display::monitors, window::list_windows};
 use super::*;
 use crate::protocol::WindowOp;
 use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
@@ -37,7 +37,7 @@ pub(super) fn resolve(w: &Window, hidden: bool) -> Result<(i32, CFRetained<CFTyp
     ensure!(found.next().is_none(), "Ambiguous AX window");
     Ok((*pid, el))
 }
-pub(in crate::platform) fn minimized() -> Result<Vec<Window>> {
+pub(in crate::platform::macos) fn minimized() -> Result<Vec<Window>> {
     let visible = windows()?;
     let mut result = vec![];
     let mut apps = std::collections::HashMap::new();
@@ -58,7 +58,7 @@ pub(in crate::platform) fn minimized() -> Result<Vec<Window>> {
     }
     Ok(result)
 }
-pub(in crate::platform) fn manage(d: &Desktop, w: &Window, op: &WindowOp) -> Result<Value> {
+pub(in crate::platform::macos) fn manage(d: &Desktop, w: &Window, op: &WindowOp) -> Result<Value> {
     let (pid, win) = resolve(w, matches!(op, WindowOp::Restore))?;
     op.validate(&monitors()?.iter().map(|m| m.area).collect::<Vec<_>>())?;
     d.live()?;

@@ -273,8 +273,8 @@ use the remote binary workspace provider instead of a local staging directory.
 
 ### Computer Use
 
-Ask Pi to **operate a desktop and show what changed** on Windows, Linux X11
-or macOS. Work locally or follow the active [SSH Remote](#ssh-remote) workspace.
+Ask Pi to **operate a desktop and show what changed** on Windows, Linux
+(X11 or Wayland) or macOS. Work locally or follow the active [SSH Remote](#ssh-remote) workspace.
 
 > Draw three lines on the blank canvas, check each stroke, and show me only the changed area.
 
@@ -293,7 +293,12 @@ is enabled by default. Use `/computer view` for observation only and
 `/computer stop` to revoke access. Windows requires the same unlocked session.
 Pi fetches the verified Rust bridge from npm only on first explicit use for
 [the target OS and CPU](extensions/computer-use/REFERENCE.md#desktop-requirements):
-Windows, Linux X11 or macOS 14+, on x64 or ARM64. SSH targets need no internet access.
+Windows, Linux or macOS 14+, on x64 or ARM64. SSH targets need no internet access.
+
+On [Wayland](extensions/computer-use/REFERENCE.md#linux-wayland), approve one
+monitor in the target desktop's sharing dialog. Capture uses PipeWire and
+GStreamer; keyboard input also needs AT-SPI. Use the system sharing controls
+instead of the animated indicator, preview or Esc shortcut.
 
 [Quick start and examples →](extensions/computer-use/README.md#quick-start)
 

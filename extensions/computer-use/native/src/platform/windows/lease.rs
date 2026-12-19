@@ -103,7 +103,7 @@ impl Lease {
                 mapping: handle,
                 view,
                 owner: null_mut(),
-                escape_tag: crate::windows_keys::escape_tag(id),
+                escape_tag: super::keys::escape_tag(id),
             }
         };
         if create {

@@ -1,9 +1,9 @@
-use super::{Desktop, focus};
-use crate::{
-    protocol::{ClipboardOp, check_text},
-    windows_keys::Keys,
-    windows_paste::{self as paste, Locked},
+use super::{
+    Desktop, focus,
+    keys::Keys,
+    paste::{self, Locked},
 };
+use crate::protocol::{ClipboardOp, check_text};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{

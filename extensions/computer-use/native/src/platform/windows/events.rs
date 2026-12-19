@@ -1,7 +1,12 @@
 //! WinEvent and UIA callbacks only wake the worker. Re-read the guarded
 //! state after input, and periodically reconcile missing notifications.
-use super::{Desktop, Window, describe, focus, uia::Watch, windows};
+use super::{
+    Desktop, focus,
+    uia::Watch,
+    window::{describe, windows},
+};
 use crate::controls::Selector;
+use crate::protocol::Window;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

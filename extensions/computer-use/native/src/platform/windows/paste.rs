@@ -3,7 +3,6 @@
 use anyhow::{Result, anyhow, bail, ensure};
 
 #[cfg(test)]
-#[path = "paste/tests.rs"]
 mod tests;
 
 // Only registered formats with self-contained text or text-copy metadata.

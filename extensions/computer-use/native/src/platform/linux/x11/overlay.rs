@@ -2,16 +2,19 @@
 //! datagram keeps the watchdog independent of both the worker and SSH stdin.
 mod layers;
 
-use super::{Desktop, check_display, lease_dir};
+use super::Desktop;
+use crate::platform::linux::check_x11_display;
 use crate::{
     hud::{Follower, Frame},
+    platform::unix::{
+        Indicator as Request, LIFETIME, Lease, PREVIEW, PULSE, TICK, control, lease_dir, now,
+    },
     protocol::{Rect, read_message},
-    unix::{Indicator as Request, LIFETIME, Lease, PREVIEW, PULSE, TICK, control, now},
 };
 use anyhow::{Context, Result, ensure};
 use layers::Layers;
 use std::{
-    env, fs,
+    fs,
     io::{self, Write},
     sync::atomic::{AtomicBool, Ordering},
     thread,
@@ -31,7 +34,7 @@ pub fn overlay(cancelled: &AtomicBool) -> Result<()> {
             preview,
             path,
         } => {
-            check_display(remote, &env::var("DISPLAY").unwrap_or_default())?;
+            check_x11_display(remote)?;
             ensure!(
                 !preview || !path.is_empty(),
                 "Missing indicator preview path"

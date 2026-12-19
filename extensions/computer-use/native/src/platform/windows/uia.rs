@@ -3,8 +3,14 @@
 mod watch;
 pub(super) use watch::Watch;
 
-use super::{Desktop, Window, check_window, describe, focus};
+use super::{
+    Desktop,
+    display::rect,
+    focus,
+    window::{check_window, describe, process},
+};
 use crate::controls::{Item, Operation, Provider, Selector, Toggle, Tree};
+use crate::protocol::Window;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::cell::Cell;
@@ -227,7 +233,7 @@ fn read_item(
         };
         if !node.CurrentIsOffscreen()?.as_bool() {
             let r = node.CurrentBoundingRectangle()?;
-            item.bounds = super::rect(RECT {
+            item.bounds = rect(RECT {
                 left: r.left,
                 top: r.top,
                 right: r.right,
@@ -333,7 +339,7 @@ pub(super) fn document_tab(d: &Desktop, target: &focus::Focus) -> Result<Option<
             .is_some_and(|e| e["role"] == "ControlType.Document" && e["pid"] == pid)
         || !super::editor::available(target)
         || !target.writable(true)
-        || super::process(child) != Some(pid)
+        || process(child) != Some(pid)
     {
         return Ok(None);
     }

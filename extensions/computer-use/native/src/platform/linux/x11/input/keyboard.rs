@@ -1,64 +1,10 @@
 use super::Input;
+use crate::platform::linux::keysym;
 use crate::protocol::Step;
 use anyhow::{Context, Result, bail, ensure};
 use std::fs;
 use x11rb::{connection::Connection, protocol::xproto as x, rust_connection::RustConnection};
 use xkeysym::{Keysym, key};
-
-fn modifier(name: &str) -> Result<u32> {
-    Ok(match name {
-        "shift" => key::Shift_L,
-        "ctrl" => key::Control_L,
-        "alt" => key::Alt_L,
-        "Super_L" => key::Super_L,
-        _ => bail!("Unknown X11 modifier"),
-    })
-}
-
-pub(super) fn chord(value: &str) -> Result<Vec<u32>> {
-    let mut names = value.split('+');
-    let last = names.next_back().context("Missing key")?;
-    let sym = match last {
-        "Return" => key::Return,
-        "Escape" => key::Escape,
-        "Tab" => key::Tab,
-        "space" => key::space,
-        "BackSpace" => key::BackSpace,
-        "Delete" => key::Delete,
-        "Left" => key::Left,
-        "Right" => key::Right,
-        "Up" => key::Up,
-        "Down" => key::Down,
-        "Home" => key::Home,
-        "End" => key::End,
-        "Page_Up" => key::Page_Up,
-        "Page_Down" => key::Page_Down,
-        "minus" => key::minus,
-        "equal" => key::equal,
-        "slash" => key::slash,
-        "bracketleft" => key::bracketleft,
-        "bracketright" => key::bracketright,
-        "period" => key::period,
-        "comma" => key::comma,
-        name if name.len() == 1 && name.as_bytes()[0].is_ascii_alphanumeric() => {
-            u32::from(name.as_bytes()[0])
-        }
-        name if name.starts_with('F') => {
-            let n = name[1..].parse::<u32>()?;
-            ensure!((1..=12).contains(&n), "Unsupported function key");
-            key::F1 + n - 1
-        }
-        _ => bail!("Unsupported X11 key"),
-    };
-    let mut symbols = Vec::new();
-    for name in names {
-        let m = modifier(name)?;
-        ensure!(!symbols.contains(&m), "Duplicate modifier");
-        symbols.push(m);
-    }
-    symbols.push(sym);
-    Ok(symbols)
-}
 
 struct Keymap<'a> {
     conn: &'a RustConnection,
@@ -108,11 +54,7 @@ impl<'a> Keymap<'a> {
     // Keep a distinct unused keycode for each missing character until clients
     // have processed this batch. Never change an existing key assignment.
     fn character(&mut self, ch: char) -> Result<Option<Vec<u8>>> {
-        let sym = if ch == '\n' {
-            key::Return
-        } else {
-            Keysym::from_char(ch).raw()
-        };
+        let sym = keysym::character(ch);
         if let Ok(code) = self.code(sym) {
             return Ok(Some(vec![code]));
         }
@@ -166,7 +108,7 @@ impl Input<'_> {
         let map = Keymap::read(&self.desktop.conn)?;
         let codes = names
             .iter()
-            .map(|name| map.code(modifier(name)?))
+            .map(|name| map.code(keysym::modifier(name)?))
             .collect::<Result<Vec<_>>>()?;
         self.press_keys(&codes)
     }
@@ -209,7 +151,7 @@ impl Input<'_> {
                         "Focus changed. Run focus again."
                     );
                 }
-                let symbols = chord(&spec.x11)?;
+                let symbols = keysym::chord(&spec.x11)?;
                 let codes = symbols
                     .iter()
                     .map(|&s| map.code(s))

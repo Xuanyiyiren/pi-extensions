@@ -1,11 +1,17 @@
 use super::{
-    Desktop, Point, check_window, cursor, cursor_json, editor, focus, layout, lease::timestamp, uia,
+    Desktop,
+    display::{cursor, cursor_json, layout},
+    editor, focus,
+    keys::{Keys, key, mapped_scans, typing},
+    lease::timestamp,
+    uia,
+    window::{check_point, check_window, describe},
 };
 use crate::{
+    hud::Point,
     plan::validate,
     protocol::{Button, Pointer, Request, Step, Window},
     receiver::{DocumentPin, Transition},
-    windows_keys::{Keys, key, mapped_scans, typing},
 };
 use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
@@ -241,7 +247,7 @@ impl Desktop {
                     input.guard = expected.cloned();
                     if same
                         && !keyboard
-                        && let Some(active) = super::describe(unsafe { GetForegroundWindow() })
+                        && let Some(active) = describe(unsafe { GetForegroundWindow() })
                         && expected.is_some_and(|w| w.edit_marker_changed(&active))
                     {
                         input.guard = Some(active);
@@ -335,7 +341,7 @@ impl Input<'_> {
                 x: point.0.into(),
                 y: point.1.into(),
             };
-            super::check_point(guard, p)?;
+            check_point(guard, p)?;
         }
         Ok(())
     }

@@ -34,13 +34,15 @@ Run `/reload` in Pi, then `/computer status` to check the target.
 | `/computer start +clipboardRead +clipboardWrite +paste` | Enable clipboard operations, including reading text into the session |
 | `/computer stop` | Stop and block further access until you resume |
 
-Desktop access starts automatically on first use. Press **Esc** on the controlled desktop to stop while the indicator is visible. In Pi, click a result in fullscreen mode to expand its details and screenshots, or use the tool shortcut (default **Ctrl+O**) to toggle all results.
+First use starts a session. Stop with `/computer stop`, or press **Esc** on the controlled desktop while Pi's indicator is visible. On Wayland, use the system sharing controls instead of Esc. In Pi, click a result in fullscreen mode to expand its details and screenshots, or use the tool shortcut (default **Ctrl+O**) to toggle all results.
 
 Set defaults in `/99settings` → **Computer Use** → **Permissions**. Scope is fixed at session start; stop before changing it. `clipboardRead`, `clipboardWrite`, `paste` and `browserInput` are off by default. Clipboard `read` exposes text to the model and session history. `status` reports formats only. `copy` replaces the target clipboard with the selection, `paste` uses its existing contents, and `clear` removes all formats. These operations do not return the contents. For supplied text, use `type` with `method: "paste"`, standalone or in a sequence. This needs only `+paste` with keyboard enabled. Feature switches apply to this tool, not other tools or applications.
 
-Supports Linux X11 (AT-SPI required for literal text and controls; no Wayland control), Windows (same unlocked session) and macOS 14+, on x64 and ARM64. For remote desktops, install [SSH Remote](https://www.npmjs.com/package/@99percentpeople/pi-ssh-remote) 0.8.0 or newer.
+Supports Linux (X11 and Wayland), Windows (same unlocked session) and macOS 14+, on x64 and ARM64. X11 needs AT-SPI for literal text and controls. For remote desktops, install [SSH Remote](https://www.npmjs.com/package/@99percentpeople/pi-ssh-remote) 0.8.0 or newer.
 
-Install only the main package. On first explicit use (including `/computer status`), Pi fetches the matching version of `@99percentpeople/pi-computer-use-native` from npm, verifies it and caches the bridge. Automatic SSH checks never download or install anything. The target needs no internet access or extra runtime.
+**[Wayland](https://github.com/99percentpeople/pi-extensions/blob/master/extensions/computer-use/REFERENCE.md#linux-wayland):** `/computer status` does not prompt. To start, approve one monitor in the target's system dialog. Use `/computer view` for capture only. The target needs XDG Desktop Portal, PipeWire and GStreamer, plus AT-SPI for keyboard input. Use pixels of the shared monitor and `focusId`, not window IDs or a global cursor. The system sharing indicator replaces Pi's banner and preview. No XWayland fallback. SSH requires a duplex worker.
+
+Install only the main package. On first explicit use (including `/computer status`), Pi fetches the matching version of `@99percentpeople/pi-computer-use-native` from npm, verifies it and caches the bridge. Automatic SSH checks never download or install anything. The target needs no internet access, Node.js or Rust installation.
 
 Connecting to a server without a desktop is silent. Run `/computer status` or ask Pi to check the desktop to see why it is unavailable. If a desktop is detected, the automatic check can still flag missing capabilities.
 

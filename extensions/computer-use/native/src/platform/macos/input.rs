@@ -1,8 +1,14 @@
-use super::{Desktop, Point, Window, check_window, cursor, cursor_json, focus, layout, session};
+use super::{
+    Desktop,
+    display::{cursor, cursor_json, layout},
+    focus, quartz, session,
+    window::check_window,
+};
 use crate::{
+    hud::Point,
     plan::validate,
-    protocol::{Button, MacChord, Pointer, Rect, Request, Step},
-    quartz, unix,
+    platform::unix,
+    protocol::{Button, MacChord, Pointer, Rect, Request, Step, Window},
 };
 use anyhow::{Context, Result, bail, ensure};
 use objc2_core_foundation::CGPoint;
@@ -101,14 +107,7 @@ struct Gesture<'a> {
 }
 impl Gesture<'_> {
     fn until(&self, deadline: Instant) -> Result<()> {
-        loop {
-            self.d.live()?;
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Ok(());
-            }
-            thread::sleep(left.min(Duration::from_millis(20)));
-        }
+        crate::platform::wait_until(deadline, 20, || self.d.live())
     }
     fn wait(&self, ms: u16) -> Result<()> {
         self.until(Instant::now() + Duration::from_millis(ms.into()))

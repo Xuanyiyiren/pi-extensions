@@ -1,7 +1,8 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { read as decodePng, write as encodePng } from "pngjs/lib/png-sync.js";
 import type { Args } from "./computer.ts";
-import type { Desktop, Rect } from "./coordinates.ts";
+import type { Rect } from "./coordinates.ts";
+import type { Desktop } from "./desktop.ts";
 
 export interface Result { data: object; png?: Buffer }
 interface Frame { area: Rect; pixels: Buffer }

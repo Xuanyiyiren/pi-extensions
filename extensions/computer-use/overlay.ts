@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
-import { origin, previewPath, type Desktop } from "./coordinates.ts";
+import { origin, previewPath } from "./coordinates.ts";
+import type { Desktop } from "./desktop.ts";
 import { cleanError, type Target } from "./transport.ts";
 
 export const desktopLost = "Windows desktop unavailable: session locked, disconnected or switched";

@@ -1,36 +1,9 @@
+import type { Desktop } from "./desktop.ts";
+
 export interface Point { x: number; y: number }
 export interface Frame extends Point { angle: number }
 export interface Rect extends Point { width: number; height: number }
 export interface Monitor extends Rect { id: string; primary: boolean }
-export interface DesktopWindow extends Rect { id: string; title: string; pid?: number; owner?: string }
-export interface Focus {
-  focusId: string;
-  nativeInsert?: boolean;
-  textInput?: boolean;
-  imeMode?: "native" | "alphanumeric" | "closed" | "unknown";
-  window: DesktopWindow;
-  element?: { role?: string; name?: string; password?: boolean; enabled?: boolean; bounds?: Rect };
-}
-export interface Desktop {
-  windowsSessionId?: number;
-  monitors: Monitor[];
-  cursor?: Point;
-  systemCursor?: Point;
-  windows?: DesktopWindow[];
-  minimized?: DesktopWindow[];
-  controls?: "uia" | "ax" | "atspi";
-  nativeText?: boolean;
-  capture: boolean;
-  mouse: boolean;
-  keyboard: boolean;
-  focusAvailable: boolean;
-  focused?: Focus;
-  listWindows: boolean;
-  uia: boolean;
-  nativeEvents?: boolean;
-  uiaActions?: boolean;
-  notes: string[];
-}
 
 type Coordinate = string | number;
 export interface Selection {

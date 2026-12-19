@@ -1,5 +1,5 @@
+use super::super::{Desktop, focus, wide};
 use super::{Kind, classify, replace};
-use crate::platform::{Desktop, focus, wide};
 use anyhow::{Context, Result, ensure};
 use windows_sys::Win32::{
     Foundation::HWND,
@@ -88,7 +88,7 @@ impl Editor {
     }
 }
 
-pub(in crate::platform) fn available(target: &focus::Focus) -> bool {
+pub(in crate::platform::windows) fn available(target: &focus::Focus) -> bool {
     !target.protected()
         && unsafe { IsWindowUnicode(target.handles.1) } != 0
         && Editor(target.handles.1)
@@ -98,7 +98,7 @@ pub(in crate::platform) fn available(target: &focus::Focus) -> bool {
 
 /// False only means an ineligible control, before any mutation. Never target
 /// a document found by title, an unfocused sibling, or an arbitrary HWND.
-pub(in crate::platform) fn insert(
+pub(in crate::platform::windows) fn insert(
     desktop: &Desktop,
     target: &focus::Focus,
     text: &str,

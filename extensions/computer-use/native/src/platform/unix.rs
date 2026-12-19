@@ -1,11 +1,12 @@
-//! Unix HUD watchdog. A private datagram endpoint proves a live owner even
-//! after SIGKILL, when the files in its directory can outlive the process.
+//! Unix cancellation and HUD watchdog. A private datagram endpoint proves
+//! a live owner even when the files in its directory outlive the process.
 use crate::{
     hud::{Frame, Point},
     protocol::Rect,
 };
 use anyhow::{Result, ensure};
 use rustix::{
+    event::{PollFd, PollFlags, poll},
     process::geteuid,
     time::{ClockId, clock_gettime},
 };
@@ -22,7 +23,10 @@ use std::{
         net::UnixDatagram,
     },
     path::{Path, PathBuf},
-    sync::{Arc, atomic::AtomicBool},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -54,6 +58,36 @@ pub enum Indicator {
 pub fn watch_signals(cancelled: Arc<AtomicBool>) -> Result<()> {
     for sig in [SIGHUP, SIGTERM, SIGINT] {
         flag::register(sig, cancelled.clone())?;
+    }
+    Ok(())
+}
+
+// A non-PTY SSH disconnect can close stdin without sending SIGHUP. In once
+// mode stdin EOF is part of normal request framing.
+pub fn check_pipe(cancelled: &AtomicBool, watch_pipe: bool) -> Result<()> {
+    ensure!(
+        !cancelled.load(Ordering::Relaxed),
+        "Computer input cancelled"
+    );
+    if watch_pipe {
+        let stdin = std::io::stdin();
+        #[cfg(target_os = "linux")]
+        let flags = PollFlags::RDHUP;
+        #[cfg(target_os = "macos")]
+        let flags = PollFlags::empty();
+        let mut fds = [PollFd::new(&stdin, flags)];
+        ensure!(
+            poll(&mut fds, Some(&Default::default()))? == 0,
+            "Desktop input pipe closed"
+        );
+    }
+    Ok(())
+}
+
+pub fn check_access(cancelled: &AtomicBool, watch_pipe: bool, lease: Option<&Path>) -> Result<()> {
+    check_pipe(cancelled, watch_pipe)?;
+    if let Some(dir) = lease {
+        ensure!(is_live(dir), "Computer control stopped");
     }
     Ok(())
 }
@@ -139,26 +173,37 @@ pub fn now() -> f64 {
 }
 
 #[cfg(test)]
-#[test]
-fn watchdog_rejects_stale_or_expired_leases_and_never_extends_previews() -> Result<()> {
-    let id = format!("{:032x}", std::process::id());
-    let dir = lease_dir(&id)?;
-    let lease = Lease::create(dir.clone())?;
-    assert!(is_live(&dir));
-    let initial = Instant::now() + PREVIEW;
-    let mut expiry = initial;
-    for preview in [true, false] {
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watchdog_rejects_stale_or_expired_leases_and_never_extends_previews() -> Result<()> {
+        let id = format!("{:032x}", std::process::id());
+        let dir = lease_dir(&id)?;
+        let lease = Lease::create(dir.clone())?;
+        assert!(is_live(&dir));
+        let initial = Instant::now() + PREVIEW;
+        let mut expiry = initial;
+        for preview in [true, false] {
+            control(&id, b"renew")?;
+            assert!(lease.active(&mut expiry, preview)?);
+            assert_eq!(expiry == initial, preview);
+        }
+        control(&id, b"dismiss")?;
+        assert!(!lease.active(&mut expiry, false)?);
         control(&id, b"renew")?;
-        assert!(lease.active(&mut expiry, preview)?);
-        assert_eq!(expiry == initial, preview);
+        expiry = Instant::now();
+        assert!(!lease.active(&mut expiry, false)?);
+        drop(lease);
+        assert!(!is_live(&dir));
+        assert!(!dir.exists());
+        Ok(())
     }
-    control(&id, b"dismiss")?;
-    assert!(!lease.active(&mut expiry, false)?);
-    control(&id, b"renew")?;
-    expiry = Instant::now();
-    assert!(!lease.active(&mut expiry, false)?);
-    drop(lease);
-    assert!(!is_live(&dir));
-    assert!(!dir.exists());
-    Ok(())
+
+    #[test]
+    fn lease_is_an_opaque_identifier() {
+        assert!(lease_dir("0123456789abcdef0123456789abcdef").is_ok());
+        assert!(lease_dir("../../../../../../../../../../..").is_err());
+        assert!(lease_dir("").is_err());
+    }
 }

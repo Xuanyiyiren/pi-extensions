@@ -1,3 +1,4 @@
+use super::super::window::check_window;
 use super::*;
 use crate::{
     controls::{Item, Operation, Provider, Selector, Tree, center},
@@ -170,9 +171,9 @@ impl Provider for View<'_> {
         }))
     }
 }
-pub(in crate::platform) fn controls(d: &Desktop, req: &Request) -> Result<Value> {
+pub(in crate::platform::macos) fn controls(d: &Desktop, req: &Request) -> Result<Value> {
     let w = req.guard.as_ref().context("Select an AX window")?;
-    let (pid, el) = window::resolve(w, false)?;
+    let (pid, el) = management::resolve(w, false)?;
     let root = Node {
         siblings: Rc::new(vec![el]),
         index: 0,
@@ -181,7 +182,7 @@ pub(in crate::platform) fn controls(d: &Desktop, req: &Request) -> Result<Value>
     let view = View { d, window: w, pid };
     let Action::Uia { element, operation } = &req.action else {
         let tree = Tree::inspect(&view, &root, req.control.as_ref())?;
-        super::super::check_window(Some(w), None)?;
+        check_window(Some(w), None)?;
         return Ok(serde_json::to_value(tree)?);
     };
     let n = Tree::read(&view, &root, None, Some(element))?.target()?;
@@ -193,7 +194,7 @@ pub(in crate::platform) fn controls(d: &Desktop, req: &Request) -> Result<Value>
             && flag(n.el(), "AXHidden") != Some(true),
         "AX window or control changed"
     );
-    super::super::check_window(Some(w), None)?;
+    check_window(Some(w), None)?;
     ensure!(!view.password(&n)?, "Protected control");
     d.live()?;
     match operation {

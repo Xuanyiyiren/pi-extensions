@@ -2,7 +2,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { Type, type Static } from "typebox";
 import { browserQuery, browserResult, checkBrowserTarget, contentRoles, isBrowserRead, pageSize } from "./browser.ts";
-import { geometry, isRect, type Desktop, type DesktopWindow } from "./coordinates.ts";
+import { geometry } from "./coordinates.ts";
+import { checkedFocus, decode, desktop, desktopResult, observedFocus, type Desktop, type DesktopWindow } from "./desktop.ts";
 import { chord, literal, textChunks } from "./keyboard.ts";
 import { planSequence, pointerCommand, sequenceWindow } from "./sequence.ts";
 import type { Target } from "./transport.ts";
@@ -113,52 +114,6 @@ export const parameters = Type.Object({
 export type Args = Static<typeof parameters>;
 const inputActions = new Set(["move", "click", "doubleclick", "sequence", "scroll", "type", "key", "uia", "control", "window", "browser"]);
 export const isInput = (args: Args) => inputActions.has(args.action) && !isBrowserRead(args);
-
-// Dispatch and post-input focus are separate facts: a dialog may now own
-// focus. An inconclusive sample cannot undo input or justify repeating it.
-function observedFocus(raw: unknown) {
-  const hint = raw as { focusId?: unknown; window?: unknown; role?: unknown } | null;
-  if (typeof hint?.focusId !== "string" || !hint.focusId || hint.focusId.length > 512 || /[\x00-\x1f\x7f-\x9f]/.test(hint.focusId)
-    || typeof hint.window !== "string" || !/^(?:0x[0-9a-f]+|\d{1,20})$/i.test(hint.window)) return { focusStatus: "unavailable" };
-  const { focusId, window: focusWindow, role } = hint;
-  return { focusId, focusWindow, ...(typeof role === "string" && /^[a-zA-Z.]{1,70}$/.test(role) && { focusRole: role }) };
-}
-
-function decode(data: Buffer) {
-  try {
-    return JSON.parse(data.toString("utf8"));
-  } catch {
-    throw new Error("Invalid desktop helper response");
-  }
-}
-
-export async function desktop(target: Target, action: "status" | "windows" | "focus", signal: AbortSignal): Promise<Desktop> {
-  return desktopResult(target, action, await target.invoke({ action }, signal));
-}
-
-function desktopResult(target: Target, action: "status" | "windows" | "focus", data: Buffer): Desktop {
-  const raw = decode(data);
-  if (!Array.isArray(raw?.monitors) || !raw.monitors.length || !raw.monitors.every(isRect)
-    || [raw.capture, raw.mouse, raw.keyboard, raw.focusAvailable, raw.listWindows, raw.uia].some(v => typeof v !== "boolean")
-    || (action === "windows" && raw.listWindows && !Array.isArray(raw.windows))) {
-    throw new Error("No valid desktop detected");
-  }
-  // The bridge reports observed capabilities. Permission guidance and the
-  // public tool result are owned by the host, not three platform workers.
-  const { platform, inputMonitoring, ...state } = raw;
-  const d: Desktop = { ...state, notes: [] };
-  if (platform === "x11" && !d.mouse) d.notes.push("XTEST unavailable");
-  if (d.controls && !["uia", "ax", "atspi"].includes(d.controls)) throw new Error("Invalid control provider");
-  if (platform === "darwin") {
-    if (!d.capture) d.notes.push("Grant Screen Recording permission");
-    if (!d.mouse || !d.focusAvailable) d.notes.push("Grant Accessibility permission");
-    if (!inputMonitoring) d.notes.push("Grant Input Monitoring permission for the Esc indicator");
-  }
-  if (d.windowsSessionId && !d.uia) d.notes.push("UI Automation unavailable");
-  target.bindWindowsSession?.(d.windowsSessionId);
-  if (action === "windows" && !d.listWindows) throw new Error("Window listing unavailable. " + d.notes.join(" "));
-  return d;
-}
 
 const mapping = "Add area.x and area.y to original image pixel coordinates.";
 function validatePng(png: Buffer, area: { width: number; height: number }) {
@@ -297,7 +252,7 @@ export async function perform(
     if (eventWait && !d.nativeEvents) throw new Error("Windows helper does not support event waits; no input sent");
     if (!shot) return;
     if (!d.capture) throw new Error("Capture unavailable. " + d.notes.join(" "));
-    const windows = d.windows ?? (d.focused ? [d.focused.window] : []);
+    const windows = d.windows ?? (d.focused?.window ? [d.focused.window] : []);
     const area = geometry({ ...d, windows }, shot).capture();
     if (args.verifyChange) checkComparison(area, args);
     // Dynamic expressions, window crops and monitor selections must resolve
@@ -392,21 +347,16 @@ export async function perform(
     } else {
       d = await desktop(target, "focus", signal);
     }
-    const f = d.focused;
-    if (!d.focusAvailable || !f?.focusId || !f.window?.id || !isRect(f.window)) {
-      throw new Error("No keyboard focus detected. " + d.notes.join(" "));
-    }
-    const owned = d.windowsSessionId && f.window.owner === args.window && f.window.title === "" && f.window.pid
-      && (!guard || f.window.pid === guard.pid);
-    if ((args.window !== undefined && args.window !== f.window.id && !owned)
-      || (args.focusId !== undefined && args.focusId !== f.focusId)) throw new Error("Focus changed. Check the last action's focusWindow and focusId or run focus again. A new dialog needs its own window ID.");
+    const f = checkedFocus(d, args, guard);
     if (action === "focus") return { data: f };
     if (!d.keyboard) throw new Error("Keyboard input unavailable. " + d.notes.join(" "));
     if ((action === "type" || clipboardKey) && f.element?.password) throw new Error("Cannot type into a protected field or copy from it");
     if (action === "type" && f.textInput === false) {
       throw new Error("No verified writable text field. No text sent. Focus the editor and check the selection before typing.");
     }
+    if (d.portal && method === "paste") throw new Error("Clipboard paste is unavailable on Wayland");
     if (clipboardKey) {
+      if (!f.window) throw new Error("Clipboard operations are unavailable on Wayland");
       if (!guard) {
         checkCapture(shot?.window && shot.window !== f.window.id ? await desktop(target, "windows", signal) : d);
         await beforeInput?.(d);
@@ -418,7 +368,11 @@ export async function perform(
       return finish({ sent: true, operation, window: f.window.id, focusId: f.focusId,
         ...(operation === "copy" && { clipboardChanged: result.clipboardChanged === true }) }, result);
     }
-    const direct = requireNative || (preferNative && f.nativeInsert === true);
+    const direct = requireNative || (f.nativeInsert === true && (preferNative ||
+      (d.portal === "active" && text && method === "auto" && !args.typeDelayMs)));
+    if (requireNative && d.portal && !f.nativeInsert) {
+      throw new Error("Wayland native insertion needs a writable AT-SPI field and a collapsed selection. No text sent.");
+    }
     if (requireNative && d.windowsSessionId && f.nativeInsert === false) {
       throw new Error("Windows native insertion and verifyText require a supported multiline editor. No text sent. For single-line fields use auto without verifyText and inspect the result.");
     }
@@ -426,7 +380,7 @@ export async function perform(
     const parts = !text ? [{ action, chord: key }] : method === "paste" ? [{ action: "clipboard", operation: "paste", text }]
       : direct ? [{ action: "insert", text, verifyText: args.verifyText }] : keys ?? planKeys(text);
     if (!guard) {
-      checkCapture(shot?.window && shot.window !== f.window.id ? await desktop(target, "windows", signal) : d);
+      checkCapture(shot?.window && shot.window !== f.window?.id ? await desktop(target, "windows", signal) : d);
       await beforeInput?.(d);
     }
     let result;
@@ -445,7 +399,7 @@ export async function perform(
         throw new Error(`Part ${i + 1} failed after partial input. Observe before retrying: ${error instanceof Error ? error.message : error}`);
       }
     }
-    return finish({ sent: true, window: f.window.id,
+    return finish({ sent: true, window: f.window?.id,
       ...(action === "key" ? { inputFocusId: f.focusId } : { focusId: f.focusId }),
       ...(parts.length > 1 && { parts: parts.length }), ...(args.verifyText && { verified: true }),
       ...(action === "type" && ["replaceSelection", "insertText", "sendInput", "keyboard", "paste"].includes(result.typeMethod) && { typeMethod: result.typeMethod }),
@@ -453,6 +407,10 @@ export async function perform(
   }
   const hasTargets = args.window !== undefined || args.steps?.some(s => s.window !== undefined);
   const d = await desktop(target, action === "windows" || hasTargets || shot?.window ? "windows" : "status", signal);
+  if (d.portal === "pending") {
+    if (action === "status") return { data: d };
+    throw new Error("Wayland portal stopped: no active sharing session");
+  }
   d.systemCursor = d.cursor;
   const canRestore = action === "window" && (args.operation === "restore" || args.operation === "activate");
   const { screen, win, point, capture, dimension } = geometry(canRestore ? { ...d, windows: [...(d.windows ?? []), ...(d.minimized ?? [])] } : d, args);
@@ -541,6 +499,10 @@ export async function perform(
     throw error;
   });
   if (steps && result?.completed !== steps.length) throw new Error("Sequence incomplete. Observe the desktop before retrying.");
+  if (d.portal === "active") {
+    if (result?.sent !== true) throw new Error("Wayland input not confirmed. Observe before retrying.");
+    return finish({ sent: true, ...(steps ? { completed: args.steps!.length } : { requestedPoint: start }) }, result);
+  }
   if (!Number.isSafeInteger(result?.cursor?.x) || !Number.isSafeInteger(result?.cursor?.y)) throw new Error("Cannot verify system cursor position");
   return finish({ ...start, ...(steps && { completed: args.steps!.length }), cursor: result.cursor, systemCursor: result.cursor }, result);
 }

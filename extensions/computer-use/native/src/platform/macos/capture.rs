@@ -1,10 +1,13 @@
 //! ScreenCaptureKit never hides the indicator to take a screenshot. All SC
 //! objects stay in their callback; only retained, immutable CGImages cross it.
-use super::{Desktop, Window, cg_rect, check_window, monitors, session};
-use crate::{
-    protocol::{MAX_REPLY, Rect},
+use super::{
+    Desktop,
+    display::{cg_rect, monitors},
     quartz::{Layers, Tile, tile},
+    session,
+    window::check_window,
 };
+use crate::protocol::{MAX_REPLY, Rect, Window};
 use anyhow::{Context, Result, bail, ensure};
 use block2::RcBlock;
 use objc2::{AnyThread, rc::autoreleasepool};
