@@ -6,7 +6,6 @@ use super::{
 };
 use crate::{
     hud::Point,
-    plan::validate,
     platform::unix,
     protocol::{Button, MacChord, Pointer, Rect, Request, Step, Window},
 };
@@ -342,44 +341,38 @@ pub(super) fn emergency_release(dir: &std::path::Path) {
 }
 
 pub(super) fn run(d: &Desktop, req: &Request) -> Result<Value> {
-    let (steps, sequence) = req.input_steps()?;
-    validate(steps, &req.monitors, sequence, |c| {
+    let plan = req.plan(super::window::live_window, |c| {
         quartz::validate_chord(c.mac.code, &c.mac.modifiers)
     })?;
     ensure!(
         CGPreflightPostEventAccess(),
         "Accessibility permission required"
     );
-    let keyboard =
-        |s: &Step| matches!(s, Step::Type { .. } | Step::Key { .. } | Step::Paste { .. });
     ensure!(
-        !steps.iter().any(keyboard) || focus::trusted(),
+        !plan.steps.iter().any(Step::keyboard) || focus::trusted(),
         "Accessibility permission required for keyboard input"
     );
     if !req.monitors.is_empty() {
         layout(&req.monitors)?;
     }
-    let targets = req.targets(super::window::live_window)?;
     let mut gesture = Gesture {
         d,
-        guard: targets.default,
+        guard: req.guard.as_ref(),
         auto_activate: false,
         monitors: &req.monitors,
         held: None,
     };
-    for (i, step) in steps.iter().enumerate() {
-        gesture.guard = targets.at(i);
-        gesture.auto_activate = targets.may_activate(steps, i);
-        if let Err(e) = gesture.step(step) {
-            gesture.release()?;
-            if sequence {
-                bail!("Step {}: {e}", i + 1);
-            }
-            return Err(e);
-        }
-    }
-    if !sequence && keyboard(&steps[0]) {
+    plan.dispatch(
+        &mut gesture,
+        Gesture::release,
+        |gesture, step, guard, activate| {
+            gesture.guard = guard;
+            gesture.auto_activate = activate;
+            gesture.step(step)
+        },
+    )?;
+    if !plan.sequence && plan.steps[0].keyboard() {
         return Ok(json!({"sent":true,"typeMethod":"keyboard"}));
     }
-    Ok(json!({"cursor":cursor_json()?,"completed":steps.len()}))
+    Ok(json!({"cursor":cursor_json()?,"completed":plan.steps.len()}))
 }

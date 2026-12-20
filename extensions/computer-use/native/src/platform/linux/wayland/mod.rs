@@ -146,11 +146,7 @@ impl Wayland {
                 status
             }
             Action::Screenshot(area) => return portal.capture(*area, cancelled),
-            Action::Input(_) | Action::Sequence { .. } => {
-                req.targets(|_| bail!("Wayland cannot guard a window"))?;
-                let (steps, sequence) = req.input_steps()?;
-                portal.input(steps, &req.monitors, sequence, cancelled)?
-            }
+            Action::Input(_) | Action::Sequence { .. } => portal.input(&req, cancelled)?,
             Action::Insert {
                 text,
                 focus_id,

@@ -1,9 +1,8 @@
 mod keyboard;
 
 use super::{Desktop, window::window_id};
-use crate::plan::{Targets, validate};
 use crate::platform::linux::keysym;
-use crate::protocol::{Button, Pointer, Rect, Step, Window};
+use crate::protocol::{Button, Pointer, Rect, Request, Step, Window};
 use anyhow::{Context, Result, bail, ensure};
 use rustix::time::{ClockId, clock_gettime};
 use serde_json::{Value, json};
@@ -67,32 +66,22 @@ impl Desktop<'_> {
         input.keyboard(&step, ready)
     }
 
-    pub(super) fn input(
-        &self,
-        steps: &[Step],
-        targets: Targets<'_>,
-        monitors: &[Rect],
-        sequence: bool,
-    ) -> Result<Value> {
-        validate(steps, monitors, sequence, |c| {
-            keysym::chord(&c.x11).map(drop)
-        })?;
-        let mut input = self.begin_input(targets.default, monitors)?;
-        for (i, step) in steps.iter().enumerate() {
-            input.guard = targets.at(i);
-            if let Err(err) = input.step(step, targets.may_activate(steps, i)) {
-                input.release()?;
-                if sequence {
-                    bail!("Step {}: {err}", i + 1);
-                }
-                return Err(err);
-            }
-        }
-        if !sequence && matches!(steps[0], Step::Type { .. } | Step::Key { .. }) {
+    pub(super) fn input(&self, req: &Request) -> Result<Value> {
+        let plan = req.plan(|w| self.live_window(w), |c| keysym::chord(&c.x11).map(drop))?;
+        let mut input = self.begin_input(req.guard.as_ref(), &req.monitors)?;
+        plan.dispatch(
+            &mut input,
+            Input::release,
+            |input, step, guard, activate| {
+                input.guard = guard;
+                input.step(step, activate)
+            },
+        )?;
+        if !plan.sequence && plan.steps[0].keyboard() {
             return Ok(json!({"sent":true,"typeMethod":"keyboard"}));
         }
         let (x, y) = self.cursor()?;
-        Ok(json!({"cursor":{"x":x,"y":y}, "completed":steps.len()}))
+        Ok(json!({"cursor":{"x":x,"y":y}, "completed":plan.steps.len()}))
     }
 }
 

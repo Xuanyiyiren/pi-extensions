@@ -211,7 +211,7 @@ pub(in crate::platform::macos) fn controls(d: &Desktop, req: &Request) -> Result
         check_window(Some(w), None)?;
         return Ok(serde_json::to_value(tree)?);
     };
-    let n = Tree::read(&view, &root, None, Some(element))?.target()?;
+    let n = Tree::resolve(&view, &root, element)?;
     let area = view.recheck(&n, element, *operation)?;
     let (x, y) = center(area)?;
     ensure!(

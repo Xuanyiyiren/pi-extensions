@@ -36,7 +36,6 @@ impl Subscription<'_> {
         ensure!(self.live(), "Desktop subscription cancelled");
         (self.write)("ready", source.as_bytes())
     }
-    #[cfg(unix)]
     pub fn pulse(&self) -> Result<()> {
         if self.live() && self.credit.armed.swap(false, Ordering::AcqRel) {
             (self.write)("signal", &[])?;

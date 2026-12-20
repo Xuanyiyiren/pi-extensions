@@ -88,98 +88,105 @@ impl Motion {
     }
 }
 
-// The host resolves every override against the same desktop snapshot. Null
-// entries inherit the batch guard, never the previous step's window.
-#[derive(Default)]
-pub struct Targets<'a> {
-    pub default: Option<&'a Window>,
-    overrides: Option<&'a [Option<Window>]>,
-    // An observation barrier must not reset same-window activation protection.
-    previous_window: Option<&'a str>,
-    pub auto_activate: bool,
-}
-impl<'a> Targets<'a> {
-    pub fn fixed(default: Option<&'a Window>) -> Self {
-        Self {
-            default,
-            ..Self::default()
-        }
+impl Step {
+    pub fn keyboard(&self) -> bool {
+        matches!(
+            self,
+            Self::Type { .. } | Self::Key { .. } | Self::Paste { .. }
+        )
     }
-    pub fn at(&self, i: usize) -> Option<&'a Window> {
+}
+
+// One borrowed plan for single actions and batches. Null overrides inherit
+// the batch guard, never the previous step's window.
+#[derive(Default)]
+pub struct Plan<'a> {
+    pub steps: &'a [Step],
+    pub sequence: bool,
+    default: Option<&'a Window>,
+    overrides: Option<&'a [Option<Window>]>,
+    previous_window: Option<&'a str>,
+    auto_activate: bool,
+}
+impl<'a> Plan<'a> {
+    fn at(&self, i: usize) -> Option<&'a Window> {
         self.overrides.and_then(|v| v[i].as_ref()).or(self.default)
     }
 
-    // A click or shortcut can open a new dialog. A continuation in the same
-    // window may follow a different field, but must not yank focus back from
-    // the dialog. A deliberate change of window starts a new target.
-    pub fn may_activate(&self, steps: &[Step], i: usize) -> bool {
-        if !self.auto_activate
-            || !matches!(
-                steps[i],
-                Step::Type { .. } | Step::Key { .. } | Step::Paste { .. }
-            )
-        {
-            return false;
+    pub fn dispatch<T>(
+        &self,
+        input: &mut T,
+        release: impl FnOnce(&mut T) -> Result<()>,
+        mut send: impl FnMut(&mut T, &Step, Option<&'a Window>, bool) -> Result<()>,
+    ) -> Result<()> {
+        // A click or shortcut can open a dialog. Even across a barrier, only
+        // a deliberate change of keyboard target may take focus back.
+        let mut previous = self.previous_window;
+        for (i, step) in self.steps.iter().enumerate() {
+            let guard = self.at(i);
+            let id = guard.map(|w| w.id.as_str());
+            let activate = self.auto_activate && step.keyboard() && id != previous;
+            if let Err(error) = send(input, step, guard, activate) {
+                // A failed release takes priority but still belongs to this step.
+                let error = release(input).err().unwrap_or(error);
+                if self.sequence {
+                    bail!("Step {}: {error}", i + 1);
+                }
+                return Err(error);
+            }
+            if step.keyboard() || matches!(step, Step::Click(_) | Step::Mouseup { .. }) {
+                previous = id;
+            }
         }
-        let prior = steps[..i].iter().rposition(|step| {
-            matches!(
-                step,
-                Step::Click(_)
-                    | Step::Mouseup { .. }
-                    | Step::Key { .. }
-                    | Step::Type { .. }
-                    | Step::Paste { .. }
-            )
-        });
-        match prior {
-            Some(j) => self.at(j) != self.at(i),
-            None => self
-                .previous_window
-                .is_none_or(|id| self.at(i).is_some_and(|w| w.id != id)),
-        }
+        Ok(())
     }
 }
 impl Request {
-    pub fn input_steps(&self) -> Result<(&[Step], bool)> {
+    pub fn plan(
+        &self,
+        live: impl Fn(&Window) -> Result<Window>,
+        chord: impl Fn(&Chord) -> Result<()>,
+    ) -> Result<Plan<'_>> {
+        let mut plan = Plan {
+            default: self.guard.as_ref(),
+            ..Plan::default()
+        };
         match &self.action {
-            Action::Input(step) => Ok((std::slice::from_ref(step), false)),
-            Action::Sequence { steps, .. } => Ok((steps, true)),
+            Action::Input(step) => plan.steps = std::slice::from_ref(step),
+            Action::Sequence {
+                steps,
+                step_guards,
+                auto_activate,
+                previous_window,
+            } => {
+                ensure!(
+                    step_guards.as_ref().is_none_or(|v| v.len() == steps.len()),
+                    "Invalid step guards"
+                );
+                plan.steps = steps;
+                plan.sequence = true;
+                plan.auto_activate = *auto_activate;
+                plan.previous_window = previous_window.as_deref();
+                plan.overrides = step_guards.as_deref();
+            }
             _ => bail!("Not an input request"),
         }
-    }
-    pub fn targets(&self, live: impl Fn(&Window) -> Result<Window>) -> Result<Targets<'_>> {
-        let mut targets = Targets::fixed(self.guard.as_ref());
-        let (steps, _) = self.input_steps()?;
-        if let Action::Sequence {
-            step_guards,
-            auto_activate,
-            previous_window,
-            ..
-        } = &self.action
-        {
-            targets.auto_activate = *auto_activate;
-            targets.previous_window = previous_window.as_deref();
-            targets.overrides = step_guards.as_deref();
-            ensure!(
-                steps.len() <= 384 && step_guards.as_ref().is_none_or(|v| v.len() == steps.len()),
-                "Invalid step guards"
-            );
-        }
+        validate(plan.steps, &self.monitors, plan.sequence, chord)?;
         // Resolve each distinct target once before dispatch. Only steps with
         // planned pointer coordinates depend on the observed rectangle.
         let mut seen = std::collections::HashMap::new();
         let mut held = None;
-        for (i, step) in steps.iter().enumerate() {
-            let guard = targets.at(i);
+        for (i, step) in plan.steps.iter().enumerate() {
+            let guard = plan.at(i);
             if matches!(step, Step::Wait { .. }) {
                 ensure!(
-                    targets.overrides.is_none_or(|v| v[i].is_none()),
+                    plan.overrides.is_none_or(|v| v[i].is_none()),
                     "Unexpected wait guard"
                 );
                 continue;
             }
             ensure!(
-                targets.overrides.is_none() || guard.is_some(),
+                plan.overrides.is_none() || guard.is_some(),
                 "Missing step guard"
             );
             if let Some(w) = guard {
@@ -206,14 +213,14 @@ impl Request {
             match step {
                 Step::Mousedown(_) => held = guard,
                 Step::Mouseup { .. } => held = None,
-                Step::Key { .. } | Step::Type { .. } | Step::Paste { .. } => ensure!(
-                    !targets.auto_activate || guard.is_some(),
+                _ if step.keyboard() => ensure!(
+                    !plan.auto_activate || guard.is_some(),
                     "Activation requires a keyboard target"
                 ),
                 _ => (),
             }
         }
-        Ok(targets)
+        Ok(plan)
     }
 }
 
@@ -268,7 +275,7 @@ pub fn observe_copy(mut changed: impl FnMut() -> Result<bool>) -> Result<serde_j
 
 // Validate the complete plan before the first press. Each drag can expand to
 // three wire steps. Chords are checked against the target platform's key map.
-pub fn validate(
+fn validate(
     steps: &[Step],
     monitors: &[Rect],
     sequence: bool,
@@ -294,24 +301,17 @@ pub fn validate(
                 ensure!(held.take() == Some(*button), "Unmatched button release")
             }
             Step::Key { chord, .. } => chord_check(chord)?,
-            Step::Paste { text, .. } => {
-                ensure!(
-                    sequence && text.encode_utf16().count() <= 1024,
-                    "Invalid paste step"
-                );
-                crate::protocol::check_text(text, false)?;
+            Step::Paste { text, .. } | Step::Type { text, .. } => {
+                if let Step::Type { type_delay_ms, .. } = step {
+                    ensure!(
+                        type_delay_ms.unwrap_or(0) <= 1000,
+                        "Invalid literal text delay"
+                    );
+                } else {
+                    ensure!(sequence, "Invalid paste step");
+                }
+                crate::protocol::check_literal(text, 1024)?;
             }
-            Step::Type {
-                text,
-                type_delay_ms,
-                ..
-            } => ensure!(
-                !text.is_empty()
-                    && text.encode_utf16().count() <= 1024
-                    && type_delay_ms.unwrap_or(0) <= 1000
-                    && !text.chars().any(|ch| ch.is_control() && ch != '\n'),
-                "Invalid literal text"
-            ),
             Step::Click(p) | Step::Move(p) | Step::Scroll(p) | Step::Mousedown(p) => {
                 match (p.x, p.y) {
                     (Some(x), Some(y)) => {
@@ -379,6 +379,69 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_stops_at_the_original_error_without_replaying_or_renumbering() {
+        let text = json!({"action":"type","text":"x"});
+        for (wire, fail_at, expected) in [
+            (text.clone(), 1, "interrupted"),
+            (
+                json!({"action":"sequence", "steps":[text,text,text]}),
+                2,
+                "Step 2: interrupted",
+            ),
+        ] {
+            let req: Request = serde_json::from_value(wire).unwrap();
+            let plan = req.plan(|_| unreachable!(), |_| unreachable!()).unwrap();
+            for release_fails in [false, true] {
+                let mut count = 0;
+                let mut releases = 0;
+                let error = plan
+                    .dispatch(
+                        &mut count,
+                        |_| {
+                            releases += 1;
+                            ensure!(!release_fails, "release failed");
+                            Ok(())
+                        },
+                        |count, _, guard, activate| {
+                            assert!(guard.is_none() && !activate);
+                            *count += 1;
+                            ensure!(*count != fail_at, "interrupted");
+                            Ok(())
+                        },
+                    )
+                    .unwrap_err();
+                let cause = if release_fails {
+                    "release failed"
+                } else {
+                    "interrupted"
+                };
+                assert_eq!(error.to_string(), expected.replace("interrupted", cause));
+                assert_eq!((count, releases), (fail_at, 1));
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_late_steps_never_reach_target_lookup_or_dispatch() {
+        for last in [
+            json!({"action":"type","text":"a\t"}),
+            json!({"action":"type","text":"😀".repeat(513)}),
+            json!({"action":"type","text":"a","typeDelayMs":1001}),
+            json!({"action":"wait","ms":5001}),
+            json!({"action":"mousedown","button":"left","count":1}),
+        ] {
+            let req: Request = serde_json::from_value(json!({"action":"sequence",
+                "guard":{"id":"1","title":"A","x":0,"y":0,"width":50,"height":50},
+                "steps":[{"action":"type","text":"first"},last]}))
+            .unwrap();
+            assert!(
+                req.plan(|_| panic!("premature window lookup"), |_| unreachable!())
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn activation_is_opt_in_and_only_observations_repeat() {
         assert!(activate(false, || Ok(false), || panic!()).is_err());
         assert!(!activate(true, || Ok(true), || panic!()).unwrap());
@@ -423,14 +486,26 @@ mod tests {
             {"action":"type","text":"a"}, {"action":"click","button":"left","count":1}, {"action":"wait","ms":10},
             {"action":"type","text":"b"}, {"action":"paste","text":"c"}, {"action":"type","text":"d"}, {"action":"type","text":"e"}],
             "stepGuards":[null,null,null,null,null,b,b]})).unwrap();
-        let targets = req.targets(|w| Ok(w.clone())).unwrap();
-        let (steps, _) = req.input_steps().unwrap();
         assert_eq!(
-            (0..steps.len())
-                .map(|i| targets.may_activate(steps, i))
-                .collect::<Vec<_>>(),
+            activation(&req),
             [true, false, false, false, false, true, false]
         );
+    }
+
+    fn activation(req: &Request) -> Vec<bool> {
+        let mut flags = vec![];
+        req.plan(|w| Ok(w.clone()), |_| unreachable!())
+            .unwrap()
+            .dispatch(
+                &mut flags,
+                |_| panic!("unexpected cleanup"),
+                |flags, _, _, activate| {
+                    flags.push(activate);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        flags
     }
 
     #[test]
@@ -439,24 +514,21 @@ mod tests {
             "previousWindow":"1","guard":{"id":"1","title":"Saved","x":0,"y":0,"width":500,"height":400},
             "steps":[{"action":"wait","ms":10},{"action":"type","text":"a"},{"action":"type","text":"b"}],
             "stepGuards":[null,null,{"id":"2","title":"Other","x":50,"y":120,"width":120,"height":20}]})).unwrap();
-        let targets = req.targets(|w| Ok(w.clone())).unwrap();
-        let (steps, _) = req.input_steps().unwrap();
-        assert!(!targets.may_activate(steps, 1));
-        assert!(targets.may_activate(steps, 2));
+        assert_eq!(activation(&req), [false, false, true]);
     }
 
     #[test]
     fn targets_validate_all_snapshots_and_keep_drags_on_the_press_window() {
         let a = json!({"id":"1","title":"Frame","x":0,"y":0,"width":500,"height":400});
         let b = json!({"id":"2","title":"","x":50,"y":120,"width":120,"height":20});
-        let mut batch = json!({"action":"sequence","guard":a,"autoActivate":true,"steps":[
+        let mut batch = json!({"action":"sequence","guard":a,"autoActivate":true,"monitors":[a],"steps":[
             {"action":"mousedown","button":"left","count":1}, {"action":"wait","ms":10},
             {"action":"move","button":"left","count":1,"x":45,"y":80}, {"action":"mouseup","button":"left"},
             {"action":"type","text":"example"}], "stepGuards":[b,null,b,b,null]});
         let parse =
             |batch: &serde_json::Value| serde_json::from_value::<Request>(batch.clone()).unwrap();
         let req = parse(&batch);
-        let targets = req.targets(|w| Ok(w.clone())).unwrap();
+        let targets = req.plan(|w| Ok(w.clone()), |_| unreachable!()).unwrap();
         let resize = |w: &Window, id: &str| {
             let mut current = w.clone();
             if w.id == id {
@@ -466,18 +538,24 @@ mod tests {
             Ok(current)
         };
         assert!(
-            req.targets(|w| resize(w, "1")).is_ok(),
+            req.plan(|w| resize(w, "1"), |_| unreachable!()).is_ok(),
             "keys follow the receiver"
         );
-        assert!(req.targets(|w| resize(w, "2")).is_err(), "stale pixel plan");
+        assert!(
+            req.plan(|w| resize(w, "2"), |_| unreachable!()).is_err(),
+            "stale pixel plan"
+        );
         assert!(targets.auto_activate);
         assert_eq!(targets.at(0).unwrap().id, "2");
         assert_eq!(targets.at(4).unwrap().id, "1");
         assert!(
-            req.targets(|w| {
-                ensure!(w.id != "2", "stale");
-                Ok(w.clone())
-            })
+            req.plan(
+                |w| {
+                    ensure!(w.id != "2", "stale");
+                    Ok(w.clone())
+                },
+                |_| unreachable!()
+            )
             .is_err()
         );
         for guards in [
@@ -487,14 +565,26 @@ mod tests {
             json!([b, b, b, b, null]),
         ] {
             batch["stepGuards"] = guards;
-            assert!(parse(&batch).targets(|w| Ok(w.clone())).is_err());
+            assert!(
+                parse(&batch)
+                    .plan(|w| Ok(w.clone()), |_| unreachable!())
+                    .is_err()
+            );
         }
         batch["stepGuards"] = json!([b, null, b, b, null]);
         batch["guard"] = serde_json::Value::Null;
-        assert!(parse(&batch).targets(|w| Ok(w.clone())).is_err());
+        assert!(
+            parse(&batch)
+                .plan(|w| Ok(w.clone()), |_| unreachable!())
+                .is_err()
+        );
         batch["stepGuards"][4] = b;
         batch["stepGuards"][4]["width"] = 20.into();
-        assert!(parse(&batch).targets(|w| Ok(w.clone())).is_err());
+        assert!(
+            parse(&batch)
+                .plan(|w| Ok(w.clone()), |_| unreachable!())
+                .is_err()
+        );
         let p = parse(&json!({"action":"prepareKeyboard","guard":a}));
         assert!(matches!(
             p.action,

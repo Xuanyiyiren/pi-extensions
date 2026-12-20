@@ -71,14 +71,11 @@ pub struct Request {
     #[serde(default, rename = "keyboardOnly")]
     pub keyboard_only: bool,
     #[cfg(windows)]
-    #[serde(rename = "eventWait")]
-    pub event_wait: Option<crate::platform::EventWait>,
-    #[cfg(windows)]
     #[serde(rename = "afterRegion")]
     pub after: Option<AfterRegion>,
     pub lease: Option<String>,
     pub guard: Option<Window>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     #[serde(rename = "watchWindow")]
     pub watch_window: Option<String>,
     // An AT-SPI top level is never a geometric guard or activation target.
@@ -147,9 +144,6 @@ pub enum Action {
         element: String,
         operation: crate::controls::Operation,
     },
-    #[cfg(windows)]
-    #[serde(rename = "waitUntil")]
-    WaitUntil,
     #[serde(rename_all = "camelCase")]
     Sequence {
         steps: Vec<Step>,
@@ -160,6 +154,27 @@ pub enum Action {
     },
     #[serde(untagged)]
     Input(Step),
+}
+
+impl Action {
+    // Only operations that can interact with the desktop, not clipboard
+    // storage, observation or keyboard preparation.
+    pub fn is_input(&self) -> bool {
+        matches!(
+            self,
+            Self::Input(_)
+                | Self::Sequence { .. }
+                | Self::Window { .. }
+                | Self::Insert { .. }
+                | Self::Browser(_)
+                | Self::Uia { .. }
+                | Self::Clipboard {
+                    op: ClipboardOp::Copy { .. }
+                        | ClipboardOp::PasteCurrent { .. }
+                        | ClipboardOp::Paste { .. }
+                }
+        )
+    }
 }
 
 #[derive(Deserialize)]
@@ -217,12 +232,22 @@ pub enum ClipboardOp {
     },
 }
 
-pub fn check_text(text: &str, clipboard: bool) -> Result<()> {
+pub fn check_literal(text: &str, limit: usize) -> Result<()> {
     ensure!(
         !text.is_empty()
-            && text.encode_utf16().count() <= 16384
-            && !text.contains('\0')
-            && (clipboard || !text.chars().any(|c| c.is_control() && c != '\n')),
+            && text.encode_utf16().count() <= limit
+            && !text.chars().any(|c| c.is_control() && c != '\n'),
+        "Invalid or oversized text"
+    );
+    Ok(())
+}
+
+pub fn check_text(text: &str, clipboard: bool) -> Result<()> {
+    if !clipboard {
+        return check_literal(text, 16384);
+    }
+    ensure!(
+        !text.is_empty() && text.encode_utf16().count() <= 16384 && !text.contains('\0'),
         "Invalid or oversized text"
     );
     Ok(())
@@ -332,9 +357,6 @@ pub struct Motion {
 
 impl Request {
     pub fn is_listener(&self) -> bool {
-        #[cfg(windows)]
-        return matches!(self.action, Action::WaitUntil);
-        #[cfg(unix)]
         matches!(
             self.action,
             Action::Windows | Action::Focus | Action::Inspect
@@ -476,17 +498,27 @@ mod tests {
         );
     }
 
+    #[test]
+    fn listeners_use_only_observation_actions_on_every_platform() {
+        for action in ["windows", "focus", "inspect", "status", "waitUntil"] {
+            let req = serde_json::from_value::<Request>(serde_json::json!({"action": action}));
+            assert_eq!(
+                req.is_ok_and(|r| r.is_listener()),
+                matches!(action, "windows" | "focus" | "inspect")
+            );
+        }
+    }
+
     #[cfg(windows)]
     #[test]
-    fn windows_wire_preserves_session_wait_plan_and_crop() {
+    fn windows_wire_preserves_session_subscription_plan_and_crop() {
         let mut value = serde_json::json!({
-            "action":"waitUntil", "windowsSessionId":7, "remote":true,
-            "eventWait":{"condition":"windowGone","title":"Fixture","timeoutMs":500,"intervalMs":1000}
+            "action":"inspect", "windowsSessionId":7, "remote":true, "watchWindow":"42"
         });
         let req: Request = serde_json::from_value(value.clone()).unwrap();
-        assert!(matches!(req.action, Action::WaitUntil));
+        assert!(req.is_listener());
         assert_eq!(req.session, Some(7));
-        assert!(req.event_wait.is_some());
+        assert_eq!(req.watch_window.as_deref(), Some("42"));
         value["action"] = "sequence".into();
         value["steps"] =
             serde_json::json!([{"action":"key","chord":{"windows":[17,65]},"focusId":"win:1:2"}]);
@@ -500,10 +532,6 @@ mod tests {
         assert!(
             matches!(&steps[0],Step::Key{chord,focus_id,..} if chord.windows==[17,65] && focus_id.as_deref()==Some("win:1:2"))
         );
-        value["eventWait"] = serde_json::json!({"condition":"controlState","window":"42",
-            "control":{"automationId":"box","toggle":"Off"},"timeoutMs":500,"intervalMs":1000});
-        let req: Request = serde_json::from_value(value.clone()).unwrap();
-        assert!(req.event_wait.is_some());
         value["action"] = "uia".into();
         value["element"] = "uia:0123456789abcdef01234567".into();
         value["operation"] = "toggle".into();

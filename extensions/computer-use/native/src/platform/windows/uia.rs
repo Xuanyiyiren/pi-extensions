@@ -82,14 +82,6 @@ impl Root {
         }
         Ok(window)
     }
-    fn read(
-        &self,
-        desktop: &Desktop,
-        filter: Option<&Selector>,
-        wanted: Option<&str>,
-    ) -> Result<Tree<Element>> {
-        Tree::read(&self.view(desktop)?, &self.element, filter, wanted)
-    }
     fn view<'a>(&self, desktop: &'a Desktop) -> Result<View<'a>> {
         Ok(View {
             desktop,
@@ -398,8 +390,8 @@ pub(super) fn inspect(d: &Desktop, guard: &Window, filter: Option<&Selector>) ->
     let root = Root::open(&guard.id)?;
     let view = root.view(d)?;
     let mut tree = Tree::inspect(&view, &root.element, filter)?;
-    if tree.needs_focus()
-        && let Some(filter) = filter
+    if let Some(filter) = filter
+        && tree.needs_focus()
         && let Ok(Some(item)) = focused_match(&root, &view, filter)
     {
         tree.add_focus(item, filter);
@@ -459,7 +451,7 @@ pub(super) fn act(d: &Desktop, guard: &Window, wanted: &str, op: Operation) -> R
         unsafe { IsWindowEnabled(root.hwnd) } != 0,
         "UIA window is disabled"
     );
-    let target = root.read(d, None, Some(wanted))?.target()?;
+    let target = Tree::resolve(&root.view(d)?, &root.element, wanted)?;
     d.live()?;
     const CHANGED: &str = "UIA element changed. Inspect again.";
     let unprotected = || unsafe { target.CurrentIsPassword() }.is_ok_and(|v| !v.as_bool());

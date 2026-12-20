@@ -17,7 +17,6 @@ mod window;
 use crate::protocol::{Action, Request};
 use anyhow::{Context, Result, ensure};
 use display::{cursor_json, layout, monitors};
-pub use events::EventWait;
 use lease::Lease;
 pub use overlay::overlay;
 use serde_json::{Value, json};
@@ -47,25 +46,16 @@ pub(super) fn execute(
         cancelled: Arc::clone(cancelled),
     };
     desktop.live()?;
-    let input = matches!(
-        req.action,
-        Action::Input(_)
-            | Action::Browser(_)
-            | Action::Sequence { .. }
-            | Action::Uia { .. }
-            | Action::Window { .. }
-            | Action::Insert { .. }
-            | Action::Clipboard {
-                op: crate::protocol::ClipboardOp::Paste { .. }
-                    | crate::protocol::ClipboardOp::Copy { .. }
-                    | crate::protocol::ClipboardOp::PasteCurrent { .. }
-            }
-    );
-    ensure!(input || req.after.is_none(), "Invalid capture request");
-    ensure!(
-        req.event_wait.is_none() || matches!(req.action, Action::WaitUntil),
-        "Unexpected event wait"
-    );
+    if let Some(sub) = watch {
+        return events::listen(&desktop, &req, sub);
+    }
+    if let Some(after) = &req.after {
+        ensure!(req.action.is_input(), "Invalid capture request");
+        ensure!(after.settle_ms <= 1000, "Invalid settle delay");
+        layout(&after.monitors)?;
+        capture::check_area(after.area)?;
+        desktop.live()?;
+    }
     let mut result = match &req.action {
         Action::Status | Action::Windows | Action::Focus => desktop.status(&req.action)?,
         Action::PrepareKeyboard { auto_activate } => {
@@ -89,74 +79,45 @@ pub(super) fn execute(
             req.guard.as_ref().context("Select a UIA window")?,
             req.control.as_ref(),
         )?,
-        Action::WaitUntil => {
-            let spec = req.event_wait.as_ref().context("Missing desktop event")?;
-            let listener = events::Listener::subscribe(&desktop, spec, watch.is_some())?;
-            desktop.live()?;
-            if let Some(sub) = watch {
-                sub.ready(if spec.control.is_some() {
-                    "uia"
-                } else {
-                    "winEvent"
-                })?;
-            }
-            listener.wait(&desktop, watch)?
+        Action::Input(_) | Action::Sequence { .. } => desktop.input(&req)?,
+        Action::Uia { element, operation } => uia::act(
+            &desktop,
+            req.guard.as_ref().context("Select a UIA window")?,
+            element,
+            *operation,
+        )?,
+        Action::Window { op } => {
+            window::manage(&desktop, req.guard.as_ref().context("Missing window")?, op)?
         }
-        Action::Input(_)
-        | Action::Browser(_)
-        | Action::Sequence { .. }
-        | Action::Uia { .. }
-        | Action::Window { .. }
-        | Action::Insert { .. }
-        | Action::Clipboard { .. } => {
-            if let Some(after) = &req.after {
-                ensure!(after.settle_ms <= 1000, "Invalid settle delay");
-                layout(&after.monitors)?;
-                capture::check_area(after.area)?;
-            }
-            desktop.live()?;
-            match &req.action {
-                Action::Uia { element, operation } => uia::act(
-                    &desktop,
-                    req.guard.as_ref().context("Select a UIA window")?,
-                    element,
-                    *operation,
-                )?,
-                Action::Window { op } => {
-                    window::manage(&desktop, req.guard.as_ref().context("Missing window")?, op)?
-                }
-                Action::Clipboard { op } => clipboard::run(&desktop, op)?,
-                Action::Browser(input) => {
-                    let w = req.guard.as_ref().context("Select a window")?;
-                    crate::browser::act(input, w, cancelled, || {
-                        desktop.live()?;
-                        ensure!(
-                            describe(unsafe { GetForegroundWindow() })
-                                .is_some_and(|actual| actual.same_snapshot(w)),
-                            "Select the foreground window"
-                        );
-                        Ok(())
-                    })?
-                }
-                Action::Insert {
-                    text,
-                    focus_id,
-                    verify_text,
-                } => {
-                    crate::protocol::check_text(text, false)?;
-                    let target = focus::read()?;
-                    ensure!(
-                        target.focus_id == *focus_id && target.accepts_text(),
-                        "Focus changed or no verified text field. No text sent."
-                    );
-                    ensure!(
-                        editor::insert(&desktop, &target, text, *verify_text)?,
-                        "Direct insertion requires a supported multiline editor"
-                    );
-                    json!({"sent":true,"typeMethod":"replaceSelection","verified":verify_text})
-                }
-                _ => desktop.input(&req)?,
-            }
+        Action::Clipboard { op } => clipboard::run(&desktop, op)?,
+        Action::Browser(input) => {
+            let w = req.guard.as_ref().context("Select a window")?;
+            crate::browser::act(input, w, cancelled, || {
+                desktop.live()?;
+                ensure!(
+                    describe(unsafe { GetForegroundWindow() })
+                        .is_some_and(|actual| actual.same_snapshot(w)),
+                    "Select the foreground window"
+                );
+                Ok(())
+            })?
+        }
+        Action::Insert {
+            text,
+            focus_id,
+            verify_text,
+        } => {
+            crate::protocol::check_text(text, false)?;
+            let target = focus::read()?;
+            ensure!(
+                target.focus_id == *focus_id && target.accepts_text(),
+                "Focus changed or no verified text field. No text sent."
+            );
+            ensure!(
+                editor::insert(&desktop, &target, text, *verify_text)?,
+                "Direct insertion requires a supported multiline editor"
+            );
+            json!({"sent":true,"typeMethod":"replaceSelection","verified":verify_text})
         }
     };
     crate::receiver::after(&req.action, &mut result, || {
@@ -223,14 +184,22 @@ impl Desktop {
                     windows()?.into_iter().partition(|w| unsafe {
                         IsIconic(w.id.parse::<isize>().unwrap_or_default() as HWND) == 0
                     });
+                let active = (unsafe { GetForegroundWindow() } as isize).to_string();
+                if visible.iter().any(|w| w.id == active) {
+                    result["activeWindow"] = active.into();
+                }
+                result["windowsTruncated"] = (visible.len() + minimized.len() >= 150).into();
                 result["windows"] = json!(visible);
                 result["minimized"] = json!(minimized);
             }
-            Action::Focus => {
-                let focused = focus::read()?;
-                result["focused"] = focused.snapshot();
-                result["focused"]["imeMode"] = focused.ime_mode().into();
-            }
+            Action::Focus => match focus::read() {
+                Ok(focused) => {
+                    result["focused"] = focused.snapshot();
+                    result["focused"]["imeMode"] = focused.ime_mode().into();
+                }
+                // A foreground transition need not have a keyboard receiver yet.
+                Err(error) => result["focusError"] = error.to_string().into(),
+            },
             _ => (),
         }
         Ok(result)

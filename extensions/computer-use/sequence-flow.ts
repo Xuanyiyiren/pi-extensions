@@ -2,7 +2,7 @@
 // gestures cross the native boundary; conditions reuse the normal event sources.
 import type { Args } from "./computer.ts";
 import { isRect } from "./coordinates.ts";
-import { capabilities, decode, waylandWindow, type AccessState, type Desktop, type DesktopWindow, type ResolveElement, type WindowInfo } from "./desktop.ts";
+import { capabilities, decode, sameWindow, waylandWindow, type AccessState, type Desktop, type DesktopWindow, type ResolveElement, type WindowInfo } from "./desktop.ts";
 import { matches, observeCondition, validWindow, waitSpec, type EventWait, type Observation } from "./observe.ts";
 import { planSequence, preflightSegment, sequenceBudget, SequenceFailure, sequenceWindow } from "./sequence.ts";
 import type { Target } from "./transport.ts";
@@ -28,10 +28,6 @@ function failure(error: unknown, total: number, offset: number, running: boolean
   return new SequenceFailure(`Step ${step}: ${detail}${progress}`, {
     phase: running ? "dispatch" : "preflight", completed, total, failedStep: step, mayHaveRun,
   });
-}
-
-function sameWindow(a: DesktopWindow, b: DesktopWindow) {
-  return a.id === b.id && a.pid === b.pid && a.owner === b.owner;
 }
 
 function native(w?: WindowInfo): w is DesktopWindow {

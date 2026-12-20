@@ -89,11 +89,7 @@ pub(super) fn execute(req: Request, cancelled: &AtomicBool, serve: bool) -> Resu
             focus_id,
             verify_text,
         } => desktop.insert(text, focus_id, *verify_text)?,
-        Action::Input(_) | Action::Sequence { .. } => {
-            let targets = req.targets(|w| desktop.live_window(w))?;
-            let (steps, sequence) = req.input_steps()?;
-            desktop.input(steps, targets, &req.monitors, sequence)?
-        }
+        Action::Input(_) | Action::Sequence { .. } => desktop.input(&req)?,
     };
     crate::receiver::after(&req.action, &mut result, || {
         let Some((w, base)) =

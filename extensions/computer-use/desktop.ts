@@ -8,6 +8,9 @@ import type { Target } from "./transport.ts";
 export interface DesktopWindow extends Rect { id: string; title: string; pid?: number; owner?: string }
 interface AccessibleWindow { id: string; title: string; titleTruncated?: true; provider: "atspi" }
 export type WindowInfo = DesktopWindow | AccessibleWindow;
+export function sameWindow(a: DesktopWindow, b: DesktopWindow) {
+  return a.id === b.id && a.pid === b.pid && a.owner === b.owner;
+}
 export function waylandWindow(id: unknown): id is `wl:${string}` {
   return typeof id === "string" && /^wl:[a-f0-9]{24}$/.test(id);
 }
@@ -37,6 +40,7 @@ export interface Desktop {
   mouse: boolean;
   keyboard: boolean;
   focusAvailable: boolean;
+  focusError?: string;
   focused?: Focus | (Omit<Focus, "window"> & { window?: undefined });
   listWindows: boolean;
   uia: boolean;
@@ -110,8 +114,8 @@ export function decode(data: Buffer) {
   }
 }
 
-export async function desktop(target: Target, action: Probe, signal: AbortSignal): Promise<Desktop> {
-  return desktopResult(target, action, await target.invoke({ action }, signal));
+export async function desktop(target: Target, action: Probe, signal: AbortSignal, lease?: string): Promise<Desktop> {
+  return desktopResult(target, action, await target.invoke({ action, lease }, signal));
 }
 
 export interface Anchor { element: string; bounds: Rect }
@@ -241,6 +245,7 @@ export function desktopResult(target: Target, action: Probe, data: Buffer): Desk
 
 export function checkedFocus(d: Desktop, args: Pick<Args, "window" | "focusId">, guard?: DesktopWindow) {
   const f = d.focused;
+  if (d.focusError) throw new Error(d.focusError);
   if (!d.focusAvailable || !f?.focusId || (d.portal !== "active" && (!f.window?.id || "provider" in f.window || !isRect(f.window)))) {
     throw new Error("No keyboard focus detected. " + d.notes.join(" "));
   }

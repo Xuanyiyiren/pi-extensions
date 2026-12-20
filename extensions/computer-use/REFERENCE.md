@@ -353,7 +353,7 @@ Earlier macOS versions are no longer supported.
 Use the [same unlocked interactive session](#windows-same-session-only) on Windows 10 or 11.
 
 - The native worker uses Win32 for monitor and window discovery, keyboard
-  focus, GDI screenshots, `SendInput`, and WinEvent window and focus waits.
+  focus, GDI screenshots, `SendInput`, and WinEvent window and focus notifications.
   It uses UI Automation to refine focus identity and detect protected fields.
   Literal typing is refused when protection status cannot be determined.
 - `pi-computer.exe overlay` runs independently of the worker. Per-monitor
@@ -727,7 +727,7 @@ support notifications. Signals wake a fresh state check, not an automatic
 match. By default there are no periodic state reads with an event source;
 a final check near the deadline covers missed signals. A transient state
 can disappear before it is verified. Pixel conditions, missing AX sources
-and Unix waits without a persistent connection use bounded sampling
+and `waitUntil` without a persistent connection use bounded sampling
 (`source:"sample"`, default 250 ms). `intervalMs` (50–5000) changes that
 interval or explicitly requests periodic reconciliation. A bounded read
 already in flight may finish later without closing a healthy sharing session.
@@ -1263,8 +1263,10 @@ Control waits use exact case-sensitive `name` or `automationId` (or both)
 and optional provider-specific `role`. They require a unique match for `controlAppeared`,
 none for `controlGone`, or a unique match with all specified `enabled`,
 `selected` and/or `toggle` properties for `controlState`. Toggle values are
-`On`, `Off` or `Indeterminate`. Ambiguity, incomplete trees and loss of the
-window are errors, not proof that a control disappeared.
+`On`, `Off` or `Indeterminate`. State never disambiguates two controls with
+the same identity. A collapsed UIA item without visible bounds does not count
+as present. Ambiguity, incomplete trees, an inconclusive virtualized miss
+or loss of the window cannot prove that a control disappeared.
 
 Use `waitUntil` for a state that may already hold. A `watch` requires its
 own `window` and rejects an already satisfied control condition **before the
@@ -1363,11 +1365,17 @@ ignore it. Verify the outcome before proceeding.
 ## Helper lifecycle
 
 The TypeScript host handles permissions, session policy, coordinates, timing,
-receiver constraints, query aliases, label rules and result interpretation.
+receiver constraints, query aliases and result interpretation. On every platform,
+`observe.ts` owns the baseline, matching, timeout and receipt. The helper
+registers native listeners and signals changes without receiving a condition
+or forwarding event payloads. The host verifies state with the same window,
+focus and control queries as ordinary observations.
+
 `sequence-flow.ts` splits only at condition gates. Each bounded input segment
-runs in one native request. The Rust bridge exposes
-platform capabilities and executes generic operations. It checks live window,
-field and tab identities, input safety, leases and provider limits locally.
+runs in one native request. Rust preflights single actions and batches in
+`plan.rs`, then dispatches in order until completion or the first error.
+Each backend checks live window, field and tab identities, input safety,
+leases and provider limits locally.
 The bridge omits protected form values before sending results to the host.
 This avoids per-step SSH round trips and keeps safety checks next to dispatch.
 

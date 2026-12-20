@@ -275,12 +275,29 @@ export async function perform(
     validatePng(png, area);
     return { data: { area, cursor: d.cursor, systemCursor: d.cursor, mapping }, png };
   }
+  // A wait queries the same provider as find. Keep the native window identity
+  // and coverage flags until the host has interpreted the result.
+  async function inspect(window?: string, selector?: Args["control"], poll = signal) {
+    const wl = waylandWindow(window);
+    const d = await desktop(target, wl ? "status" : "windows", poll, session.lease);
+    if (wl && (!d.portal || !d.listWindows || !d.controls)) throw new Error("Wayland AT-SPI controls unavailable");
+    if (!d.uia && !d.controls) throw new Error("Accessibility inspection unavailable on this desktop");
+    const win = wl ? undefined : geometry(d, { window }).win;
+    if (!win && !wl) throw new Error("Select a visible window ID from windows");
+    const guard = wl ? { accessibleWindow: window } : { guard: win };
+    const uia = d.controls === "uia" || d.uia;
+    const control = selector && uia ? uiaSelector(selector) : selector;
+    const query = control && uia ? uiaQuery(control) : control;
+    const data = decode(await target.invoke({ action: "inspect", ...guard, control: query, lease: session.lease }, poll));
+    if (control && !Array.isArray(data?.elements)) throw new Error("Invalid control search result");
+    return { data, window: win, control, uia };
+  }
   const observe: Observation = {
-    wayland,
+    activeFromWindows: wayland || !!target.windowsEvents,
     get persistent() { return target.persistent; },
     capture: async (poll = signal) => screenshot(await desktop(target, shot!.window ? "windows" : "status", poll), shot!, poll),
-    probe: (kind, poll = signal) => desktop(target, kind, poll),
-    find: (window, control, poll = signal) => perform(target, { action: "find", window, control }, poll, undefined, session),
+    probe: (kind, poll = signal) => desktop(target, kind, poll, session.lease),
+    find: inspect,
   };
   if (wait) {
     session.verifying?.();
@@ -486,8 +503,19 @@ export async function perform(
       ...(action === "type" && ["replaceSelection", "insertText", "sendInput", "keyboard", "paste"].includes(result.typeMethod) && { typeMethod: result.typeMethod }),
       ...(inlinePng && { cursor: result.cursor, systemCursor: result.cursor }) }, result, f.focusId);
   }
+  if (action === "inspect" || action === "find") {
+    const { data, control } = await inspect(args.window, args.control);
+    if (action === "inspect") return { data };
+    const entries = Object.entries(control!);
+    const matches = data.elements.filter((item: Record<string, unknown>) => entries.every(([k, v]) => item[k] === v));
+    const resultsLimited = !!data.resultsLimited || matches.length > 20;
+    const virtualizationPossible = data.virtualizationPossible === true;
+    const scanIncomplete = (data.scanIncomplete ?? !!data.truncated) || (virtualizationPossible && !matches.length);
+    return { data: { elements: matches.slice(0, 20), truncated: resultsLimited || scanIncomplete, resultsLimited, scanIncomplete,
+      ...(virtualizationPossible && { virtualizationPossible }) } };
+  }
   const hasTargets = args.window !== undefined || args.steps?.some(s => s.window !== undefined || s.as !== undefined);
-  const controlTarget = accessible && (action === "inspect" || action === "find" || action === "control");
+  const controlTarget = accessible && action === "control";
   // The worker resolves wl: directly, without collecting unrelated titles or
   // inventing window geometry. A native guard still requires a window probe.
   const d = await desktop(target, action === "windows" || (hasTargets && !controlTarget) || shot?.window ? "windows" : "status", signal);
@@ -505,23 +533,6 @@ export async function perform(
   if (action === "status") return { data: { ...d, screen, capabilities: capabilities(d, target, session.access) } };
   if (action === "windows") return { data: { ...d, screen } };
   const guard = controlTarget ? { accessibleWindow: args.window } : win ? { guard: win } : {};
-  if (action === "inspect" || action === "find") {
-    if (!d.uia && !d.controls) throw new Error("Accessibility inspection unavailable on this desktop");
-    if (!win && !controlTarget) throw new Error("Select a visible window ID from windows");
-    const uia = d.controls === "uia" || d.uia;
-    const control = args.control && uia ? uiaSelector(args.control) : args.control;
-    const query = control && uia ? uiaQuery(control) : control;
-    const data = decode(await target.invoke({ action: "inspect", ...guard, control: query, lease: session.lease }, signal));
-    if (action === "inspect") return { data };
-    if (!Array.isArray(data?.elements)) throw new Error("Invalid control search result");
-    const entries = Object.entries(control!);
-    const matches = data.elements.filter((item: Record<string, unknown>) => entries.every(([k, v]) => item[k] === v));
-    const resultsLimited = !!data.resultsLimited || matches.length > 20;
-    const virtualizationPossible = data.virtualizationPossible === true;
-    const scanIncomplete = (data.scanIncomplete ?? !!data.truncated) || (virtualizationPossible && !matches.length);
-    return { data: { elements: matches.slice(0, 20), truncated: resultsLimited || scanIncomplete, resultsLimited, scanIncomplete,
-      ...(virtualizationPossible && { virtualizationPossible }) } };
-  }
   if (action === "window" || action === "browser") {
     if (!win) throw new Error("Select a window first");
     const { operation, tab, element } = args;

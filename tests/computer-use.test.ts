@@ -1186,7 +1186,7 @@ test("tool start and stop share one indicator across observations and input, the
   await h.run({ action: "click", x: 123, y: 45 });
   await h.run({ action: "key", key: "Enter" });
   const leased = requests.filter(r => r.lease);
-  assert.deepEqual(leased.map(r => r.action), ["overlay", "inspect", "screenshot", "click", "key"]);
+  assert.deepEqual(leased.map(r => r.action), ["overlay", "windows", "inspect", "screenshot", "click", "key"]);
   assert.ok(leased.every(r => r.lease === lease));
   const stopped = await h.run({ action: "stop" });
   assert.equal(stopped.details.session, "idle");
@@ -2225,35 +2225,34 @@ const chooser = { id: "456", title: "File Chooser", pid: 27, owner: "123", x: 40
 const editor = { ...desktop.windows![0], title: "Editor", pid: 27 };
 function gateFixture() {
   const requests: any[] = [];
-  const controls = { windows: [editor] as any[], minimized: [] as DesktopWindow[], truncated: false, ime: "alphanumeric", interrupt: false,
-    onInput: (_: any) => {}, onGate: (_: any) => {} };
+  const controls = { windows: [editor] as any[], minimized: [] as DesktopWindow[], active: editor.id, truncated: false, ime: "alphanumeric", interrupt: false,
+    onInput: (_: any) => {}, onGate: () => {} };
   const target: Target = { label: "fixture", remote: true, windowsEvents: true, persistent: true, async invoke(req: any, signal) {
     signal.throwIfAborted();
     requests.push(req);
     const json = (obj: unknown) => Buffer.from(JSON.stringify(obj));
     const view = { ...desktop, windows: controls.windows, minimized: controls.minimized, windowsSessionId: 3, platform: "win32", nativeEvents: true,
-      windowsTruncated: controls.truncated, cursor: { x: requests.length * 10, y: 110 } };
+      activeWindow: controls.active, windowsTruncated: controls.truncated, cursor: { x: requests.length * 10, y: 110 } };
     if (req.action === "windows" || req.action === "status") return json(view);
     if (req.action === "focus") return json({ ...view, focused: { window: editor, focusId: "main", imeMode: controls.ime,
       element: { name: "not for receipt", role: "ControlType.Edit", password: false }, textInput: true } });
-    if (req.action === "waitUntil") {
-      const spec = req.eventWait;
-      const win = controls.windows.find(w => !spec.excludeIds?.includes(w.id) &&
-        (!spec.window ? w.title.includes(spec.title) : w.id === spec.window));
-      const matched = spec.condition === "windowGone" ? !win : !!win;
-      controls.onGate(spec);
-      return json({ condition: spec.condition, matched, timedOut: !matched, source: spec.control ? "uia" : "winEvent",
-        signals: 1, samples: 2, waitedMs: 35, window: win, control: spec.control, focusId: "next" });
+    if (req.action === "inspect") {
+      assert.equal(req.guard.id, chooser.id);
+      return json({ elements: [{ ...req.control, bounds: req.guard }], truncated: false });
     }
     assert.equal(req.action, "sequence");
     controls.onInput(req);
     return json({ completed: req.steps.length, cursor: view.cursor, foregroundWindow: "123",
       focusAfter: controls.interrupt ? null : { window: req.guard?.id, focusId: "new", imeMode: controls.ime, name: "not for receipt" } });
+  }, async listen(req, signal, pulse) {
+    requests.push({ ...req, listen: true });
+    const sub = await pulses(req.action === "inspect" ? "uia" : "winEvent").listen(req, signal, pulse);
+    return { ...sub, cancel() { sub.cancel(); controls.onGate(); } };
   } };
   return { target, controls, requests, inputs: () => requests.filter(req => req.action === "sequence") };
 }
 
-test("sequence gates use native waits, local $bindings and fresh coordinates without model focus calls", async t => {
+test("sequence gates use shared observations, local $bindings and fresh coordinates without model focus calls", async t => {
   const { target, controls, requests, inputs } = gateFixture();
   controls.onInput = req => {
     assert.equal(req.lease, "test");
@@ -2281,8 +2280,11 @@ test("sequence gates use native waits, local $bindings and fresh coordinates wit
   assert.equal(inputs()[2].steps[0].focusId, "expected");
   assert.ok(!requests.some(r => r.action === "focus"));
   assert.ok(!JSON.stringify(requests).includes("$dialog"));
-  assert.ok(requests.filter(r => r.eventWait).every(r => r.lease === "test" && r.eventWait.intervalMs === 0));
-  assert.equal(requests.find(r => r.eventWait?.control).eventWait.control.role, "ControlType.Button");
+  const listeners = requests.filter(r => r.listen);
+  assert.deepEqual(listeners.map(r => r.action), ["windows", "inspect", "windows", "windows"]);
+  assert.ok(listeners.every(r => r.lease === "test" && r.eventWait === undefined && r.condition === undefined));
+  assert.equal(listeners[1].watchWindow, chooser.id);
+  assert.equal(requests.find(r => r.control).control.role, "ControlType.Button");
   assert.equal(result.imeMode, "alphanumeric");
   assert.ok(!JSON.stringify(result).includes("not for receipt"));
 });
@@ -2356,10 +2358,10 @@ test("a single wait binds only the new window even when earlier namesakes stay o
       assert.deepEqual(result.bindings, { $dialog: chooser.id });
       assert.deepEqual(inputs().map(r => r.guard.id), [editor.id, chooser.id]);
     }
-    const waits = requests.filter(r => r.eventWait);
+    const waits = requests.filter(r => r.listen);
     assert.equal(waits.length, 1);
-    assert.deepEqual(waits[0].eventWait.excludeIds, [editor.id, previousPanel.id, "890", "891"]);
-    assert.equal(waits[0].eventWait.timeoutMs, chooserStep.timeoutMs);
+    assert.equal(waits[0].action, "windows");
+    assert.ok(!requests.some(r => r.eventWait || r.excludeIds || r.timeoutMs), "the bridge never gets a match policy");
     assert.ok(!requests.some(r => r.action === "focus"));
   }
 });
@@ -2370,6 +2372,7 @@ test("windowGone lets a fresh binding use a reopened ID and its new bounds", asy
     const reopened = { ...chooser, x: 210, y: 300, width: 420, height: 260 };
     controls.windows.push(previousPanel);
     controls.onInput = req => {
+      controls.active = req.guard.id === chooser.id ? editor.id : chooser.id;
       if (req.guard.id === chooser.id) controls.windows.pop();
       else if (req.steps[0].action === "key") controls.windows.push(inputs().length === 1 ? chooser : reopened);
     };
@@ -2388,7 +2391,7 @@ test("windowGone lets a fresh binding use a reopened ID and its new bounds", asy
     assert.deepEqual(controls.windows, [editor, previousPanel]);
     assert.deepEqual(inputs().map(req => req.guard), [editor, chooser, editor, reopened, editor]);
     assert.deepEqual([inputs()[3].steps[0].x, inputs()[3].steps[0].y], [420, 430]);
-    assert.equal(requests.filter(r => r.eventWait).length, 6);
+    assert.equal(requests.filter(r => r.listen).length, 6);
   }
 });
 
@@ -2412,7 +2415,7 @@ test("reopening an ID never revives another alias or accepts a changed owner or 
       return stale ? /closed|unbound/.test(e.message) : /Window changed/.test(e.message);
     });
     assert.equal(inputs().length, 3);
-    assert.equal(requests.filter(r => r.eventWait).length, 4);
+    assert.equal(requests.filter(r => r.listen).length, 4);
   }
 });
 
@@ -2423,9 +2426,9 @@ test("window coordinates follow the latest frame across gates, including an init
   const resized = { ...editor, title: "Resized", x: 250, y: 440, width: 900, height: 500 };
   controls.windows = [{ ...editor, x: -1350 }];
   controls.onInput = () => { if (inputs().length === 1) controls.windows.push(chooser); };
-  controls.onGate = spec => {
-    if (spec.title) controls.windows[1] = moved;
-    else if (spec.window === chooser.id) controls.windows[1] = settled;
+  controls.onGate = () => {
+    if (inputs().length === 1) controls.windows[1] = moved;
+    else if (inputs().length === 2) controls.windows[1] = settled;
     else controls.windows[0] = resized;
   };
   const result = (await perform(target, { action: "sequence", window: editor.id, steps: [
@@ -2448,7 +2451,7 @@ test("same-title overlap does not defer an explicit ID or a binding without prio
     const steps = explicit ? [openStep, { ...chooserStep, window: chooser.id }, dismissStep] : [chooserStep, dismissStep];
     await perform(target, { action: "sequence", window: "123", steps }, t.signal);
     assert.equal(inputs().at(-1).guard.id, explicit ? chooser.id : previousPanel.id);
-    assert.deepEqual(requests.filter(r => r.eventWait).map(r => r.eventWait.condition), ["window"]);
+    assert.deepEqual(requests.filter(r => r.listen).map(r => r.action), ["windows"]);
   }
 });
 
@@ -3377,13 +3380,15 @@ test("pixel watches bind the first frame before ready and never dispatch input",
   assert.deepEqual(inputs, []);
 });
 
-function pulses(source: "ax" | "atspi" | "x11") {
+function pulses(source: "ax" | "atspi" | "x11" | "winEvent" | "uia") {
   const listeners = new Set<() => void>();
   return { persistent: true, notify: () => listeners.forEach(f => f()),
     async listen(_request: unknown, _signal: AbortSignal, pulse: () => void) {
       const done = Promise.withResolvers<Buffer>();
-      listeners.add(pulse);
-      return { source, arm() {}, result: done.promise, cancel() { listeners.delete(pulse); done.resolve(Buffer.alloc(0)); } };
+      let armed = true;
+      const wake = () => { if (armed) { armed = false; pulse(); } };
+      listeners.add(wake);
+      return { source, arm() { armed = true; }, result: done.promise, cancel() { listeners.delete(wake); done.resolve(Buffer.alloc(0)); } };
     } };
 }
 
@@ -3427,17 +3432,19 @@ test("pushed transitions recheck a baseline and only match a new window, foregro
   assert.equal(clicks, 4);
 });
 
-test("AX and AT-SPI control waits require a unique complete identity before testing state", async t => {
-  for (const provider of ["ax", "atspi"] as const) {
-    const window = provider === "ax" ? "123" : "0x123";
-    const control = { name: "Preview", role: provider === "ax" ? "AXCheckBox" : "CheckBox" };
-    const on = { ...control, toggle: "On" } as const;
-    const off = { ...control, toggle: "Off" };
+test("UIA, AX and AT-SPI require a unique complete identity before testing state", async t => {
+  for (const provider of ["uia", "ax", "atspi"] as const) {
+    const window = provider === "atspi" ? "0x123" : "123";
+    const control = { name: "Preview", role: { uia: "ControlType.CheckBox", ax: "AXCheckBox", atspi: "CheckBox" }[provider] };
+    const state = { ...control, toggle: "On" } as const;
+    const bounds = { x: 10, y: 100, width: 20, height: 20 };
+    const on = { ...state, bounds };
+    const off = { ...control, bounds, toggle: "Off" };
     let elements: object[] = [off, on], truncated = false, clicks = 0;
     const events = pulses(provider);
-    const target: Target = { ...events, label: "fixture", remote: false, async invoke(req) {
+    const target: Target = { ...events, windowsEvents: provider === "uia", label: "fixture", remote: false, async invoke(req) {
       const json = (value: unknown) => Buffer.from(JSON.stringify(value));
-      if (req.action === "windows") return json({ ...desktop, windows: [{ ...desktop.windows![0], id: window }], controls: provider, uia: false });
+      if (req.action === "windows") return json({ ...desktop, windows: [{ ...desktop.windows![0], id: window }], controls: provider, uia: provider === "uia" });
       if (req.action === "inspect") {
         assert.deepEqual(req.control, control);
         return json({ elements, truncated });
@@ -3447,7 +3454,7 @@ test("AX and AT-SPI control waits require a unique complete identity before test
       return json({ cursor: { x: 20, y: 110 } });
     } };
     const click = async () => {
-      const watch = await arm(target, { event: "controlState", control: on, window }, t.signal);
+      const watch = await arm(target, { event: "controlState", control: state, window }, t.signal);
       await perform(target, { action: "click", x: 20, y: 110, window }, t.signal);
       return watch.result;
     };
@@ -3467,6 +3474,41 @@ test("AX and AT-SPI control waits require a unique complete identity before test
     assert.ok(result.matched && result.control.toggle === "On" && result.source === provider);
     assert.equal(clicks, 1);
   }
+});
+
+test("UIA signals recheck visibility and identity, never infer disappearance from incomplete or replaced roots", async t => {
+  const events = pulses("uia");
+  const control = { role: "ControlType.Button", name: "Preview" };
+  let current = { ...editor }, virtual = false, visible = false, limited = false;
+  const target: Target = { ...events, label: "test", remote: true, windowsEvents: true, async invoke(req) {
+    const json = (data: unknown) => Buffer.from(JSON.stringify(data));
+    if (req.action === "windows") return json({ ...desktop, windows: [current] });
+    assert.equal(req.action, "inspect");
+    assert.deepEqual(req.guard, current);
+    return json({ truncated: false, resultsLimited: limited, virtualizationPossible: virtual,
+      elements: [{ ...control, ...(visible && { bounds: current }) }] });
+  } };
+  const window = current.id;
+  const gone: Args = { action: "waitUntil", condition: "controlGone", window, control: { name: control.name } };
+  assert.ok((await perform(target, gone, t.signal)).data.matched, "collapsed UIA nodes have no bounds");
+  virtual = true;
+  await assert.rejects(perform(target, gone, t.signal), /incomplete/);
+  virtual = false;
+  limited = true;
+  await assert.rejects(perform(target, gone, t.signal), /incomplete/);
+  limited = false;
+  const appearance = await arm(target, { event: "controlAppeared", window, control }, t.signal);
+  current = { ...current, x: current.x + 500, title: "Renamed" };
+  visible = true;
+  events.notify();
+  const result = await appearance.result;
+  assert.equal(result.window.x, current.x);
+  assert.deepEqual([result.matched, result.source, result.signals], [true, "uia", 1]);
+  const disappearance = await arm(target, { event: "controlGone", window, control }, t.signal);
+  current = { ...current, pid: 42 };
+  visible = false;
+  events.notify();
+  await assert.rejects(disappearance.result, /window changed/);
 });
 
 test("wait deadlines interrupt a one-shot read but never revoke a shared worker; user stop wins", async t => {
@@ -3516,16 +3558,15 @@ test("Windows UIA dispatch guards the element and window, validates selectors an
   const element = "uia:0123456789abcdef01234567";
   const control = { name: "Preview", role: "ControlType.CheckBox", toggle: "On" } as const;
   let capable = true, stale = false;
-  const target = { label: "test", remote: true, windowsEvents: true, async invoke(req: any) {
+  const target = { ...pulses("uia"), label: "test", remote: true, windowsEvents: true, async invoke(req: any) {
     requests.push(req);
     const json = (data: unknown) => Buffer.from(JSON.stringify(data));
     if (req.action === "windows") return json({ ...desktop, mouse: false, uia: true, uiaActions: capable, nativeEvents: true });
-    if (req.action === "inspect") return json({ elements: [{ element, operations: ["toggle"] }] });
+    if (req.action === "inspect") return json({ truncated: false, elements: req.control?.automationId === "panel" ? [] :
+      [{ ...control, selected: false, element, bounds: req.guard, operations: ["toggle"] }] });
+    assert.equal(req.action, "uia");
     if (stale) throw new Error("Stale UIA element");
-    if (req.action === "uia") return json({ sent: true });
-    const state = { source: "uia", condition: req.eventWait.condition, window: desktop.windows![0], matched: true,
-      timedOut: false, waitedMs: 20, samples: 2, signals: 1, control: req.eventWait.condition === "controlGone" ? null : { ...control, ...req.eventWait.control } };
-    return json(state);
+    return json({ sent: true });
   } };
   const run = async (args: Args) => (await perform(target, args, t.signal, undefined, { lease: "lease" })).data as any;
   const action = { action: "uia", window: "123", operation: "toggle", element } as const;
@@ -3536,30 +3577,33 @@ test("Windows UIA dispatch guards the element and window, validates selectors an
   await assert.rejects(run({ action: "watch", window: "123", event: "controlState", control: { name: "Preview" } }), /controlState/);
   await assert.rejects(run({ ...wait, control }), /controlState/);
   await assert.rejects(run({ ...wait, control: { role: "ControlType.Button" } }), /name or automationId/);
-  await assert.rejects(run({ ...wait, window: "0x12" }), /window ID/);
+  for (const window of ["0x12", "0", "0003"]) await assert.rejects(run({ ...wait, window }), /window ID/);
+  for (const name of [" ", "😀".repeat(81)]) await assert.rejects(run({ ...wait, control: { name } }), /Invalid control selector/);
+  await assert.rejects(run({ ...wait, control: { name: "A", toggle: "Unknown" } } as unknown as Args), /Invalid control selector/);
+  await assert.rejects(run({ ...wait, title: "Fixture" }), /Unexpected/);
   assert.equal(requests.length, 0);
   assert.equal((await run({ action: "inspect", window: "123" })).elements[0].element, element);
   const result = await run({ ...wait, condition: "controlState", control: { ...control, role: "CheckBox" } });
-  assert.deepEqual(requests.at(-1).eventWait.control, control);
+  assert.deepEqual(requests.at(-1).control, { name: "Preview", role: control.role });
   assert.equal(result.control.toggle, "On");
-  assert.equal(requests.at(-1).eventWait.window, "123");
+  assert.equal(requests.at(-1).guard.id, "123");
   assert.ok((await run(action)).sent);
   assert.equal(requests.at(-1).guard.id, "123");
   assert.equal(requests.at(-1).lease, "lease");
   assert.equal(requests.at(-1).eventWait, undefined);
   assert.equal(requests.at(-1).element, element);
   assert.equal((await run({ ...wait, control: { ...wait.control, role: "Button" } })).control, null);
-  assert.equal(requests.at(-1).eventWait.control.role, "ControlType.Button");
+  assert.equal(requests.at(-1).control.role, "ControlType.Button");
   await run(wait);
-  assert.equal(requests.at(-1).eventWait.control.checkCollections, true);
+  assert.equal(requests.at(-1).control.checkCollections, true);
   await assert.rejects(run({ ...wait, control: { ...wait.control, role: "Buton" } }), /UIA role/);
   assert.equal((await run({ ...wait, condition: "controlState", control: { name: "Preview", selected: false } })).source, "uia");
-  assert.equal(requests.at(-1).eventWait.control.selected, false);
+  assert.equal(requests.at(-1).control.selected, undefined);
   capable = false;
   await assert.rejects(run(action), /unavailable/);
   capable = stale = true;
   await assert.rejects(run(action), /Stale/);
-  assert.deepEqual(requests.filter(r => !["inspect", "windows", "waitUntil"].includes(r.action)).map(r => r.action), ["uia", "uia"]);
+  assert.deepEqual(requests.filter(r => !["inspect", "windows"].includes(r.action)).map(r => r.action), ["uia", "uia"]);
 });
 
 test("click and sequence return only the stable new focus, including dialogs, with no follow-up command", async t => {
@@ -3592,27 +3636,58 @@ test("click and sequence return only the stable new focus, including dialogs, wi
   assert.deepEqual(calls, ["windows", "click", "windows", "sequence", "windows", "click", "windows", "click"]);
 });
 
+test("WinEvent rechecks across invalidations, coalesces bursts and fails on listener loss", async t => {
+  const events = pulses("winEvent");
+  let probes = 0, lost = false;
+  const end = Promise.withResolvers<Buffer>();
+  const target: Target = { ...events, label: "test", remote: false, windowsEvents: true,
+    async listen(req, signal, pulse) {
+      assert.equal(req.action, "windows");
+      const sub = await events.listen(req, signal, pulse);
+      return lost ? { ...sub, result: end.promise } : sub;
+    },
+    async invoke(req) {
+      assert.equal(req.action, "windows");
+      probes++;
+      if (probes === 2) events.notify(); // Change during the first recheck, not its result.
+      const windows = probes === 3 ? [editor, chooser] : [editor];
+      return Buffer.from(JSON.stringify({ ...desktop, windows }));
+    },
+  };
+  const query = { event: "windowOpened", window: chooser.id } as const;
+  const watch = await arm(target, query, t.signal);
+  assert.equal(probes, 1);
+  events.notify(); events.notify(); events.notify();
+  const result = await watch.result;
+  assert.deepEqual([result.matched, result.signals, result.samples, probes], [true, 2, 3, 3]);
+  lost = true;
+  const broken = await arm(target, query, t.signal);
+  end.reject(new Error("provider disconnected"));
+  await assert.rejects(broken.result, /provider disconnected/);
+  assert.equal(probes, 4);
+});
+
 test("Windows watch registration validates independently of input and never replays on timeout or missing results", async t => {
   const calls: any[] = [];
   const focused = { window: desktop.windows![0], focusId: "field-1" };
-  let supported = true, missing = false;
-  const target = {
+  const events = pulses("winEvent");
+  let supported = true, missing = false, transient = false, cancelled = 0;
+  const target: Target = {
     label: "devbox", remote: true, windowsEvents: true, persistent: true,
-    async listen(request: any) {
+    async listen(request, signal, pulse) {
       if (!supported) throw new Error("no input sent");
-      return { source: "winEvent" as const, arm() {}, cancel() {}, result: this.invoke(request) };
+      assert.equal(request.eventWait, undefined);
+      const sub = await events.listen(request, signal, pulse);
+      return { ...sub, cancel() { cancelled++; sub.cancel(); } };
     },
-    async invoke(request: any) {
-      calls.push(request);
+    async invoke(request: any, _signal, _stream, probe) {
+      calls.push({ ...request, probe });
       const json = (data: unknown) => Buffer.from(JSON.stringify(data));
-      if (["windows", "focus"].includes(request.action)) return json({ ...desktop, focused, nativeEvents: supported });
-      if (!request.eventWait) return json({ completed: request.steps?.length, cursor: { x: 10, y: 20 }, sent: true,
+      if (missing) return json({});
+      if (request.action === "windows") return json({ ...desktop, activeWindow: "123", nativeEvents: true });
+      if (request.action === "focus") return json(transient ? { ...desktop, focusError: "Focus changed" } : { ...desktop, focused });
+      return json({ completed: request.steps?.length, cursor: { x: 10, y: 20 }, sent: true,
         focusAfter: { window: "123", focusId: "field-3", role: "ControlType.Edit" } });
-      const { condition } = request.eventWait;
-      const matched = request.eventWait.title !== "New";
-      const event = { source: "winEvent", matched, timedOut: !matched, waitedMs: 60, samples: 2, signals: 1,
-        condition, window: matched ? focused.window : null, focusId: "field-2" };
-      return json(missing ? {} : event);
     },
   };
   const run = async (args: Args) => (await perform(target, args, t.signal, undefined, { lease: "lease" })).data as any;
@@ -3626,11 +3701,22 @@ test("Windows watch registration validates independently of input and never repl
   assert.equal(calls.length, 0);
   const state = await run({ action: "waitUntil", condition: "window", title: "Editor", intervalMs: 2000, timeoutMs: 30000 });
   assert.equal(state.matched, true);
-  assert.equal(calls[0].eventWait.intervalMs, 2000);
+  assert.equal(state.source, "winEvent");
   assert.equal(calls[0].lease, "lease");
-  const change = await run(watch);
+  const pending = await arm(target, watch, t.signal, "lease");
+  transient = true;
+  await assert.rejects(run({ action: "focus" }), /Focus changed/);
+  events.notify();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.ok(calls.at(-1).probe, "only a read-only probe may run during another action");
+  assert.equal(calls.at(-1).lease, "lease");
+  transient = false;
+  focused.focusId = "field-2";
+  events.notify();
+  const change = await pending.result;
   assert.equal(change.focusId, "field-2");
-  assert.equal(calls.at(-1).eventWait.intervalMs, 0);
+  assert.deepEqual([change.source, change.samples, change.signals], ["winEvent", 3, 2]);
+  focused.focusId = "field-1";
   const focus = await run(key);
   assert.equal(focus.inputFocusId, "field-1");
   assert.ok(focus.focusChanged && focus.verification === "notRequested");
@@ -3638,19 +3724,20 @@ test("Windows watch registration validates independently of input and never repl
   assert.equal(focus.focusWindow, "123");
   const timeout = await run({ action: "watch", event: "windowOpened", title: "New", timeoutMs: 60 });
   assert.equal(timeout.timedOut, true);
-  assert.equal(calls.at(-1).eventWait.condition, "window");
-  assert.equal(calls.at(-1).eventWait.window, undefined);
+  assert.equal(timeout.signals, 0);
+  assert.equal(calls.at(-1).action, "windows");
   const result = await run({ action: "sequence", window: "123", steps: [{ action: "click", x: 50, y: 150 }] });
   assert.equal(result.completed, 1);
   assert.equal(calls.at(-1).guard.id, "123");
-  assert.deepEqual(calls.map(c => c.action), ["waitUntil", "waitUntil", "focus", "key", "waitUntil", "windows", "sequence"]);
+  assert.ok(calls.every(c => !c.eventWait && c.action !== "waitUntil"));
   const current = await run({ action: "waitUntil", condition: "foreground", window: "123" });
-  assert.equal(calls.at(-1).eventWait.condition, "foregroundChanged");
+  assert.equal(calls.at(-1).action, "windows", "no keyboard receiver needed for foreground");
   assert.ok(current.matched && current.condition === "foreground");
   supported = false;
   await assert.rejects(run(watch), /no input sent/);
   missing = supported = true;
-  await assert.rejects(run(watch), /Observe before retrying/);
+  await assert.rejects(run(watch), /No valid desktop/);
+  assert.equal(cancelled, 5, "release listeners on match, timeout and failed baseline");
   assert.equal(calls.filter(c => c.action === "key").length, 1);
 });
 
@@ -4412,8 +4499,9 @@ test("native Windows SSH routes controls through the worker, keeps HUD separate 
           assert.equal(command, windowsCache(shell, hash, mode));
           assert.ok(uploaded);
           const request = (data: Buffer) => {
-            const { id, req } = mode === "serve" ? wire(data) : { id: "0", req: JSON.parse(Buffer.from(data.toString(), "base64").toString()) };
-            seen.push(mode + ":" + req.action);
+            const { id, op, req } = mode === "serve" ? wire(data) : { id: "0", op: "call", req: JSON.parse(Buffer.from(data.toString(), "base64").toString()) };
+            if (op === "cancel") { seen.push("cancel"); opts.onStdout!(frame(id)); return; }
+            seen.push(op === "listen" ? "listen:" + req.action : mode + ":" + req.action);
             if (req.action === "tabs" || req.action === "browserFind") {
               assert.equal(req.windowsSessionId, undefined);
               assert.equal(req.port, 9222);
@@ -4422,15 +4510,18 @@ test("native Windows SSH routes controls through the worker, keeps HUD separate 
               assert.equal(req.windowsSessionId, 7);
               assert.equal(req.lease, lease);
             }
-            if (req.action !== "waitUntil") assert.equal(req.eventWait, undefined);
-            if (["uia", "inspect"].includes(req.action)) assert.deepEqual(req.guard, desktop.windows![0]);
-            if (req.action === "waitUntil") {
-              assert.equal(req.eventWait.window, "123");
-              assert.equal(req.eventWait.control.name, "Fixture");
+            assert.equal(req.eventWait, undefined);
+            if (op === "listen") {
+              assert.equal(req.watchWindow, "123");
+              assert.equal(req.control, undefined);
+              opts.onStdout!(frame(id, Buffer.from("uia"), "ready"));
+              return;
             }
+            if (["uia", "inspect"].includes(req.action)) assert.deepEqual(req.guard, desktop.windows![0]);
+            if (req.action === "inspect" && req.control) assert.equal(req.control.name, "Fixture");
             if (req.action === "uia") assert.equal(req.operation, "toggle");
             const result = req.action === "click" ? "!Input failed" : req.action === "uia" ? "!UIA element changed" :
-              JSON.stringify({ ...desktop, windowsSessionId: 7 });
+              JSON.stringify(req.action === "inspect" ? { elements: [], truncated: false } : { ...desktop, windowsSessionId: 7 });
             if (mode === "serve") write(frame(id, Buffer.from(result)).toString());
             else if (result.startsWith("!")) { opts.onStderr!(Buffer.from(result.slice(1))); ok.exitCode = 1; }
             else write(result);
@@ -4455,10 +4546,10 @@ test("native Windows SSH routes controls through the worker, keeps HUD separate 
     await target.invoke({ action: "browserFind", port: 9222, tab: "fixture", control: { role: "button" } }, t.signal);
     for (const action of ["overlay", "renew"]) await target.invoke({ action, lease }, t.signal);
     const guard = desktop.windows![0];
-    const wait = { intervalMs: 1000, timeoutMs: 500 };
-    const eventWait = { ...wait, window: guard.id, condition: "controlGone", control: { name: "Fixture" } } as const;
     await target.invoke({ action: "inspect", guard, lease }, t.signal);
-    await target.invoke({ action: "waitUntil", lease, eventWait }, t.signal);
+    const wait = await perform(target, { action: "waitUntil", window: guard.id, condition: "controlGone",
+      control: { name: "Fixture" }, timeoutMs: 500 }, t.signal, undefined, { lease });
+    assert.equal((wait.data as any).source, duplex ? "uia" : "sample");
     await assert.rejects(target.invoke({ action: "uia", lease, guard, element: "uia:0123456789abcdef01234567",
       operation: "toggle" }, t.signal), /UIA element changed/);
     await target.invoke({ action: "sequence", steps: [{ action: "wait", ms: 10 }], lease }, t.signal);
@@ -4466,7 +4557,8 @@ test("native Windows SSH routes controls through the worker, keeps HUD separate 
     await target.close?.();
     await target.invoke({ action: "dismiss", lease }, t.signal);
     const mode = duplex ? "serve" : "once";
-    assert.deepEqual(seen, [mode + ":status", mode + ":tabs", mode + ":browserFind", "overlay:overlay", "overlay:renew", mode + ":inspect", mode + ":waitUntil",
+    assert.deepEqual(seen, [mode + ":status", mode + ":tabs", mode + ":browserFind", "overlay:overlay", "overlay:renew", mode + ":inspect",
+      ...(duplex ? ["listen:inspect"] : []), mode + ":windows", mode + ":inspect", ...(duplex ? ["cancel"] : []),
       mode + ":uia", mode + ":sequence", mode + ":click", "overlay:dismiss"]);
   }
 });
@@ -4508,9 +4600,8 @@ test("native Windows rejects a different session over local and bootstrapped Win
         // A native helper must parse these requests and enforce session binding
         // before querying UIA or dispatching even a single sequence step.
         const guard = desktop.windows![0];
-        const eventWait = { condition: "controlAppeared", window: guard.id, control: { name: "Fixture" },
-          intervalMs: 1000, timeoutMs: 100 } as const;
-        for (const request of [{ action: "inspect", guard }, { action: "waitUntil", eventWait },
+        await assert.rejects(target.listen!({ action: "inspect", watchWindow: guard.id }, t.signal, () => {}), /Windows desktop unavailable/);
+        for (const request of [{ action: "inspect", guard },
           { action: "uia", guard, element: "uia:0123456789abcdef01234567", operation: "invoke" },
           { action: "sequence", steps: [{ action: "wait", ms: 10 }] }]) {
           await assert.rejects(target.invoke(request, t.signal), /Windows desktop unavailable/);

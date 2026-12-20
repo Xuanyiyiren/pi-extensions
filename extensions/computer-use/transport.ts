@@ -4,12 +4,11 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { WORKSPACE_FILES_REQUEST_CHANNEL } from "@99percentpeople/pi-workspace-files";
 import type { RemoteExecution } from "../ssh-remote/src/workspace/exec.ts";
 import { prepareNative, type NativeLaunch, type TargetOptions } from "./binary.ts";
-import type { EventWait } from "./observe.ts";
 import { DesktopError, DesktopWorker, type Subscription } from "./worker.ts";
 
 type Remote = Extract<RemoteExecution, { kind: "remote" }>;
 type Stream = (chunk: Buffer) => void;
-type Request = { action: string; eventWait?: EventWait; [key: string]: unknown };
+type Request = { action: string; [key: string]: unknown };
 export interface Target {
   label: string;
   remote: boolean;
@@ -131,7 +130,7 @@ export function createTarget(remote?: Remote, reuse = false, options: TargetOpti
     async invoke(request, signal, stream, probe) {
       const browser = request.action === "tabs" || request.action === "browserFind";
       // The chooser is interactive, unlike a normal frame or input request.
-      const waitMs = request.action === "waylandStart" ? 50_000 : request.eventWait?.timeoutMs ?? 0;
+      const waitMs = request.action === "waylandStart" ? 50_000 : 0;
       const control = request.action === "dismiss" || request.action === "renew";
       const overlay = request.action === "overlay" || control;
       if ((overlay || request.lease !== undefined) && (typeof request.lease !== "string" || !/^[a-f0-9]{32}$/.test(request.lease))) {

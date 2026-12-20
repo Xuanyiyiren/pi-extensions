@@ -1,9 +1,8 @@
 //! UIA may call back on arbitrary threads, even after removal. The sink owns
 //! only a coalescing wake channel. No sender, property payload or COM interface
 //! is inspected or forwarded from a callback.
-use super::{Desktop, Root, Selector, Window};
+use super::Root;
 use anyhow::{Context, Result};
-use serde_json::{Value, json};
 use std::{
     ffi::c_void,
     mem::ManuallyDrop,
@@ -104,23 +103,13 @@ impl Watch {
                 .context("Cannot subscribe to UIA property changes")?;
         }
         watch.property = Some(property);
+        watch.root.check()?;
         Ok(watch)
-    }
-    pub fn sample(
-        &self,
-        d: &Desktop,
-        selector: &Selector,
-        gone: bool,
-    ) -> Result<(bool, Window, Value)> {
-        d.live()?;
-        self.root.check()?;
-        let tree = self.root.read(d, Some(selector), None)?;
-        let (matched, item) = tree.condition(selector, gone)?;
-        Ok((matched, self.root.check()?, json!(item)))
     }
     pub fn wait(&self, duration: Duration) -> Result<bool> {
         match self.wake.recv_timeout(duration) {
-            Ok(()) => Ok(true),
+            // Reject a stale provider, even if the HWND was reused.
+            Ok(()) => self.root.check().map(|_| true),
             Err(RecvTimeoutError::Timeout) => Ok(false),
             Err(RecvTimeoutError::Disconnected) => anyhow::bail!("UIA event listener stopped"),
         }

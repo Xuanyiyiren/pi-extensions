@@ -9,7 +9,6 @@ use super::{
 };
 use crate::{
     hud::Point,
-    plan::validate,
     protocol::{Button, Pointer, Request, Step, Window},
     receiver::DocumentPin,
 };
@@ -185,14 +184,11 @@ impl Desktop {
         Ok(())
     }
     pub(super) fn input(&self, req: &Request) -> Result<Value> {
-        let (steps, sequence) = req.input_steps()?;
-        validate(steps, &req.monitors, sequence, |c| {
-            validate_chord(&c.windows)
-        })?;
+        let plan = req.plan(super::window::live_window, |c| validate_chord(&c.windows))?;
         if !req.monitors.is_empty() {
             layout(&req.monitors)?;
         }
-        let modified = steps.iter().any(|s| {
+        let modified = plan.steps.iter().any(|s| {
             matches!(s,
                 Step::Click(p) | Step::Mousedown(p) | Step::Scroll(p) if !p.modifiers.is_empty()
             )
@@ -201,38 +197,29 @@ impl Desktop {
             self.lease.is_some() || !modified,
             "Windows pointer modifiers require the control indicator"
         );
-        let targets = req.targets(super::window::live_window)?;
         let mut input = Input {
             desktop: self,
             req,
-            guard: targets.default.cloned(),
+            guard: req.guard.clone(),
             queued_input: false,
             document: None,
             up: 0,
             mods: 0,
         };
-        for (i, step) in steps.iter().enumerate() {
-            let activate = targets.may_activate(steps, i);
-            if !matches!(step, Step::Wait { .. }) {
-                let expected = targets.at(i);
-                let keyboard = matches!(
-                    step,
-                    Step::Key { .. } | Step::Type { .. } | Step::Paste { .. }
-                );
-                if !keyboard || activate || input.guard.as_ref() != expected {
+        plan.dispatch(
+            &mut input,
+            Input::release,
+            |input, step, expected, activate| {
+                if !matches!(step, Step::Wait { .. })
+                    && (!step.keyboard() || activate || input.guard.as_ref() != expected)
+                {
                     input.document = None;
                     input.guard = expected.cloned();
                 }
-            }
-            if let Err(error) = input.step(step, activate) {
-                input.release()?;
-                if sequence {
-                    bail!("Step {}: {error}", i + 1);
-                }
-                return Err(error);
-            }
-        }
-        if !sequence && matches!(steps[0], Step::Type { .. }) {
+                input.step(step, activate)
+            },
+        )?;
+        if !plan.sequence && matches!(plan.steps[0], Step::Type { .. }) {
             let method = if input.queued_input {
                 "sendInput"
             } else {
@@ -240,10 +227,10 @@ impl Desktop {
             };
             return Ok(json!({"sent":true,"typeMethod":method}));
         }
-        if !sequence && matches!(steps[0], Step::Key { .. }) {
+        if !plan.sequence && matches!(plan.steps[0], Step::Key { .. }) {
             return Ok(json!({"sent":true}));
         }
-        Ok(json!({"cursor":cursor_json()?,"completed":steps.len()}))
+        Ok(json!({"cursor":cursor_json()?,"completed":plan.steps.len()}))
     }
 }
 

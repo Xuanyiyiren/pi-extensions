@@ -100,23 +100,15 @@ fn missing_state_runtime_visibility_or_permission_never_grants_operations() {
 }
 
 #[test]
-fn selectors_require_exact_identity_and_explicit_state() {
+fn selectors_match_exact_fields_and_reject_unknown_operations() {
     for bad in [
-        json!({}),
-        json!({"role":"ControlType.Button"}),
-        json!({"name":" "}),
-        json!({"name":"😀".repeat(81)}),
-        json!({"name":"A","role":"Button"}),
         json!({"automationId":"x","value":"no"}),
         json!({"name":"n","toggle":"Unknown"}),
     ] {
-        if let Ok(s) = serde_json::from_value::<Selector>(bad) {
-            assert!(s.validate(false).is_err());
-        }
+        assert!(serde_json::from_value::<Selector>(bad).is_err());
     }
     let mut s = selector();
-    assert!(s.validate(false).is_err());
-    s.validate(true).unwrap();
+    assert!(s.state(&checkbox()));
     assert!(s.matches("ControlType.CheckBox", "id", "Preview"));
     assert!(!s.matches("ControlType.CheckBox", "id", "preview"));
     assert!(!s.matches("ControlType.CheckBox", "id2", "Preview"));
@@ -124,8 +116,7 @@ fn selectors_require_exact_identity_and_explicit_state() {
     assert!(!s.state(&checkbox()));
     s.toggle = None;
     s.selected = None;
-    s.validate(false).unwrap();
-    assert!(s.validate(true).is_err());
+    assert!(s.state(&checkbox()));
 }
 
 // Node 0 is the root. All remaining nodes are either siblings or a deep chain.
@@ -193,13 +184,7 @@ fn find_scans_past_inspection_and_separates_result_limits_from_incomplete_scans(
     assert!(!result.truncated);
     assert_eq!(result.elements.len(), 1);
     let reference = result.elements[0].element.as_deref().unwrap();
-    assert_eq!(
-        Tree::read(&f, &0, None, Some(reference))
-            .unwrap()
-            .target()
-            .unwrap(),
-        250
-    );
+    assert_eq!(Tree::resolve(&f, &0, reference).unwrap(), 250);
     let many: Selector = serde_json::from_value(json!({"toggle":"Off"})).unwrap();
     let result = Tree::inspect(&f, &0, Some(&many)).unwrap();
     assert!(result.results_limited && !result.scan_incomplete);
@@ -211,7 +196,7 @@ fn find_scans_past_inspection_and_separates_result_limits_from_incomplete_scans(
 }
 
 #[test]
-fn targeted_conditions_cover_the_same_nodes_and_depth_as_find() {
+fn targeted_search_reports_exact_node_and_depth_limits() {
     let query: Selector = serde_json::from_value(json!({"name":"Late cell"})).unwrap();
     // Node zero is the root. Exactly reaching either bound is still complete
     // unless there is an actual unvisited child or sibling.
@@ -233,37 +218,35 @@ fn targeted_conditions_cover_the_same_nodes_and_depth_as_find() {
         };
         let found = Tree::inspect(&f, &0, Some(&query)).unwrap();
         assert_eq!(found.scan_incomplete, !complete);
-        for gone in [false, true] {
-            let sample = Tree::read(&f, &0, Some(&query), None).unwrap();
-            assert_eq!(sample.visited, found.visited, "deep={deep}, last={last}");
-            let result = sample.condition(&query, gone);
-            if complete {
-                let (matched, item) = result.unwrap();
-                assert_eq!(item.is_some(), last >= 250);
-                assert_eq!(matched, item.is_some() != gone);
-            } else {
-                assert!(result.is_err());
-            }
-        }
+        assert_eq!(found.visited, (last + 1).min(if deep { 25 } else { 1024 }));
+        assert_eq!(found.elements.len(), usize::from(last >= 250));
+        assert_eq!(found.truncated, !complete);
     }
 }
 
 #[test]
-fn a_late_duplicate_cannot_be_hidden_by_a_requested_state() {
+fn identity_only_search_keeps_late_duplicates_with_different_states() {
     let query: Selector =
         serde_json::from_value(json!({"name":"Late cell", "toggle":"Off"})).unwrap();
     let mut f = Fixture {
         last: 400,
         ..Fixture::default()
     };
-    let sample = Tree::read(&f, &0, Some(&query), None).unwrap();
-    assert!(sample.condition(&query, false).unwrap().0);
+    let identity = serde_json::from_value(json!({"name":"Late cell"})).unwrap();
+    assert_eq!(
+        Tree::inspect(&f, &0, Some(&identity))
+            .unwrap()
+            .elements
+            .len(),
+        1
+    );
     f.duplicate_at = Some(400);
     let found = Tree::inspect(&f, &0, Some(&query)).unwrap();
     assert_eq!(found.elements.len(), 1);
-    let sample = Tree::read(&f, &0, Some(&query), None).unwrap();
+    let sample = Tree::inspect(&f, &0, Some(&identity)).unwrap();
     assert!(!sample.scan_incomplete);
-    assert!(sample.condition(&query, false).is_err());
+    assert_eq!(sample.elements.len(), 2);
+    assert_ne!(sample.elements[0].toggle, sample.elements[1].toggle);
 }
 
 #[test]
@@ -327,30 +310,11 @@ fn virtualized_misses_never_confirm_absence_or_disable_visible_references() {
         serde_json::to_value(missed).unwrap()["virtualizationPossible"],
         true
     );
-    assert!(
-        Tree::read(&f, &0, Some(&query), None)
-            .unwrap()
-            .condition(&query, true)
-            .is_err()
-    );
-    assert!(
-        !Tree::read(&f, &0, Some(&query), None)
-            .unwrap()
-            .condition(&query, false)
-            .unwrap()
-            .0
-    );
     f.last = 250;
     let found = Tree::inspect(&f, &0, Some(&query)).unwrap();
     assert!(!found.truncated);
     let id = found.elements[0].element.as_deref().unwrap();
-    assert_eq!(
-        Tree::read(&f, &0, None, Some(id))
-            .unwrap()
-            .target()
-            .unwrap(),
-        250
-    );
+    assert_eq!(Tree::resolve(&f, &0, id).unwrap(), 250);
     f.virtualized = false;
     f.last = 0;
     let empty = Tree::inspect(&f, &0, Some(&query)).unwrap();
@@ -371,56 +335,34 @@ fn never_read_password_or_unknown_subtrees_and_check_liveness() {
         password: Some(1),
         ..Fixture::default()
     };
-    let tree = Tree::read(&f, &0, None, None).unwrap();
+    let tree = Tree::inspect(&f, &0, None).unwrap();
     assert_eq!(tree.elements.len(), 1);
     assert!(!tree.truncated);
     f.unknown = true;
-    let s = selector();
-    let tree = Tree::read(&f, &0, Some(&s), None).unwrap();
-    assert!(tree.condition(&s, true).is_err());
+    let tree = Tree::inspect(&f, &0, Some(&selector())).unwrap();
+    assert!(tree.scan_incomplete && tree.truncated && tree.elements.is_empty());
     assert_eq!(f.reads.get(), 1);
     f.stopped = true;
-    assert!(Tree::read(&f, &0, None, None).is_err());
+    assert!(Tree::inspect(&f, &0, None).is_err());
 }
 
 #[test]
 fn incomplete_or_ambiguous_trees_do_not_authorize_actions_or_confirm_absence() {
     let id = "uia:dab153bd381e4f6945f7aa90";
-    let s = selector();
     let mut f = Fixture {
         last: 1,
         ..Fixture::default()
     };
-    assert_eq!(
-        Tree::read(&f, &0, None, Some(id))
-            .unwrap()
-            .target()
-            .unwrap(),
-        1
-    );
-    assert!(
-        Tree::read(&f, &0, Some(&s), None)
-            .unwrap()
-            .condition(&s, false)
-            .unwrap()
-            .0
-    );
-    f.last = 2;
-    assert!(
-        Tree::read(&f, &0, Some(&s), None)
-            .unwrap()
-            .condition(&s, false)
-            .is_err()
-    );
+    assert_eq!(Tree::resolve(&f, &0, id).unwrap(), 1);
     f.last = 3;
-    assert!(Tree::read(&f, &0, None, Some(id)).is_err());
+    assert!(Tree::resolve(&f, &0, id).is_err());
     for (deep, last, cap) in [(true, 16, 16), (false, 200, 200)] {
         let f = Fixture {
             deep,
             last,
             ..Fixture::default()
         };
-        let tree = Tree::read(&f, &0, None, None).unwrap();
+        let tree = Tree::inspect(&f, &0, None).unwrap();
         assert_eq!(tree.visited, cap);
         assert!(tree.truncated);
         assert!(
@@ -428,11 +370,11 @@ fn incomplete_or_ambiguous_trees_do_not_authorize_actions_or_confirm_absence() {
                 .iter()
                 .all(|v| v.element.is_none() && v.operations.is_empty())
         );
-        assert!(tree.condition(&s, true).is_err());
+        assert!(tree.scan_incomplete);
         let f = Fixture {
             last: last - 1,
             ..f
         };
-        assert!(!Tree::read(&f, &0, None, None).unwrap().truncated);
+        assert!(!Tree::inspect(&f, &0, None).unwrap().truncated);
     }
 }

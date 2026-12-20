@@ -204,7 +204,7 @@ impl Binding<'_> {
             return Ok(serde_json::to_value(tree)?);
         };
         ensure!(self.input, "AT-SPI control input not granted");
-        let n = Tree::read(self, &root, None, Some(element))?.target()?;
+        let n = Tree::resolve(self, &root, element)?;
         if self.screen_bounds.is_none() {
             recheck_window()?;
             self.check_ancestry(&n)?;

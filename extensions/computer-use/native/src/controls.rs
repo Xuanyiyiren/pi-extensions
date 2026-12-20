@@ -51,25 +51,6 @@ pub struct Selector {
     pub check_collections: bool,
 }
 impl Selector {
-    #[cfg(any(windows, test))]
-    pub fn validate(&self, state: bool) -> Result<()> {
-        ensure!(
-            (self.name.is_some() || self.automation_id.is_some())
-                && [&self.name, &self.automation_id]
-                    .into_iter()
-                    .flatten()
-                    .all(|s| !s.trim().is_empty() && s.encode_utf16().count() <= 160)
-                && self.role.as_ref().is_none_or(|role| role
-                    .strip_prefix("ControlType.")
-                    .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphabetic()))),
-            "Invalid UIA control selector"
-        );
-        ensure!(
-            state == (self.enabled.is_some() || self.selected.is_some() || self.toggle.is_some()),
-            "Only controlState requires enabled, selected or toggle"
-        );
-        Ok(())
-    }
     // Compare complete provider strings, never the truncated display label.
     pub fn matches(&self, role: &str, id: &str, name: &str) -> bool {
         self.role.as_deref().is_none_or(|v| v == role)
@@ -255,7 +236,7 @@ pub fn locate<P: Provider>(
     window: &Window,
     wanted: &str,
 ) -> Result<(P::Node, Rect)> {
-    let node = Tree::read(provider, root, None, Some(wanted))?.target()?;
+    let node = Tree::resolve(provider, root, wanted)?;
     provider.live()?;
     ensure!(!provider.password(&node)?, "Protected control");
     let item = provider.item(&node, 0, None)?.context("Missing control")?;
@@ -309,34 +290,32 @@ pub struct Tree<N> {
     )]
     virtualization_possible: bool,
     #[serde(skip)]
-    find: bool,
-    #[serde(skip)]
     visited: usize,
     #[serde(skip)]
     target: Option<N>,
 }
 impl<N: Clone> Tree<N> {
-    pub fn read(
-        provider: &impl Provider<Node = N>,
-        root: &N,
-        filter: Option<&Selector>,
-        wanted: Option<&str>,
-    ) -> Result<Self> {
-        Self::scan(provider, root, filter, wanted, false)
+    pub fn resolve(provider: &impl Provider<Node = N>, root: &N, wanted: &str) -> Result<N> {
+        let tree = Self::scan(provider, root, None, Some(wanted))?;
+        ensure!(
+            !tree.truncated,
+            "UIA tree incomplete; cannot verify element identity"
+        );
+        tree.target
+            .context("Stale or unavailable UIA element. Inspect again.")
     }
     pub fn inspect(
         provider: &impl Provider<Node = N>,
         root: &N,
         filter: Option<&Selector>,
     ) -> Result<Self> {
-        Self::scan(provider, root, filter, None, filter.is_some())
+        Self::scan(provider, root, filter, None)
     }
     fn scan(
         provider: &impl Provider<Node = N>,
         root: &N,
         filter: Option<&Selector>,
         wanted: Option<&str>,
-        find: bool,
     ) -> Result<Self> {
         let mut tree = Self {
             elements: vec![],
@@ -344,13 +323,11 @@ impl<N: Clone> Tree<N> {
             scan_incomplete: false,
             results_limited: false,
             virtualization_possible: false,
-            find,
             visited: 0,
             target: None,
         };
         tree.visit(provider, root, 0, filter, wanted)?;
-        // Report provider coverage independently. The host interprets an
-        // empty result; a local disappearance wait must fail closed below.
+        // The host needs provider coverage to interpret a missing item.
         tree.virtualization_possible = filter.is_some() && provider.virtualization_possible();
         tree.scan_incomplete = tree.truncated;
         tree.truncated |= tree.results_limited;
@@ -385,11 +362,9 @@ impl<N: Clone> Tree<N> {
             Ok(false) => (),
         }
         if let Some(item) = provider.item(node, depth, filter)?
-            && (filter.is_none() || self.find || item.bounds.is_some())
-            && (!self.find
-                || filter.is_some_and(|s| {
-                    s.matches(&item.role, &item.automation_id, &item.name) && s.state(&item)
-                }))
+            && filter.is_none_or(|s| {
+                s.matches(&item.role, &item.automation_id, &item.name) && s.state(&item)
+            })
         {
             if wanted.is_some() && item.element.as_deref() == wanted {
                 ensure!(
@@ -398,7 +373,7 @@ impl<N: Clone> Tree<N> {
                 );
                 self.target = Some(node.clone());
             }
-            if self.find && self.elements.len() >= 20 {
+            if filter.is_some() && self.elements.len() >= 20 {
                 self.results_limited = true;
                 if item.focused {
                     self.elements[19] = item.for_display();
@@ -410,8 +385,6 @@ impl<N: Clone> Tree<N> {
         let mut child = provider.first_child(node)?;
         while let Some(current) = child {
             // Only unfiltered inspection uses the smaller output budget.
-            // A wait searches the same tree as find, but tests state only
-            // after establishing a unique visible identity in condition().
             let (max_depth, max_nodes) = if filter.is_some() || wanted.is_some() {
                 (24, 1024)
             } else {
@@ -428,8 +401,7 @@ impl<N: Clone> Tree<N> {
     }
     #[cfg(windows)]
     pub fn needs_focus(&self) -> bool {
-        self.find
-            && (self.scan_incomplete || self.virtualization_possible && self.elements.is_empty())
+        (self.scan_incomplete || self.virtualization_possible && self.elements.is_empty())
             && !self.elements.iter().any(|item| item.focused)
     }
     #[cfg(windows)]
@@ -446,38 +418,6 @@ impl<N: Clone> Tree<N> {
             self.results_limited = true;
         }
         self.elements.insert(0, item.for_display());
-    }
-    pub fn target(self) -> Result<N> {
-        ensure!(
-            !self.truncated,
-            "UIA tree incomplete; cannot verify element identity"
-        );
-        self.target
-            .context("Stale or unavailable UIA element. Inspect again.")
-    }
-    #[cfg(any(windows, test))]
-    pub fn condition(mut self, filter: &Selector, gone: bool) -> Result<(bool, Option<Item>)> {
-        ensure!(
-            !self.truncated,
-            "UIA tree incomplete; cannot confirm control condition ({} nodes visited)",
-            self.visited
-        );
-        // Resolve by identity before testing state; state cannot disambiguate controls.
-        ensure!(
-            self.elements.len() <= 1,
-            "Ambiguous UIA selector. Specify a unique name, role or automationId."
-        );
-        let item = self.elements.pop();
-        let matched = if gone {
-            ensure!(
-                item.is_some() || !self.virtualization_possible,
-                "UIA list may be virtualized; cannot confirm control disappearance"
-            );
-            item.is_none()
-        } else {
-            item.as_ref().is_some_and(|v| filter.state(v))
-        };
-        Ok((matched, item))
     }
 }
 

@@ -4,9 +4,8 @@ use super::{
     portal::{Event, Portal},
 };
 use crate::{
-    plan,
     platform::linux::keysym,
-    protocol::{Button, Pointer, Step},
+    protocol::{Button, Pointer, Request, Step},
 };
 use anyhow::{Context, Result, bail, ensure};
 use ashpd::desktop::remote_desktop::KeyState::{Pressed, Released};
@@ -30,13 +29,9 @@ fn preflight(
     steps: &[Step],
     screen: Rect,
     monitors: &[Rect],
-    sequence: bool,
     pointer: bool,
     keyboard: bool,
 ) -> Result<bool> {
-    plan::validate(steps, monitors, sequence, |c| {
-        keysym::chord(&c.x11).map(drop)
-    })?;
     let mut positioned = false;
     for (index, step) in steps.iter().enumerate() {
         let problem = match step {
@@ -71,18 +66,15 @@ fn preflight(
 }
 
 impl Portal {
-    pub(super) fn input(
-        &self,
-        steps: &[Step],
-        monitors: &[Rect],
-        sequence: bool,
-        cancelled: &AtomicBool,
-    ) -> Result<Value> {
+    pub(super) fn input(&self, req: &Request, cancelled: &AtomicBool) -> Result<Value> {
+        let plan = req.plan(
+            |_| bail!("Wayland cannot guard a window"),
+            |c| keysym::chord(&c.x11).map(drop),
+        )?;
         if preflight(
-            steps,
+            plan.steps,
             self.screen,
-            monitors,
-            sequence,
+            &req.monitors,
             self.pointer,
             self.keyboard,
         )? {
@@ -98,17 +90,11 @@ impl Portal {
             keys: vec![],
             position: None,
         };
-        for (i, step) in steps.iter().enumerate() {
-            if let Err(err) = input.step(step) {
-                let err = input.release().err().unwrap_or(err);
-                if sequence {
-                    bail!("Step {}: {err}", i + 1);
-                }
-                return Err(err);
-            }
-        }
+        plan.dispatch(&mut input, Input::release, |input, step, _, _| {
+            input.step(step)
+        })?;
         // Dispatch receipts are not evidence of the physical cursor position.
-        Ok(json!({"sent":true,"completed":steps.len(),"typeMethod":"keyboard"}))
+        Ok(json!({"sent":true,"completed":plan.steps.len(),"typeMethod":"keyboard"}))
     }
 }
 
@@ -271,9 +257,8 @@ mod tests {
             {"action":"click","button":"left","count":1}
         ]))
         .unwrap();
-        let check = |steps: &[Step], monitors: &[Rect]| {
-            preflight(steps, SCREEN, monitors, true, true, false)
-        };
+        let check =
+            |steps: &[Step], monitors: &[Rect]| preflight(steps, SCREEN, monitors, true, false);
         assert!(check(&steps, &[SCREEN]).unwrap());
         assert!(check(&steps[1..], &[SCREEN]).is_err());
         assert!(
@@ -286,7 +271,7 @@ mod tests {
             )
             .is_err()
         );
-        assert!(preflight(&steps, SCREEN, &[SCREEN], true, false, true).is_err());
+        assert!(preflight(&steps, SCREEN, &[SCREEN], false, true).is_err());
     }
 
     #[test]
@@ -302,13 +287,13 @@ mod tests {
                 {"action":"click","x":12,"y":20,"button":"left","count":1}, last
             ]))
             .unwrap();
-            let err = preflight(&steps, SCREEN, &[SCREEN], true, true, paste).unwrap_err();
+            let err = preflight(&steps, SCREEN, &[SCREEN], true, paste).unwrap_err();
             assert!(
                 err.to_string()
                     .starts_with("Step 2: preflight failed before any input:")
             );
             assert_eq!(
-                preflight(&steps, SCREEN, &[SCREEN], true, true, true).is_err(),
+                preflight(&steps, SCREEN, &[SCREEN], true, true).is_err(),
                 paste
             );
         }

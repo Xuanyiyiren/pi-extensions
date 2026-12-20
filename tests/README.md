@@ -103,8 +103,10 @@ keyboard and pointer encoding, WTS guards, shared leases and UIA event sinks.
 A deliberately wrong session ID tests local and PowerShell-launched binaries,
 including UIA requests, without interacting with a desktop. Portable Rust tests
 also check the UTF-16 reference format, password subtree exclusion,
-the shared directed search and wait limits (including the first node past
-unfiltered inspection), late duplicate matches, selection and toggle state. The
+directed search limits (including the first node past unfiltered inspection),
+late duplicate matches, batch preflight and stopping on the first dispatch
+error. The portable TypeScript tests drive WinEvent, UIA, AX, X11 and AT-SPI
+notifications separately from the state probes used to verify a match. The
 cache test uses a temporary directory with the real ACL and hash checks. To
 run this subset in PowerShell on Windows:
 

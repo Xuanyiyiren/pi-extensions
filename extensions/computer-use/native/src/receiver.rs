@@ -1,6 +1,6 @@
 //! Generic keyboard receiver guards and post-dispatch observations. The host
 //! decides which checks to request. Never acquire focus or replay input here.
-use crate::protocol::{Action, ClipboardOp, Step};
+use crate::protocol::{Action, Step};
 use anyhow::Result;
 use serde::Serialize;
 use serde_json::Value;
@@ -138,20 +138,13 @@ pub fn after(
     result: &mut Value,
     observe: impl FnOnce() -> Result<Option<Hint>>,
 ) -> Result<()> {
-    if matches!(
-        action,
-        Action::Input(Step::Click(_) | Step::Key { .. } | Step::Type { .. })
-            | Action::Sequence { .. }
-            | Action::Window { .. }
-            | Action::Insert { .. }
-            | Action::Clipboard {
-                op: ClipboardOp::Copy { .. }
-                    | ClipboardOp::PasteCurrent { .. }
-                    | ClipboardOp::Paste { .. }
-            }
-            | Action::Browser(_)
-            | Action::Uia { .. }
-    ) {
+    let observe_focus = match action {
+        Action::Input(step) => {
+            matches!(step, Step::Click(_) | Step::Key { .. } | Step::Type { .. })
+        }
+        _ => action.is_input(),
+    };
+    if observe_focus {
         let hint = observe()?;
         result["focusAfter"] = serde_json::to_value(hint.filter(|h| {
             !h.focus_id.is_empty()

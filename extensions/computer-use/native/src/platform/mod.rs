@@ -36,7 +36,7 @@ pub use linux::{overlay, worker};
 #[cfg(target_os = "macos")]
 pub use macos::overlay;
 #[cfg(windows)]
-pub use windows::{EventWait, overlay};
+pub use windows::overlay;
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 compile_error!("The native desktop helper supports Linux, macOS and Windows");
