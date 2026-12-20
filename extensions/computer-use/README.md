@@ -26,6 +26,8 @@ pi install npm:@99percentpeople/pi-computer-use
 
 Requires Pi 1.5.0 or newer for completion notifications. Run `/reload` in Pi, then `/computer status` to check the target.
 
+**Upgrading from 0.2:** Inputs and waits now return a task ID. Use the automatic completion receipt to check the outcome. Replace an attached `waitFor` with a separate `watch` before the triggering action, or use `waitUntil` to block later input until a condition holds. Prefix coordinate variables with `$` (for example, `$window.centerX` instead of `window.centerX`).
+
 | Command | What it does |
 | --- | --- |
 | `/computer preview` | Preview the indicator without sending input |
