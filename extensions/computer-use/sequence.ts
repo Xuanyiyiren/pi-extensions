@@ -2,6 +2,7 @@ import type { Args } from "./computer.ts";
 import { geometry, references, travel, type Point } from "./coordinates.ts";
 import type { Anchor, Desktop, DesktopWindow, ResolveElement } from "./desktop.ts";
 import { chord, literal, pointerModifiers, typing } from "./keyboard.ts";
+import type { Result } from "./observe.ts";
 
 type Step = NonNullable<Args["steps"]>[number];
 
@@ -55,36 +56,56 @@ const fields: Record<Step["action"], string[]> = {
   doubleclick: [...pointFields, "button", "holdMs", "modifiers"],
   scroll: [...pointFields, "button", "delta", "modifiers"],
   wait: ["ms"],
+  waitUntil: [], // Host barrier; never a wire step.
   key: ["key", "focusId", "window"],
   type: ["text", "focusId", "typeDelayMs", "window", "method"],
 };
 
-// Keep single-window batches (including captureAfter) backward compatible.
+// Separate submissions can share a native request only if planning them
+// against one snapshot is equivalent. Never infer a keyboard receiver or
+// reinterpret cursor/element expressions against a neighbouring task.
+export function batchStep(args: Args) {
+  const { action, captureAfter, settleMs, ...rest } = args;
+  if (action !== "click" && action !== "doubleclick" && action !== "move" && action !== "scroll") return;
+  // Require a live window hit guard for every operation. In particular,
+  // separate Wayland submissions must each recheck the portal stream.
+  if (!args.window || typeof args.x !== "number" || typeof args.y !== "number" || args.element || args.modifiers ||
+      Object.keys(rest).some(key => !fields[action].includes(key))) return;
+  if (captureAfter && (typeof captureAfter !== "object" || captureAfter.element || captureAfter.window || captureAfter.monitor ||
+      ![captureAfter.x, captureAfter.y, captureAfter.width, captureAfter.height].every(Number.isSafeInteger))) return;
+  // Conservative upper bound for travel(), including its 58-sample default.
+  const motion = args.mode === "instant" ? 0 : args.durationMs ?? Math.ceil((args.moveSteps ?? 58) * 1000 / 60);
+  const count = action === "doubleclick" ? 2 : args.count ?? 1;
+  const duration = motion + pointerTime(args.delta, args.holdMs, count);
+  return { step: { action, ...rest } as Step, duration, last: captureAfter !== undefined || settleMs !== undefined };
+}
+
+function pointerTime(delta: number | undefined, holdMs: number | undefined, count: number) {
+  return (delta ? Math.abs(delta) * 40 : 50) + (holdMs ?? 0) * count + (count === 2 ? 100 : 0);
+}
+
+export const sequenceBudget = 18_000;
+
 // With multiple IDs only an explicit top-level default is unambiguous.
 export function sequenceWindow(args: Args) {
   if (args.window !== undefined) return args.window;
-  const ids = new Set(args.steps?.map(s => s.window).filter(id => id !== undefined));
+  const ids = new Set(args.steps?.filter(s => s.action !== "waitUntil").map(s => s.window).filter(id => id !== undefined));
+  if ([...ids].some(id => id.startsWith("$"))) return;
   return ids.size === 1 ? ids.values().next().value : undefined;
 }
 
 // Plan adjacent keyboard steps, not application workflows. A wait preserves
 // the receiver; pointer input or a different window breaks the chain. Neither
-// the public tool nor a window title can supply arbitrary guard expressions.
-function titlePin(win: DesktopWindow, step: Step, next: Step | undefined) {
-  if (next?.action !== "key" && next?.action !== "type") return;
-  if (step.action !== "type" && chord(step.key).windows.join() !== chord("Ctrl+V").windows.join()) return;
-  // Some tabbed documents reflect the first line in the dirty title. Never
-  // read clipboard or editor contents to predict it. Require a stable suffix
-  // AND an independently verified native editor and selected tab on target.
-  const separator = win.title.lastIndexOf(" - ");
-  if (win.pid && !win.owner && separator > 0 && win.title.slice(separator + 3).trim()) {
-    return { prefix: "*", suffix: win.title.slice(separator) };
-  }
+// the public tool nor a window title can supply a document identity.
+function documentPin(win: DesktopWindow, step: Step, next: Step | undefined) {
+  return !!win.pid && !win.owner && (next?.action === "key" || next?.action === "type") &&
+    (step.action === "type" || chord(step.key).windows.join() === chord("Ctrl+V").windows.join());
 }
 
-// Keep the PI1 error channel (including lease and disconnect errors) intact.
+// Keep the PI2 error channel (including lease and disconnect errors) intact.
 // The host knows which expanded steps belong to one user-visible gesture.
 export class SequenceFailure extends Error {
+  observation?: Result;
   constructor(message: string, readonly progress: {
     phase: "preflight" | "dispatch"; completed: number; total: number; failedStep: number; mayHaveRun: boolean;
   }) { super(message); }
@@ -117,11 +138,17 @@ export async function planSequence(args: Args, d: Desktop, animated: boolean, re
   catch (error) { throw sequenceFailure(error, args.steps?.length ?? 0); }
 }
 
-async function buildSequence(args: Args, d: Desktop, animated: boolean, resolve?: ResolveElement) {
+// Preflight later segments before any input. The cursor and a bound window's
+// geometry are not known yet. No command from this pass can cross the pipe.
+export async function preflightSegment(args: Args, d: Desktop, animated: boolean, resolve: ResolveElement) {
+  return (await buildSequence(args, d, animated, resolve, true)).duration;
+}
+
+async function buildSequence(args: Args, d: Desktop, animated: boolean, resolve?: ResolveElement, deferred = false) {
   if (!args.steps?.length || args.steps.length > 128) throw new Error("Use 1–128 sequence steps");
   timing(args);
   for (const key of Object.keys(args)) {
-    if (!["action", "steps", ...movement, "window", "monitor", "element", "waitFor", "captureAfter", "settleMs", "path", "verifyChange", "diffOnly", "minChangedPixels", "minChangedWidth", "minChangedHeight", "verifyRegions", "tolerance"].includes(key)) throw new Error("Unexpected sequence field: " + key);
+    if (!["action", "steps", ...movement, "window", "monitor", "element", "captureAfter", "settleMs", "path", "verifyChange", "diffOnly", "minChangedPixels", "minChangedWidth", "minChangedHeight", "verifyRegions", "tolerance"].includes(key)) throw new Error("Unexpected sequence field: " + key);
   }
   let cursor = d.cursor;
   let held: Step["button"];
@@ -136,10 +163,10 @@ async function buildSequence(args: Args, d: Desktop, animated: boolean, resolve?
   const expanded = args.steps.flatMap((step, index): Step[] => {
     const { action, x, y, toX, toY, monitor, button, mode, durationMs, moveSteps, easing } = step;
     const prefix = `Step ${index + 1}: `;
-    if (!Object.hasOwn(fields, action)) throw new Error(prefix + "Unknown sequence action");
+    if (action === "waitUntil" || !Object.hasOwn(fields, action)) throw new Error(prefix + "Unknown native sequence action");
     const extra = Object.keys(step).find(k => k !== "action" && !fields[action].includes(k));
     if (extra) throw new Error(prefix + "Unexpected " + action + " field: " + extra);
-    if (step.element && !references(step, "element")) throw new Error(prefix + "Use element with element.* coordinates");
+    if (step.element && !references(step, "element")) throw new Error(prefix + "Use element with $element.* coordinates");
     source.push(index + 1);
     if (action !== "drag") return [step];
     if ([x, y, toX, toY].includes(undefined)) throw new Error(prefix + "drag needs x,y,toX,toY");
@@ -171,29 +198,31 @@ async function buildSequence(args: Args, d: Desktop, animated: boolean, resolve?
       // Both ends of a drag use the original reference. Even a reference used
       // only by the endpoint must be checked before the initial press.
       const original = args.steps![source[index] - 1];
+      const unbound = deferred && !!window?.startsWith("$");
+      if (unbound && references(original, "element")) throw new Error("Use an observed window ID for a native element");
       const anchor = action !== "mouseup" && references(original, "element")
         ? await resolve?.(d, window, original.element ?? args.element) : undefined;
-      const context = geometry({ ...d, cursor }, { x, y, window, monitor: step.monitor ?? args.monitor }, anchor?.bounds);
-      stepGuards.push(window === defaultWindow ? null : context.win!);
+      const context = geometry({ ...d, cursor }, { x, y, window: unbound ? undefined : window, monitor: step.monitor ?? args.monitor }, anchor?.bounds);
+      stepGuards.push(window === defaultWindow ? null : context.win ?? null);
       if (action === "key" || action === "type") {
         if (!d.keyboard || !d.focusAvailable) throw new Error("Keyboard or focus unavailable. " + d.notes.join(" "));
-        const pinTitle = d.windowsSessionId && context.win
-          ? titlePin(context.win, step, nextStep(index, context.win.id)) : undefined;
+        const pinDocument = d.windowsSessionId && context.win
+          ? documentPin(context.win, step, nextStep(index, context.win.id)) : undefined;
         if (action === "key") {
           duration += 80;
-          return { action, chord: chord(step.key), focusId, pinTitle };
+          return { action, chord: chord(step.key), focusId, pinDocument };
         }
         if (step.method !== undefined) {
           if (step.method !== "paste" || step.typeDelayMs !== undefined) throw new Error("Use method paste without typeDelayMs in a type step");
           // X11 may wait up to two seconds for the application to request data.
           duration += 2100;
-          return { action: "paste", text: literal(step.text), focusId, pinTitle };
+          return { action: "paste", text: literal(step.text), focusId, pinDocument };
         }
         const typed = typing(step.text, step.typeDelayMs);
         // Guarded Windows input samples the receiver twice after queued input.
         // Key and paste budgets already include this settling interval.
         duration += typed.duration + (window && d.windowsSessionId ? 70 : 0);
-        return { action, ...typed.input, focusId, pinTitle };
+        return { action, ...typed.input, focusId, pinDocument };
       }
       if (!d.mouse) throw new Error("Mouse control unavailable. " + d.notes.join(" "));
       if (action === "mouseup") {
@@ -204,7 +233,7 @@ async function buildSequence(args: Args, d: Desktop, animated: boolean, resolve?
       }
       const positioned = x !== undefined || y !== undefined || action === "move";
       if (step.monitor !== undefined && !positioned) throw new Error("Step monitor requires x and y");
-      const point = positioned ? context.point() : undefined;
+      const point = positioned ? context.point(deferred ? { unbound } : undefined) : undefined;
       const inherit = point && mode !== "instant";
       const command = pointerCommand({
         ...step, mode: mode ?? (point && (timing(step) || step.trajectory ? "smooth" : args.mode)),
@@ -214,15 +243,15 @@ async function buildSequence(args: Args, d: Desktop, animated: boolean, resolve?
         durationMs: step.durationMs ?? (inherit ? args.durationMs : undefined),
         moveSteps: step.moveSteps ?? (inherit ? args.moveSteps : undefined),
         easing: step.easing ?? (inherit ? args.easing : undefined),
-      }, cursor, point, animated || !!held, anchor);
+      }, deferred ? undefined : cursor, point, animated || !!held, anchor);
       if (action === "mousedown") {
         held = command.button;
         heldWindow = window;
       }
       if (point) cursor = point;
-      duration += (command.motion?.endUs ?? 0) / 1000
-        + (delta ? Math.abs(delta) * 40 : 50) + (command.holdMs ?? 0) * command.count
-        + (command.count === 2 ? 100 : 0);
+      const unknownDistance = deferred && command.motion && !step.durationMs && !args.durationMs && !step.moveSteps && !args.moveSteps;
+      duration += (unknownDistance ? (command.action === "click" ? 334 : 967) : (command.motion?.endUs ?? 0) / 1000)
+        + pointerTime(delta, command.holdMs, command.count);
       return command;
     } catch (error) {
       throw new Error("Step " + source[index] + ": " + (error instanceof Error ? error.message : String(error)));
@@ -232,6 +261,6 @@ async function buildSequence(args: Args, d: Desktop, animated: boolean, resolve?
   for (const [i, step] of expanded.entries()) result.push(await plan(step, i));
   if (held) throw new Error("End the sequence with a matching mouseup");
   // Leave time for the helper to start and release input before its 25 s timeout.
-  if (duration > 18_000) throw new Error("Sequence too long. Shorten waits or split it between gestures.");
-  return { steps: result, source, stepGuards: multi ? stepGuards : undefined };
+  if (duration > sequenceBudget) throw new Error("Sequence too long. Shorten waits or split it between gestures.");
+  return { steps: result, source, stepGuards: multi ? stepGuards : undefined, duration };
 }

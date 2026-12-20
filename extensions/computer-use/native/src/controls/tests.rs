@@ -133,6 +133,7 @@ fn selectors_require_exact_identity_and_explicit_state() {
 struct Fixture {
     last: usize,
     deep: bool,
+    duplicate_at: Option<usize>,
     password: Option<usize>,
     unknown: bool,
     reads: Cell<usize>,
@@ -160,10 +161,10 @@ impl Provider for Fixture {
         if *n == 0 {
             item.bounds = None;
         }
-        if *n == 250 {
+        if *n == 250 || self.duplicate_at == Some(*n) {
             item.name = "Late cell".into();
         }
-        if *n == 2 {
+        if *n == 2 || self.duplicate_at == Some(*n) {
             item.toggle = Some(Toggle::On);
         }
         if filter.is_some_and(|s| !s.matches(&item.role, &item.automation_id, &item.name)) {
@@ -207,6 +208,62 @@ fn find_scans_past_inspection_and_separates_result_limits_from_incomplete_scans(
     let result = Tree::inspect(&f, &0, Some(&query)).unwrap();
     assert!(result.scan_incomplete && !result.results_limited);
     assert!(result.elements[0].element.is_none());
+}
+
+#[test]
+fn targeted_conditions_cover_the_same_nodes_and_depth_as_find() {
+    let query: Selector = serde_json::from_value(json!({"name":"Late cell"})).unwrap();
+    // Node zero is the root. Exactly reaching either bound is still complete
+    // unless there is an actual unvisited child or sibling.
+    for (deep, last, complete) in [
+        (false, 199, true),
+        (false, 200, true),
+        (false, 250, true),
+        (false, 1023, true),
+        (false, 1024, false),
+        (true, 15, true),
+        (true, 16, true),
+        (true, 24, true),
+        (true, 25, false),
+    ] {
+        let f = Fixture {
+            deep,
+            last,
+            ..Fixture::default()
+        };
+        let found = Tree::inspect(&f, &0, Some(&query)).unwrap();
+        assert_eq!(found.scan_incomplete, !complete);
+        for gone in [false, true] {
+            let sample = Tree::read(&f, &0, Some(&query), None).unwrap();
+            assert_eq!(sample.visited, found.visited, "deep={deep}, last={last}");
+            let result = sample.condition(&query, gone);
+            if complete {
+                let (matched, item) = result.unwrap();
+                assert_eq!(item.is_some(), last >= 250);
+                assert_eq!(matched, item.is_some() != gone);
+            } else {
+                assert!(result.is_err());
+            }
+        }
+    }
+}
+
+#[test]
+fn a_late_duplicate_cannot_be_hidden_by_a_requested_state() {
+    let query: Selector =
+        serde_json::from_value(json!({"name":"Late cell", "toggle":"Off"})).unwrap();
+    let mut f = Fixture {
+        last: 400,
+        ..Fixture::default()
+    };
+    let sample = Tree::read(&f, &0, Some(&query), None).unwrap();
+    assert!(sample.condition(&query, false).unwrap().0);
+    f.duplicate_at = Some(400);
+    let found = Tree::inspect(&f, &0, Some(&query)).unwrap();
+    assert_eq!(found.elements.len(), 1);
+    let sample = Tree::read(&f, &0, Some(&query), None).unwrap();
+    assert!(!sample.scan_incomplete);
+    assert!(sample.condition(&query, false).is_err());
 }
 
 #[test]

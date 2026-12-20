@@ -1,4 +1,4 @@
-//! One transient system-portal grant per PI1 worker. Never use DISPLAY, an
+//! One transient system-portal grant per PI2 worker. Never use DISPLAY, an
 //! unscoped PipeWire socket, or a compositor-private remote-control service.
 mod accessibility;
 mod capture;
@@ -44,21 +44,38 @@ fn pending() -> Result<Value> {
     )
 }
 
-pub(super) struct Wayland(Option<Portal>);
+pub(super) struct Wayland(std::sync::OnceLock<Portal>);
 impl Wayland {
     pub(super) fn detect() -> Option<Self> {
-        detected().then_some(Self(None))
+        detected().then(|| Self(Default::default()))
     }
 
     pub(super) fn check_session(&self, cancelled: &AtomicBool) -> Result<()> {
-        if let Some(portal) = &self.0 {
+        if let Some(portal) = self.0.get() {
             portal.live(cancelled)?;
         }
         Ok(())
     }
 
+    pub(super) fn check_listener(&self, action: &Action, cancelled: &AtomicBool) -> Result<()> {
+        let portal = self
+            .0
+            .get()
+            .context("Wayland portal stopped. Start a new session.")?;
+        portal.live(cancelled)?;
+        if matches!(action, Action::Focus) {
+            ensure!(portal.keyboard, "Wayland focus requires a keyboard grant");
+        } else {
+            ensure!(
+                portal.accessibility.is_some(),
+                "Wayland accessibility unavailable"
+            );
+        }
+        Ok(())
+    }
+
     pub(super) fn execute(
-        &mut self,
+        &self,
         req: Request,
         cancelled: &AtomicBool,
         serve: bool,
@@ -86,7 +103,7 @@ impl Wayland {
                 serve,
                 "Wayland requires a persistent desktop worker (duplex SSH)"
             );
-            ensure!(self.0.is_none(), "Wayland session already started");
+            ensure!(self.0.get().is_none(), "Wayland session already started");
             pending()?;
             let mut portal = Portal::open(pointer, keyboard, cancelled)?;
             if controls {
@@ -95,9 +112,12 @@ impl Wayland {
                 portal.live(cancelled)?;
                 portal.accessibility = accessibility::Access::open().ok();
             }
-            self.0 = Some(portal);
+            ensure!(
+                self.0.set(portal).is_ok(),
+                "Wayland session already started"
+            );
         }
-        let Some(portal) = &self.0 else {
+        let Some(portal) = self.0.get() else {
             ensure!(
                 matches!(req.action, Action::Status),
                 "Wayland portal stopped. Start a new session."

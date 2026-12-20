@@ -23,40 +23,28 @@ pub use overlay::overlay;
 use serde_json::{Value, json};
 use session::Session;
 use std::{
-    ptr::null_mut,
-    sync::atomic::AtomicBool,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use window::{check_window, describe, windows};
 use windows_sys::Win32::{
     Foundation::HWND,
-    System::{
-        Console::{GetStdHandle, STD_INPUT_HANDLE},
-        Pipes::PeekNamedPipe,
-    },
     UI::WindowsAndMessaging::{GetForegroundWindow, IsIconic},
 };
 
-pub(super) fn execute(req: Request, cancelled: &AtomicBool, serve: bool) -> Result<Vec<u8>> {
+pub(super) fn execute(
+    req: Request,
+    cancelled: &Arc<AtomicBool>,
+    watch: Option<&crate::pipe::Subscription>,
+) -> Result<Vec<u8>> {
     let session = Session::begin(req.session)?;
     let desktop = Desktop {
         session,
         lease: req.lease.as_deref().map(Lease::open).transpose()?,
-        watch_pipe: serve
-            && matches!(
-                req.action,
-                Action::Input(_)
-                    | Action::PrepareKeyboard { .. }
-                    | Action::Sequence { .. }
-                    | Action::WaitUntil
-                    | Action::Inspect
-                    | Action::ElementBounds { .. }
-                    | Action::Browser(_)
-                    | Action::Uia { .. }
-                    | Action::Window { .. }
-                    | Action::Clipboard { .. }
-                    | Action::Insert { .. }
-            ),
+        cancelled: Arc::clone(cancelled),
     };
     desktop.live()?;
     let input = matches!(
@@ -75,18 +63,14 @@ pub(super) fn execute(req: Request, cancelled: &AtomicBool, serve: bool) -> Resu
     );
     ensure!(input || req.after.is_none(), "Invalid capture request");
     ensure!(
-        input || req.event_wait.is_none() || matches!(req.action, Action::WaitUntil),
+        req.event_wait.is_none() || matches!(req.action, Action::WaitUntil),
         "Unexpected event wait"
     );
     let mut result = match &req.action {
         Action::Status | Action::Windows | Action::Focus => desktop.status(&req.action)?,
         Action::PrepareKeyboard { auto_activate } => {
             let w = req.guard.as_ref().context("Missing keyboard window")?;
-            let focused = desktop.keyboard_target(
-                Some(w),
-                *auto_activate,
-                crate::receiver::Transition::Initial,
-            )?;
+            let focused = desktop.keyboard_target(Some(w), *auto_activate)?;
             let mut result = desktop.status(&Action::Status)?;
             result["focused"] = focused.snapshot();
             result
@@ -107,7 +91,16 @@ pub(super) fn execute(req: Request, cancelled: &AtomicBool, serve: bool) -> Resu
         )?,
         Action::WaitUntil => {
             let spec = req.event_wait.as_ref().context("Missing desktop event")?;
-            events::Listener::subscribe(&desktop, spec, false)?.wait(&desktop)?
+            let listener = events::Listener::subscribe(&desktop, spec, watch.is_some())?;
+            desktop.live()?;
+            if let Some(sub) = watch {
+                sub.ready(if spec.control.is_some() {
+                    "uia"
+                } else {
+                    "winEvent"
+                })?;
+            }
+            listener.wait(&desktop, watch)?
         }
         Action::Input(_)
         | Action::Browser(_)
@@ -121,13 +114,8 @@ pub(super) fn execute(req: Request, cancelled: &AtomicBool, serve: bool) -> Resu
                 layout(&after.monitors)?;
                 capture::check_area(after.area)?;
             }
-            let listener = req
-                .event_wait
-                .as_ref()
-                .map(|spec| events::Listener::subscribe(&desktop, spec, true))
-                .transpose()?;
             desktop.live()?;
-            let mut value = match &req.action {
+            match &req.action {
                 Action::Uia { element, operation } => uia::act(
                     &desktop,
                     req.guard.as_ref().context("Select a UIA window")?,
@@ -143,7 +131,8 @@ pub(super) fn execute(req: Request, cancelled: &AtomicBool, serve: bool) -> Resu
                     crate::browser::act(input, w, cancelled, || {
                         desktop.live()?;
                         ensure!(
-                            describe(unsafe { GetForegroundWindow() }).as_ref() == Some(w),
+                            describe(unsafe { GetForegroundWindow() })
+                                .is_some_and(|actual| actual.same_snapshot(w)),
                             "Select the foreground window"
                         );
                         Ok(())
@@ -167,20 +156,18 @@ pub(super) fn execute(req: Request, cancelled: &AtomicBool, serve: bool) -> Resu
                     json!({"sent":true,"typeMethod":"replaceSelection","verified":verify_text})
                 }
                 _ => desktop.input(&req)?,
-            };
-            if let Some(listener) = listener {
-                value["waitFor"] = listener.wait(&desktop).map_err(|e| {
-                    anyhow::anyhow!(
-                        "Input dispatched but event wait failed. Observe before retrying: {e}"
-                    )
-                })?;
             }
-            value
         }
     };
     crate::receiver::after(&req.action, &mut result, || {
         crate::receiver::settle(|| desktop.live(), focus::hint, PartialEq::eq)
     })?;
+    if result.get("focusAfter").is_some_and(Value::is_null)
+        && let Some(w) = describe(unsafe { GetForegroundWindow() })
+    {
+        // Foreground alone is not proof of a stable keyboard receiver.
+        result["foregroundWindow"] = w.id.into();
+    }
     if let Some(after) = req.after {
         return (|| -> Result<_> {
             desktop.wait(after.settle_ms)?;
@@ -201,7 +188,7 @@ pub(super) fn execute(req: Request, cancelled: &AtomicBool, serve: bool) -> Resu
 struct Desktop {
     session: Session,
     lease: Option<Lease>,
-    watch_pipe: bool,
+    cancelled: Arc<AtomicBool>,
 }
 impl Desktop {
     fn live(&self) -> Result<()> {
@@ -209,23 +196,11 @@ impl Desktop {
         if let Some(lease) = &self.lease {
             lease.check()?;
         }
-        if self.watch_pipe {
-            // A closed SSH or parent pipe revokes a running gesture. In once
-            // mode the end of stdin is normal and not a cancellation signal.
-            ensure!(
-                unsafe {
-                    PeekNamedPipe(
-                        GetStdHandle(STD_INPUT_HANDLE),
-                        null_mut(),
-                        0,
-                        null_mut(),
-                        null_mut(),
-                        null_mut(),
-                    )
-                } != 0,
-                "Computer input cancelled: worker disconnected"
-            );
-        }
+        // The PI2 reader owns stdin and signals EOF independently of input.
+        ensure!(
+            !self.cancelled.load(Ordering::Acquire),
+            "Computer input cancelled: worker disconnected"
+        );
         Ok(())
     }
     fn until(&self, end: Instant) -> Result<()> {

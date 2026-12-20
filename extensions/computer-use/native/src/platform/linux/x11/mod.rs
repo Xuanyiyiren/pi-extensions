@@ -73,7 +73,10 @@ pub(super) fn execute(req: Request, cancelled: &AtomicBool, serve: bool) -> Resu
             let w = req.guard.as_ref().context("Select a window")?;
             crate::browser::act(input, w, cancelled, || {
                 desktop.live()?;
-                ensure!(desktop.focus()?.0 == *w, "Select the foreground window");
+                ensure!(
+                    desktop.focus()?.0.same_snapshot(w),
+                    "Select the foreground window"
+                );
                 Ok(())
             })?
         }
@@ -87,7 +90,7 @@ pub(super) fn execute(req: Request, cancelled: &AtomicBool, serve: bool) -> Resu
             verify_text,
         } => desktop.insert(text, focus_id, *verify_text)?,
         Action::Input(_) | Action::Sequence { .. } => {
-            let targets = req.targets(|w| desktop.check_window(Some(w)))?;
+            let targets = req.targets(|w| desktop.live_window(w))?;
             let (steps, sequence) = req.input_steps()?;
             desktop.input(steps, targets, &req.monitors, sequence)?
         }

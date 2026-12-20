@@ -2,7 +2,11 @@ import { setTimeout as delay } from "node:timers/promises";
 import { read as decodePng, write as encodePng } from "pngjs/lib/png-sync.js";
 import type { Args } from "./computer.ts";
 import type { Rect } from "./coordinates.ts";
-import { checkedFocus, waylandWindow, type Desktop, type WindowInfo } from "./desktop.ts";
+import { checkedFocus, decode, waylandWindow, type Desktop, type WindowInfo } from "./desktop.ts";
+import type { Target } from "./transport.ts";
+import type { Subscription } from "./worker.ts";
+
+export interface WatchRegistration { signal: AbortSignal; ready(): void }
 
 export interface Result { data: object; png?: Buffer }
 interface Frame { area: Rect; pixels: Buffer }
@@ -10,7 +14,7 @@ export interface Observation {
   readonly persistent?: boolean;
   readonly wayland?: boolean;
   capture(signal?: AbortSignal): Promise<Result>;
-  probe(action: "windows" | "focus", signal?: AbortSignal): Promise<Desktop>;
+  probe(action: "status" | "windows" | "focus", signal?: AbortSignal): Promise<Desktop>;
   find(window: string, control: NonNullable<Args["control"]>, signal?: AbortSignal): Promise<Result>;
 }
 
@@ -146,12 +150,12 @@ type ControlCondition = "controlAppeared" | "controlGone" | "controlState";
 function isControl(condition: unknown): condition is ControlCondition {
   return condition === "controlAppeared" || condition === "controlGone" || condition === "controlState";
 }
-function validWindow(window: string, windows: boolean) {
+export function validWindow(window: string, windows: boolean) {
   return typeof window === "string" && (/^\d{1,20}$/.test(window) || (!windows && (/^0x[0-9a-f]{1,8}$/i.test(window) || waylandWindow(window))));
 }
 
 function controlWait(condition: ControlCondition, window: string | undefined, control: Args["control"], windows: boolean, timing: Timing): EventWait {
-  if (!window || !validWindow(window, windows)) throw new Error("Control waits require a window ID");
+  if (!window) throw new Error("Control waits require a window ID");
   if (!control || (!control.name && !control.automationId)) throw new Error("Specify an exact control name or automationId");
   const { name, automationId, role, enabled, selected, toggle } = control;
   if (Object.keys(control).some(k => !["name", "automationId", "role", "enabled", "selected", "toggle"].includes(k)) ||
@@ -167,6 +171,8 @@ function controlWait(condition: ControlCondition, window: string | undefined, co
 interface Timing { timeoutMs: number; intervalMs: number; stableMs?: number }
 export interface EventWait extends Timing {
   condition: NonNullable<Args["condition"]> | "foregroundChanged";
+  // Internal pre-input baseline for a sequence binding, never a tool argument.
+  excludeIds?: string[];
   control?: Args["control"];
   title?: string;
   window?: string;
@@ -177,48 +183,44 @@ export function visual(wait?: EventWait) {
   return wait?.condition === "changed" || wait?.condition === "stable";
 }
 
-// Both APIs use the same predicates. Only attached waits take a pre-input
-// baseline. Validate the entire request before preparing or sending input.
-export function waitSpec(args: Args, windows: boolean): EventWait | undefined {
-  const spec = args.waitFor;
-  if (spec === undefined && args.action !== "waitUntil") return;
-  if (spec !== undefined && (!spec || typeof spec !== "object" || !spec.event || ["window", "windowGone", "foreground"].includes(spec.event))) {
-    throw new Error("Unknown waitFor event");
-  }
-  const condition = spec?.event === "windowOpened" ? "window" : spec?.event === "windowClosed" ? "windowGone"
-    : spec ? spec.event : args.condition;
-  if (!condition) throw new Error("Specify a waitUntil condition");
-  const options = spec ?? args;
-  const { title, window } = options;
-  const allowed = spec ? ["event", "timeoutMs", "intervalMs"] : ["action", "condition", "timeoutMs", "intervalMs"];
+// A watch requires a transition from its own baseline. A queue barrier
+// checks the current state and may succeed without any transition.
+export function waitSpec(args: Args, windows: boolean, declared?: ReadonlySet<string>): EventWait | undefined {
+  const watch = args.action === "watch";
+  if (!watch && args.action !== "waitUntil") return;
+  const { title, window, event } = args;
+  const condition = !watch ? args.condition : event === "windowOpened" ? "window" : event === "windowClosed" ? "windowGone" : event;
+  if (!condition) throw new Error(watch ? "Specify a watch event" : "Specify a waitUntil condition");
+  const allowed = ["action", watch ? "event" : "condition", "timeoutMs", "intervalMs"];
   const only = (...fields: string[]) => {
-    const extra = Object.keys(options).find(k => !allowed.includes(k) && !fields.includes(k));
+    const extra = Object.keys(args).find(k => !allowed.includes(k) && !fields.includes(k));
     if (extra) throw new Error(`Unexpected ${condition} wait field: ${extra}`);
   };
   const pixels = condition === "changed" || condition === "stable";
   const timing = {
-    timeoutMs: bounded(options.timeoutMs ?? 5000, 50, 30_000, "timeoutMs"),
-    intervalMs: bounded(options.intervalMs ?? (windows && !pixels ? 1000 : 250), 50, 5000, "intervalMs"),
+    timeoutMs: bounded(args.timeoutMs ?? 5000, 50, 30_000, "timeoutMs"),
+    intervalMs: args.intervalMs === undefined && !pixels ? 0 : bounded(args.intervalMs ?? 250, 50, 5000, "intervalMs"),
   };
   if (pixels) {
-    only(...(condition === "stable" ? ["stableMs"] : []), ...(spec ? [] : ["captureAfter", "minChangedPixels", "minChangedWidth", "minChangedHeight", "tolerance", "verifyRegions"]));
-    if (condition === "stable" && args.verifyRegions && !args.verifyChange) throw new Error("For stable, verifyRegions requires verifyChange");
+    only(condition === "stable" ? "stableMs" : "verifyRegions", "captureAfter", "minChangedPixels", "minChangedWidth", "minChangedHeight", "tolerance");
     if (!args.captureAfter) throw new Error("Specify captureAfter for a visual wait");
-    return { condition, ...timing, ...(condition === "stable" && { stableMs: bounded(options.stableMs ?? 500, 50, 30_000, "stableMs") }) };
+    return { condition, ...timing, ...(condition === "stable" && { stableMs: bounded(args.stableMs ?? 500, 50, 30_000, "stableMs") }) };
+  }
+  if (window !== undefined && !validWindow(window, windows) && !declared?.has(window)) {
+    throw new Error(isControl(condition) ? "Control waits require a window ID" : "Invalid wait window ID");
   }
   if (isControl(condition)) {
     only("window", "control");
-    return controlWait(condition, window ?? args.window, options.control, windows, timing);
+    return controlWait(condition, window, args.control, windows, timing);
   }
   if (condition === "focusChanged") {
-    only(...(spec ? [] : ["focusId"]));
-    if (!spec && !args.focusId) throw new Error("Specify the previous focusId");
-    return { condition, ...timing, ...(!spec && { focusId: args.focusId }) };
+    only(...(watch ? [] : ["focusId"]));
+    if (!watch && !args.focusId) throw new Error("Specify the previous focusId");
+    return { condition, ...timing, ...(!watch && { focusId: args.focusId }) };
   }
   if (!["window", "windowGone", "foreground", "foregroundChanged"].includes(condition)) throw new Error("Unknown wait condition");
   only("window", "title");
   if (title !== undefined && (typeof title !== "string" || !title.trim() || title.length > 240)) throw new Error("Invalid wait title");
-  if (window !== undefined && !validWindow(window, windows)) throw new Error("Invalid wait window ID");
   if (condition !== "foregroundChanged" && !window && !title) throw new Error("Specify a window ID or title substring");
   return { condition, title, window, ...timing };
 }
@@ -239,10 +241,11 @@ export function eventResult(data: any, wait: EventWait) {
   return { ...data, condition: wait.condition };
 }
 
-interface Prior { ids?: Set<string>; focusId?: string; foreground?: string; frame?: Frame }
+interface Prior { ids?: Set<string>; focusId?: string; foreground?: string }
 
-function matches(w: WindowInfo, spec: EventWait) {
-  return (!spec.window || w.id === spec.window) && (!spec.title || w.title.toLowerCase().includes(spec.title.toLowerCase()));
+export function matches(w: WindowInfo, spec: EventWait) {
+  return !spec.excludeIds?.includes(w.id) && (!spec.window || w.id === spec.window) &&
+    (!spec.title || w.title.toLowerCase().includes(spec.title.toLowerCase()));
 }
 
 async function windowsMatching(spec: EventWait, observe: Observation, requireComplete: boolean, signal?: AbortSignal) {
@@ -279,9 +282,9 @@ async function controlSample(spec: EventWait, observe: Observation, signal?: Abo
   return { matched, data: { window: { id: spec.window }, control: item ?? null } };
 }
 
-// The fallback observes state transitions, not OS notifications. No input is
-// sent if we cannot establish the requested starting state.
-export async function beforeWait(spec: EventWait, observe: Observation): Promise<Prior> {
+// An invalidation cannot prove a match. Subscribe first, then establish the
+// baseline under the same grants and guards as every subsequent observation.
+async function beforeWait(spec: EventWait, observe: Observation): Promise<Prior> {
   if (spec.control) {
     if ((await controlSample(spec, observe)).matched) throw new Error("Control condition already met before input. Inspect again.");
   } else if (spec.condition === "window" || spec.condition === "windowGone") {
@@ -300,12 +303,94 @@ export async function beforeWait(spec: EventWait, observe: Observation): Promise
   return {};
 }
 
-export async function pollWait(args: Comparison, spec: EventWait, signal: AbortSignal, observe: Observation, prior: Prior = {}) {
+class Changes {
+  signals = 0;
+  private dirty = false;
+  private error?: Error;
+  private wake?: () => void;
+  pulse = () => { this.signals++; this.dirty = true; this.wake?.(); };
+  fail(error: Error) { this.error = error; this.wake?.(); }
+  check() { if (this.error) throw this.error; }
+  async next(ms: number, signal: AbortSignal, subscription: Subscription) {
+    signal.throwIfAborted();
+    if (!this.error && !this.dirty) {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      const wake = () => resolve();
+      const timer = setTimeout(wake, Math.ceil(ms));
+      this.wake = wake;
+      signal.addEventListener("abort", wake, { once: true });
+      await promise;
+      signal.removeEventListener("abort", wake);
+      clearTimeout(timer);
+      this.wake = undefined;
+    }
+    signal.throwIfAborted();
+    this.check();
+    // Re-arm *before* reading. A change during the probe remains pending.
+    if (!this.dirty) return false;
+    this.dirty = false;
+    subscription.arm();
+    return true;
+  }
+}
+
+export async function observeCondition(target: Target, args: Comparison, spec: EventWait, signal: AbortSignal,
+  observe: Observation, lease: string | undefined, event?: Args["event"], registration?: WatchRegistration): Promise<Result> {
+  const watch = event !== undefined;
+  const stop = registration ? AbortSignal.any([signal, registration.signal]) : signal;
+  stop.throwIfAborted();
+  if (watch && !target.persistent) throw new Error("watch requires a persistent desktop worker (duplex SSH)");
+  const changes = new Changes();
+  let sub: Subscription | undefined;
+  const cancel = () => {
+    sub?.cancel();
+    sub = undefined;
+  };
+  try {
+    if (target.windowsEvents && !visual(spec)) {
+      const request = { action: "waitUntil", eventWait: nativeWaitSpec(spec), lease };
+      let raw: Buffer;
+      if (watch) {
+        if (!target.listen) throw new Error("Windows event subscription unavailable");
+        sub = await target.listen(request, signal, changes.pulse);
+        stop.throwIfAborted();
+        if (sub.source !== (spec.control ? "uia" : "winEvent")) throw new Error("Invalid Windows subscription");
+        stop.addEventListener("abort", cancel, { once: true });
+        registration?.ready();
+        raw = await sub.result;
+      } else raw = await target.invoke(request, signal);
+      stop.throwIfAborted();
+      return { data: { ...eventResult(decode(raw), spec), ...(watch && { event }) } };
+    }
+    if (!visual(spec) && target.persistent && target.listen) {
+      const action = spec.control ? "inspect" : spec.condition === "focusChanged" ? "focus" : "windows";
+      sub = await target.listen({ action, watchWindow: spec.control ? spec.window : undefined, lease }, signal, changes.pulse);
+      if (sub.source === "sample") { await sub.result; sub = undefined; }
+      else {
+        if (!["atspi", "x11", "ax"].includes(sub.source)) throw new Error("Invalid desktop subscription");
+        void sub.result.then(() => changes.fail(new Error("Desktop event subscription ended")), error => changes.fail(error));
+      }
+    } else if (watch && !visual(spec)) throw new Error("Desktop event subscription unavailable");
+    stop.throwIfAborted();
+    const prior = watch && !visual(spec) ? await beforeWait(spec, observe) : {};
+    stop.throwIfAborted();
+    changes.check();
+    if (watch && !visual(spec)) registration?.ready();
+    const { capture, data } = await observeSamples(args, spec, signal, stop, observe, prior, changes, sub, watch, registration);
+    return { data: { ...capture?.data, ...data, ...(watch && { event }) }, png: capture?.png };
+  } finally {
+    stop.removeEventListener("abort", cancel);
+    cancel();
+  }
+}
+
+async function observeSamples(args: Comparison, spec: EventWait, signal: AbortSignal, stop: AbortSignal, observe: Observation,
+  prior: Prior, changes: Changes, sub: Subscription | undefined, watch: boolean, registration?: WatchRegistration) {
   const { condition, timeoutMs, intervalMs } = spec;
   const start = performance.now();
   const elapsed = () => performance.now() - start;
-  let samples = 0, quietSince = 0;
-  let baseline = condition === "changed" ? prior.frame : undefined;
+  let samples = watch && !visual(spec) ? 1 : 0, quietSince = 0;
+  let baseline: Frame | undefined;
   let capture: Result | undefined;
   let focus: ReturnType<typeof checkedFocus> | undefined;
   let details: object = {};
@@ -317,15 +402,13 @@ export async function pollWait(args: Comparison, spec: EventWait, signal: AbortS
   async function sample() {
     if (visual(spec)) {
       capture = await observe.capture(poll);
-      // The first capture binds region expressions. Stability still measures
-      // the entire crop; region assertions apply to the final verification.
-      const thresholds = condition === "stable" && args.verifyRegions ? { ...args, verifyRegions: undefined } : args;
-      const current = frame(capture, thresholds);
+      // The first capture binds region expressions for a changed wait.
+      const current = frame(capture, args);
       if (!baseline) {
         baseline = current;
         quietSince = elapsed();
       } else {
-        const diff = compare(baseline, current, thresholds);
+        const diff = compare(baseline, current, args);
         details = diff;
         if (condition === "changed") matched = diff.changed;
         else if (diff.changed) {
@@ -354,20 +437,36 @@ export async function pollWait(args: Comparison, spec: EventWait, signal: AbortS
       details = { focusId: focus.focusId, window: focus.window };
     }
   }
+  // Native events sleep until a change. One late reconciliation covers a
+  // provider missing a notification. No periodic reads unless requested.
+  const reconcile = timeoutMs - Math.min(150, timeoutMs / 5);
+  let finalRead = false;
   try {
     while (elapsed() < timeoutMs) {
-      poll.throwIfAborted();
+      if (samples) {
+        const left = timeoutMs - elapsed();
+        if (sub) {
+          const ms = Math.min(intervalMs || left, left, finalRead ? left : Math.max(0, reconcile - elapsed()));
+          const signalled = await changes.next(ms, stop, sub);
+          if (!signalled && !intervalMs && finalRead) break;
+          if ((!signalled && !intervalMs) || elapsed() >= reconcile) finalRead = true;
+        } else await delay(Math.ceil(Math.min(intervalMs || 250, left)), undefined, { signal: stop });
+        if (elapsed() >= timeoutMs) break;
+      }
+      stop.throwIfAborted();
       await sample();
       samples++;
-      signal.throwIfAborted();
+      stop.throwIfAborted();
+      changes.check();
       if (elapsed() >= timeoutMs) { matched = false; break; }
+      if (watch && visual(spec) && samples === 1) registration?.ready();
       if (matched) break;
-      await delay(Math.min(intervalMs, timeoutMs - elapsed()), undefined, { signal: poll });
     }
   } catch (error) {
-    signal.throwIfAborted();
+    stop.throwIfAborted();
     if (!deadline?.aborted) throw error;
   }
-  signal.throwIfAborted();
-  return { capture, focus, data: { ...details, source: "poll", condition, matched, timedOut: !matched, waitedMs: Math.round(elapsed()), samples } };
+  stop.throwIfAborted();
+  return { capture, data: { ...details, source: sub?.source ?? "sample", signals: changes.signals,
+    condition, matched, timedOut: !matched, waitedMs: Math.round(elapsed()), samples } };
 }

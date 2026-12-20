@@ -3,6 +3,7 @@
 mod browser;
 mod controls;
 mod hud;
+mod pipe;
 mod plan;
 mod platform;
 mod protocol;
@@ -20,15 +21,16 @@ fn run() -> Result<()> {
         Some("serve") => true,
         Some("once") => false,
         Some("version") => {
-            println!("pi-computer {} PI1", env!("CARGO_PKG_VERSION"));
+            println!("pi-computer {} PI2", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
         _ => bail!("Usage: pi-computer serve|once|overlay|version"),
     };
-    protocol::run(
+    pipe::run(
         io::stdin().lock(),
-        io::stdout().lock(),
+        io::stdout(),
         serve,
+        &cancelled,
         platform::worker(&cancelled, serve),
     )
 }

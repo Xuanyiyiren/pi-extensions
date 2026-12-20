@@ -15,8 +15,10 @@ use futures_lite::{
     future::{block_on, or, poll_once},
 };
 use std::{
-    cell::{Cell, RefCell},
-    sync::atomic::AtomicBool,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use zbus::{MatchRule, MessageStream, connection::Builder, message::Type};
@@ -29,8 +31,8 @@ enum Grant {
 pub(super) struct Portal {
     grant: Grant,
     cast: Screencast,
-    revocations: RefCell<[MessageStream; 2]>,
-    stopped: Cell<bool>,
+    revocations: Mutex<[MessageStream; 2]>,
+    stopped: AtomicBool,
     node: u32,
     logical: Option<(i32, i32)>,
     pub(super) accessibility: Option<Access>,
@@ -165,8 +167,8 @@ impl Portal {
         Ok(Self {
             grant,
             cast,
-            revocations: RefCell::new([closed, changed]),
-            stopped: Cell::new(false),
+            revocations: Mutex::new([closed, changed]),
+            stopped: AtomicBool::new(false),
             node: stream.pipe_wire_node_id(),
             logical,
             screen: Rect {
@@ -183,16 +185,15 @@ impl Portal {
 
     pub(super) fn live(&self, cancelled: &AtomicBool) -> Result<()> {
         check_pipe(cancelled, true)?;
-        if self
-            .revocations
-            .borrow_mut()
+        let mut revocations = self.revocations.lock().unwrap();
+        if revocations
             .iter_mut()
             .any(|stream| block_on(poll_once(stream.next())).is_some())
         {
-            self.stopped.set(true);
+            self.stopped.store(true, Ordering::Release);
         }
         ensure!(
-            !self.stopped.get(),
+            !self.stopped.load(Ordering::Acquire),
             "Wayland portal stopped: sharing ended or the session bus disconnected"
         );
         Ok(())
@@ -200,7 +201,7 @@ impl Portal {
 
     fn checked<T>(&self, reply: ashpd::Result<T>) -> Result<T> {
         reply.map_err(|e| {
-            self.stopped.set(true);
+            self.stopped.store(true, Ordering::Release);
             anyhow::anyhow!("Wayland portal stopped: {e}")
         })
     }
@@ -269,7 +270,7 @@ impl Portal {
 impl Drop for Portal {
     fn drop(&mut self) {
         // Do not auto-start a replacement portal just to close a dead grant.
-        if self.stopped.get() {
+        if self.stopped.load(Ordering::Acquire) {
             return;
         }
         block_on(or(

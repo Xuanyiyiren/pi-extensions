@@ -1,5 +1,5 @@
 use super::*;
-use crate::protocol::{self, Command};
+use crate::protocol::Command;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::value::to_raw_value;
 use std::{
@@ -524,7 +524,7 @@ fn next(socket: &mut WebSocket<TcpStream>) -> Value {
     serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap()
 }
 #[test]
-fn browser_only_pi1_uses_fixed_methods_and_never_follows_advertised_urls() -> Result<()> {
+fn browser_only_pi2_uses_fixed_methods_and_never_follows_advertised_urls() -> Result<()> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let port = listener.local_addr()?.port();
     let mock = thread::spawn(move || {
@@ -573,19 +573,32 @@ fn browser_only_pi1_uses_fixed_methods_and_never_follows_advertised_urls() -> Re
         json!({"action":"browserFind","port":port,"tab":"abc-123","control":{"role":"button"}}),
     );
     let mut out = Vec::new();
-    let dispatch = |req| match req {
+    let dispatch = |req, _: Option<&crate::pipe::Subscription>| match req {
         Command::Browser(query) => execute(query, &AtomicBool::new(false)),
         _ => panic!("browser request touched the desktop"),
     };
-    protocol::run(tabs.as_bytes(), &mut out, false, dispatch)?;
+    crate::pipe::run(
+        tabs.as_bytes(),
+        &mut out,
+        false,
+        &AtomicBool::new(false),
+        dispatch,
+    )?;
     assert_eq!(
         serde_json::from_slice::<Value>(&out)?,
         json!({"tabs":[{"id":"extension","title":"Extension"},{"id":"newtab","title":"New tab"},{"id":"abc-123","title":"A tab"}]})
     );
     out.clear();
-    protocol::run(query.repeat(2).as_bytes(), &mut out, true, dispatch)?;
+    let requests = format!("1 call {query}2 call {query}");
+    crate::pipe::run(
+        requests.as_bytes(),
+        &mut out,
+        true,
+        &AtomicBool::new(false),
+        dispatch,
+    )?;
     let result = String::from_utf8(out)?;
-    assert!(result.contains("\"focused\":true") && result.contains("!Cannot read browser"));
+    assert!(result.contains("\"focused\":true") && result.contains("\nCannot read browser"));
     assert!(!result.contains("hidden"));
     mock.join().unwrap();
     Ok(())

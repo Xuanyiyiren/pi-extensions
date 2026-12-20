@@ -359,7 +359,7 @@ pub(super) fn run(d: &Desktop, req: &Request) -> Result<Value> {
     if !req.monitors.is_empty() {
         layout(&req.monitors)?;
     }
-    let targets = req.targets(|w| check_window(Some(w), None))?;
+    let targets = req.targets(super::window::live_window)?;
     let mut gesture = Gesture {
         d,
         guard: targets.default,

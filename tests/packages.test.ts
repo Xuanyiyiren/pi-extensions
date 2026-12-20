@@ -324,7 +324,7 @@ test("root dist contains complete minified publish staging packages", async () =
   assert.equal(computerStage.dependencies, undefined);
   assert.equal(computerStage.devDependencies, undefined);
   for (const peer of ["@earendil-works/pi-ai", "@earendil-works/pi-coding-agent", "@earendil-works/pi-tui", "typebox"]) {
-    assert.equal(computerStage.peerDependencies[peer], "*");
+    assert.equal(computerStage.peerDependencies[peer], peer === "@earendil-works/pi-coding-agent" ? ">=1.5.0" : "*");
     assert.equal(computerStage.peerDependenciesMeta[peer].optional, true);
   }
   const map = JSON.parse(await readFile(new URL("../dist/computer-use/index.min.js.map", import.meta.url), "utf8"));

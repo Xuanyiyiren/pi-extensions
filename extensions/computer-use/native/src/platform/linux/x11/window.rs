@@ -60,7 +60,7 @@ impl Desktop<'_> {
         )?;
         ensure!(
             clients.contains(&id)
-                && (self.window(id).as_ref().ok() == Some(guard)
+                && (self.window(id).is_ok_and(|w| w.same_frame(guard))
                     || matches!(op, WindowOp::Activate | WindowOp::Restore)
                         && self.minimized()?.contains(guard)),
             "Managed window changed. Observe again."
@@ -140,6 +140,13 @@ impl Desktop<'_> {
         }
         Ok(Window {
             id: format!("{id:#x}"),
+            // Optional client metadata. A change (including disappearance)
+            // invalidates the guard even if the server reused the same XID.
+            pid: self
+                .property(id, self.atom(b"_NET_WM_PID")?, AtomEnum::CARDINAL, 1)?
+                .first()
+                .copied()
+                .unwrap_or_default(),
             title,
             bounds: Rect {
                 x: pos.dst_x,
@@ -150,12 +157,17 @@ impl Desktop<'_> {
         })
     }
 
+    pub(super) fn live_window(&self, guard: &Window) -> Result<Window> {
+        self.window(window_id(guard)?)
+            .ok()
+            .filter(|w| w == guard)
+            .context("Window changed. Observe again.")
+    }
     pub(super) fn check_window(&self, guard: Option<&Window>) -> Result<()> {
         if let Some(guard) = guard {
-            let id = window_id(guard)?;
             ensure!(
-                self.window(id).is_ok_and(|current| current == *guard),
-                "Window changed. Observe again."
+                self.live_window(guard)?.bounds == guard.bounds,
+                "Window moved or resized after planning. Observe again."
             );
         }
         Ok(())
@@ -190,10 +202,13 @@ impl Desktop<'_> {
             allowed,
             || {
                 self.live()?;
-                self.check_window(Some(w))?;
+                self.live_window(w)?;
                 Ok(self.focus().is_ok_and(|(active, _)| active == *w))
             },
-            || self.manage(w, &WindowOp::Activate).map(|_| true),
+            || {
+                self.manage(&self.live_window(w)?, &WindowOp::Activate)
+                    .map(|_| true)
+            },
         )
         .map(drop)
     }

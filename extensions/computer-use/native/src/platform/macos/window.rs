@@ -53,6 +53,7 @@ pub(super) fn list_windows(scope: CGWindowListOption) -> Result<Vec<(i32, Window
                 pid,
                 Window {
                     id: id.to_string(),
+                    pid: pid.try_into().context("Invalid window process")?,
                     title: title.chars().take(240).collect(),
                     bounds: rect(r)?,
                 },
@@ -61,11 +62,18 @@ pub(super) fn list_windows(scope: CGWindowListOption) -> Result<Vec<(i32, Window
     }
     Ok(result)
 }
+pub(super) fn live_window(expected: &Window) -> Result<Window> {
+    windows()?
+        .into_iter()
+        .map(|(_, w)| w)
+        .find(|w| w == expected)
+        .context("Window changed. Observe again.")
+}
 pub(super) fn check_window(guard: Option<&Window>, at: Option<Point>) -> Result<()> {
     let Some(w) = guard else { return Ok(()) };
     let stack = windows()?;
     ensure!(
-        stack.iter().any(|(_, v)| v == w),
+        stack.iter().any(|(_, v)| v.same_frame(w)),
         "Window changed. Observe again."
     );
     if let Some((x, y)) = at {

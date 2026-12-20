@@ -5,13 +5,13 @@ use super::{
     keys::{Keys, key, mapped_scans, typing},
     lease::timestamp,
     uia,
-    window::{check_point, check_window, describe},
+    window::{check_point, check_window},
 };
 use crate::{
     hud::Point,
     plan::validate,
     protocol::{Button, Pointer, Request, Step, Window},
-    receiver::{DocumentPin, Transition},
+    receiver::DocumentPin,
 };
 use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
@@ -189,23 +189,6 @@ impl Desktop {
         validate(steps, &req.monitors, sequence, |c| {
             validate_chord(&c.windows)
         })?;
-        for step in steps {
-            if let Step::Key {
-                pin_title: Some(rule),
-                ..
-            }
-            | Step::Type {
-                pin_title: Some(rule),
-                ..
-            }
-            | Step::Paste {
-                pin_title: Some(rule),
-                ..
-            } = step
-            {
-                rule.validate()?;
-            }
-        }
         if !req.monitors.is_empty() {
             layout(&req.monitors)?;
         }
@@ -218,7 +201,7 @@ impl Desktop {
             self.lease.is_some() || !modified,
             "Windows pointer modifiers require the control indicator"
         );
-        let targets = req.targets(|w| check_window(Some(w)))?;
+        let targets = req.targets(super::window::live_window)?;
         let mut input = Input {
             desktop: self,
             req,
@@ -228,34 +211,20 @@ impl Desktop {
             up: 0,
             mods: 0,
         };
-        let mut previous = None;
         for (i, step) in steps.iter().enumerate() {
             let activate = targets.may_activate(steps, i);
-            let mut transition = Transition::Initial;
             if !matches!(step, Step::Wait { .. }) {
                 let expected = targets.at(i);
                 let keyboard = matches!(
                     step,
                     Step::Key { .. } | Step::Type { .. } | Step::Paste { .. }
                 );
-                let same = expected.is_some() && previous == expected;
-                if same && keyboard && !activate {
-                    // Retain only a frame verified during this keyboard chain.
-                    transition = Transition::Continue;
-                } else {
+                if !keyboard || activate || input.guard.as_ref() != expected {
                     input.document = None;
                     input.guard = expected.cloned();
-                    if same
-                        && !keyboard
-                        && let Some(active) = describe(unsafe { GetForegroundWindow() })
-                        && expected.is_some_and(|w| w.edit_marker_changed(&active))
-                    {
-                        input.guard = Some(active);
-                    }
                 }
-                previous = expected;
             }
-            if let Err(error) = input.step(step, activate, transition) {
+            if let Err(error) = input.step(step, activate) {
                 input.release()?;
                 if sequence {
                     bail!("Step {}: {error}", i + 1);
@@ -369,7 +338,7 @@ impl Input<'_> {
         send(&[motion((x, y), true)?])?;
         Ok((x, y))
     }
-    fn step(&mut self, step: &Step, auto_activate: bool, transition: Transition<'_>) -> Result<()> {
+    fn step(&mut self, step: &Step, auto_activate: bool) -> Result<()> {
         self.desktop.live()?;
         let p = match step {
             Step::Wait { ms } => return self.desktop.wait(*ms),
@@ -379,17 +348,17 @@ impl Input<'_> {
             }
             Step::Key {
                 focus_id,
-                pin_title,
+                pin_document,
                 ..
             }
             | Step::Type {
                 focus_id,
-                pin_title,
+                pin_document,
                 ..
             }
             | Step::Paste {
                 focus_id,
-                pin_title,
+                pin_document,
                 ..
             } => {
                 let sequence = matches!(self.req.action, crate::protocol::Action::Sequence { .. });
@@ -400,12 +369,7 @@ impl Input<'_> {
                 {
                     focus::prepared(w)?
                 } else {
-                    let transition = self
-                        .document
-                        .as_ref()
-                        .map_or(transition, |pin| Transition::Pinned(&pin.rule));
-                    self.desktop
-                        .keyboard_target(guard, auto_activate, transition)?
+                    self.desktop.keyboard_target(guard, auto_activate)?
                 };
                 ensure!(
                     focus_id.as_ref().is_none_or(|id| *id == target.focus_id),
@@ -417,7 +381,7 @@ impl Input<'_> {
                         frame,
                         &target.window,
                         &target.focus_id,
-                        pin_title.as_ref(),
+                        *pin_document,
                         || uia::document_tab(self.desktop, &target),
                     )?;
                 }

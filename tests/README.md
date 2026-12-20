@@ -64,6 +64,11 @@ codes), see [e2e/README.md](../e2e/README.md).
 The default suite tests geometry, desktop routing, explicit and automatic
 session starts, indicator failures, tool stop, agent completion, Esc, SSH
 disconnects, view-only limits and capture storage with fake desktops.
+`tests/computer-queue.test.ts` exercises FIFO ordering, watch registration,
+coalesced notifications, cancellation, task receipts and Pi turn boundaries
+with a scripted provider. It checks that a visual decision gets its PNG without
+an extra model request, while independent work and watches can proceed during
+dispatch. It never contacts a model service.
 `tests/computer-assets.test.ts` simulates npm downloads for all six target
 versions of the single native package, with cold and warm SSH caches, offline
 reuse, concurrent requests, cancellation, invalid archives and hash mismatches.
@@ -75,7 +80,7 @@ bootstrap parsing on another OS.
 
 macOS CI builds and ad hoc signs both native architectures with the Apple
 SDK. It checks Mach-O headers and digests, tests RGB encoding offscreen,
-and runs local and SSH-style PI1 requests with a revoked lease before any
+and runs local and SSH-style PI2 requests with a revoked lease before any
 access to the graphical session. The SSH cache tests use a temporary home.
 To run the native subset on
 macOS 14+ with Rust and a recent SDK:
@@ -93,12 +98,13 @@ the primary display over a static background, at least 64 points from each
 edge. This displays the actual indicator, checks focus and capture exclusion,
 then revokes the lease. It does not click or type and is not enabled in CI.
 
-Windows CI also builds the native worker, runs Rust tests for PI1 requests,
+Windows CI also builds the native worker, runs Rust tests for PI2 requests,
 keyboard and pointer encoding, WTS guards, shared leases and UIA event sinks.
 A deliberately wrong session ID tests local and PowerShell-launched binaries,
 including UIA requests, without interacting with a desktop. Portable Rust tests
 also check the UTF-16 reference format, password subtree exclusion,
-bounded traversal, ambiguity, selection and toggle state. The
+the shared directed search and wait limits (including the first node past
+unfiltered inspection), late duplicate matches, selection and toggle state. The
 cache test uses a temporary directory with the real ACL and hash checks. To
 run this subset in PowerShell on Windows:
 
@@ -142,14 +148,14 @@ for each default-speed sample, then `sendInput` for explicitly paced text.
 It also checks Tab/Shift+Tab focus changes, refusal of a stale pin and a
 window-scoped sequence that follows focus into a second edit control. The
 second control schedules a dirty marker during keyboard preparation, then
-changes the document title to verify that only the marker is tolerated without
-an independently pinned document and selected tab. Portable tests cover guarded
-title changes, loss of either identity, stable receiver sampling, and collection
+renames the same frame. Both updates must preserve its ID and field pin.
+Portable tests cover guarded title changes, loss of an independently pinned
+document or tab, stable receiver sampling, and collection
 searches that cannot establish absence. Use synthetic controls and capabilities,
 not process-name fixtures or program-specific shortcuts.
 Run separately with the desired IME states; the test never changes the IME.
 Portable Rust tests inspect the actual Windows keyboard packets without sending
-anything. The default JS tests check the same input across the PI1 boundary.
+anything. The default JS tests check the same input across the PI2 boundary.
 
 For clipboard tests use **only a disposable, unlocked Windows VM** with
 clipboard sharing, history and synchronization disabled, no other foreground
@@ -168,7 +174,7 @@ click target revalidation, stale container references, result budgets, password
 field omission, editable and shadow trees, and HTTP redirect rejection.
 The separate Linux headless test starts its own temporary Chromium profile on
 an ephemeral port. It exercises the real binary with an empty `PATH`, local
-PI1 and both SSH-style transports, without an X server or Node on the target.
+PI2 and both SSH-style transports, without an X server or Node on the target.
 It tests tag and ARIA queries, scoped reads, relative links, Unicode text
 fragments and all 225 results across both row- and byte-limited pages.
 Set `PI_TEST_CHROMIUM` to use an executable other than `chromium`.
@@ -193,6 +199,9 @@ the visible banner without unmapping any indicator window (using `xev`), button
 release after pressing Esc during a drag, and indicator cleanup on tool stop
 and agent completion. The GTK test checks window management, native Unicode
 insertion, X11 clipboard ownership, password exclusion and stale references.
+The event tests require real X11 and AT-SPI signals, not just a match at the
+deadline. A GTK label must change during a running sequence and again after
+the last click, with no duplicate input.
 The GTK and Chromium fixtures check focus hints from real clicks, keyboard
 shortcuts and sequences against the resulting field or a separate `focus`.
 The GTK fixture uses the isolated display's clipboard: it replaces, reads and
@@ -201,7 +210,12 @@ verifies existing and temporary sequence pastes, and rejects password targets.
 Do not enable these tests on a personal desktop.
 A second GTK fixture overlaps two windows. It checks covered native controls,
 blocked pointer clicks, activation permissions, stale focus and exact text
-in each editor after a multi-window sequence.
+in each editor after a multi-window sequence. A separate GTK test opens a
+new dialog, binds it as `$dialog`, closes it and returns to a renamed frame in
+one sequence. A second run keeps an earlier namesake open, hides the dialog,
+then reopens and rebinds the same native ID under a new name. It also moves
+and resizes the original between keys and checks the pointer against its new
+center. Both runs check the order and count of key deliveries.
 The foreground CDP test uses a temporary profile and custom window class. It
 checks a same-title background tab, internal new-tab discovery, covered and
 stale elements, ARIA buttons outside the tab order, nested open shadow roots,

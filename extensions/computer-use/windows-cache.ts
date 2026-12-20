@@ -1,5 +1,5 @@
 // The Windows SSH adapter accepts a fixed executable and -EncodedCommand.
-// PowerShell bootstraps the verified exe only; no PI1 bytes pass through its
+// PowerShell bootstraps the verified exe only; no PI2 bytes pass through its
 // text pipeline and no request, target path or machine string is interpolated.
 export type WindowsShell = "pwsh" | "powershell";
 

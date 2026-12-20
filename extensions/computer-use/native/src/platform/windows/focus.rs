@@ -4,7 +4,7 @@ use super::{
     keys,
     window::{self, describe},
 };
-use crate::{protocol::Window, receiver::Transition};
+use crate::protocol::Window;
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -164,7 +164,7 @@ impl Focus {
         result["nativeInsert"] = native_insert.into();
         result
     }
-    // Explicit focus observation only. The IME belongs to the foreground
+    // Post-input or explicit observation only. The IME belongs to the foreground
     // thread, not this helper. Query mode flags only; never request composition
     // text, change input methods, or delay a guarded dispatch for a probe.
     pub(super) fn ime_mode(&self) -> &'static str {
@@ -199,10 +199,9 @@ impl Focus {
             "unknown"
         }
     }
-    fn matches(&self, guard: &Window, transition: Transition<'_>) -> bool {
-        transition.accepts_frame(guard, &self.window, true)
-            || (!matches!(transition, Transition::Pinned(_))
-                && window::owned_panel(guard, &self.window)
+    fn matches(&self, guard: &Window) -> bool {
+        guard == &self.window
+            || (window::owned_panel(guard, &self.window)
                 && self.element.as_ref().is_some_and(|e| {
                     e["role"] == "ControlType.Edit"
                         && e["enabled"] == true
@@ -267,20 +266,14 @@ pub fn handles() -> Result<(HWND, HWND)> {
 pub(super) fn prepared(guard: &Window) -> Result<Focus> {
     let target = read_details(false)?;
     ensure!(
-        target.matches(guard, Transition::Initial)
-            && unsafe { IsWindowEnabled(target.handles.0) } != 0,
+        target.matches(guard) && unsafe { IsWindowEnabled(target.handles.0) } != 0,
         "Focus changed. Check the target window again."
     );
     Ok(target)
 }
 
 impl Desktop {
-    pub(super) fn keyboard_target(
-        &self,
-        guard: Option<&Window>,
-        allowed: bool,
-        transition: Transition<'_>,
-    ) -> Result<Focus> {
+    pub(super) fn keyboard_target(&self, guard: Option<&Window>, allowed: bool) -> Result<Focus> {
         let Some(w) = guard else {
             return read();
         };
@@ -294,18 +287,15 @@ impl Desktop {
         crate::receiver::settle(
             || {
                 self.live()?;
-                // The edit marker can flip between *any* two observations.
-                // Always compare against the original guard, not a rolling title.
                 let current = describe(hwnd).context("Window changed. Observe again.")?;
-                let foreground = unsafe { GetForegroundWindow() } == hwnd;
-                ensure!(transition.accepts_frame(w, &current, foreground), "Window changed. Observe again.");
+                ensure!(w == &current, "Window changed. Observe again.");
                 ensure!(
                     unsafe { IsWindowEnabled(hwnd) } != 0,
                     "Window disabled. Select the active dialog."
                 );
                 Ok(())
             },
-            || read_details(false).ok().filter(|f| f.matches(w, transition)),
+            || read_details(false).ok().filter(|f| f.matches(w)),
             PartialEq::eq,
         )?
         .context(if allowed {
@@ -329,6 +319,7 @@ pub(super) fn hint() -> Option<crate::receiver::Hint> {
         .map(str::to_owned);
     let (text_input, native_insert) = f.text_support();
     Some(crate::receiver::Hint {
+        ime_mode: f.ime_mode(),
         window: Some(f.window.id),
         focus_id: f.focus_id,
         role,

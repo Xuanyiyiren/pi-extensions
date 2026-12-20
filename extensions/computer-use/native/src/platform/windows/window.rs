@@ -22,7 +22,7 @@ pub(super) fn activate(d: &Desktop, w: &Window, keyboard: bool) -> Result<bool> 
         true,
         || {
             d.live()?;
-            check_window(Some(w))?;
+            live_window(w)?;
             ensure!(
                 unsafe { IsWindowEnabled(hwnd) } != 0,
                 "Window disabled. Select the active dialog."
@@ -44,7 +44,7 @@ pub(super) fn manage(d: &Desktop, w: &Window, op: &WindowOp) -> Result<Value> {
     ensure!(
         !hwnd.is_null()
             && unsafe { GetAncestor(hwnd, GA_ROOT) } == hwnd
-            && describe_any(hwnd).as_ref() == Some(w),
+            && describe_any(hwnd).is_some_and(|current| current.same_frame(w)),
         "Managed window changed. Observe again."
     );
     let minimized = unsafe { IsIconic(hwnd) != 0 };
@@ -192,17 +192,22 @@ pub(super) fn windows() -> Result<Vec<Window>> {
 pub(super) fn check_point(guard: &Window, point: POINT) -> Result<()> {
     let root = unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT) };
     ensure!(
-        describe(root).is_some_and(|hit| hit == *guard || owned_panel(guard, &hit)),
+        describe(root).is_some_and(|hit| hit.same_frame(guard) || owned_panel(guard, &hit)),
         "Target window is covered. Observe again."
     );
     Ok(())
 }
+pub(super) fn live_window(expected: &Window) -> Result<Window> {
+    let h = expected.id.parse::<isize>()? as HWND;
+    describe(h)
+        .filter(|w| w == expected)
+        .context("Window changed. Observe again.")
+}
 pub(super) fn check_window(guard: Option<&Window>) -> Result<()> {
     if let Some(expected) = guard {
-        let h = expected.id.parse::<isize>()? as HWND;
         ensure!(
-            describe(h).as_ref() == Some(expected),
-            "Window changed. Observe again."
+            live_window(expected)?.bounds == expected.bounds,
+            "Window moved or resized after planning. Observe again."
         );
     }
     Ok(())

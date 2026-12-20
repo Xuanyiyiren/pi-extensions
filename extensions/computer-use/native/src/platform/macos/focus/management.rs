@@ -20,7 +20,7 @@ pub(super) fn resolve(w: &Window, hidden: bool) -> Result<(i32, CFRetained<CFTyp
     };
     let (pid, _) = stack
         .iter()
-        .find(|(_, v)| v == w)
+        .find(|(_, v)| v.same_frame(w))
         .context("Window changed. Observe again.")?;
     ensure!(
         stack

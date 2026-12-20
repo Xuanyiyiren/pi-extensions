@@ -18,6 +18,7 @@ export function truncatePlain(text: string, width: number): string {
 function label(step: NonNullable<Args["steps"]>[number]) {
   if (step?.action === "type" && step.method === "paste") return "paste";
   if (step?.action === "wait" && Number.isSafeInteger(step.ms)) return `wait ${step.ms}ms`;
+  if (step?.action === "waitUntil") return step.condition && /^[a-zA-Z]{1,18}$/.test(step.condition) ? `waitUntil ${step.condition}` : "waitUntil";
   if (step?.action === "key" && typeof step.key === "string") {
     try {
       chord(step.key);

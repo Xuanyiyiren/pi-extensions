@@ -5,20 +5,21 @@ import { browserQuery, browserResult, checkBrowserTarget, contentRoles, isBrowse
 import { geometry, references, type Rect, type Selection } from "./coordinates.ts";
 import { capabilities, checkedFocus, decode, desktop, desktopResult, elementResolver, observedFocus, waylandWindow, type AccessState, type Desktop, type DesktopWindow } from "./desktop.ts";
 import { chord, literal, textChunks } from "./keyboard.ts";
-import { planSequence, pointerCommand, sequenceFailure, sequenceWindow } from "./sequence.ts";
+import { planSequence, pointerCommand, SequenceFailure, sequenceFailure, sequenceWindow } from "./sequence.ts";
+import { gatedSequence } from "./sequence-flow.ts";
 import type { Target } from "./transport.ts";
-import { beforeWait, checkComparison, eventResult, frame, nativeWaitSpec, pollWait, uiaQuery, uiaSelector, verified, visual, waitSpec, type Comparison, type Observation, type Result } from "./observe.ts";
+import { checkComparison, frame, observeCondition, uiaQuery, uiaSelector, verified, waitSpec, type Comparison, type Observation, type Result, type WatchRegistration } from "./observe.ts";
 
 function choices<const T extends readonly string[]>(values: T, description: string) {
   return Type.Unsafe<T[number]>(StringEnum([...values], { description }));
 }
 const expression = Type.String({ maxLength: 128 });
 const position = Type.Union([Type.Integer(), expression], {
-  description: "Absolute screen integer or arithmetic expression, e.g. window.x + 20",
+  description: "Absolute screen integer or arithmetic expression, e.g. $window.x + 20",
 });
 const coord = Type.Optional(position);
 const regionSize = Type.Union([Type.Integer({ minimum: 1 }), expression]);
-const nativeElement = Type.Optional(Type.String({ pattern: "^(uia|ax|atspi):[a-f0-9]{24}$", description: "Native reference from inspect/find for element.* coordinates. Requires its window." }));
+const nativeElement = Type.Optional(Type.String({ pattern: "^(uia|ax|atspi):[a-f0-9]{24}$", description: "Native reference from inspect/find for $element.* coordinates. Requires its window." }));
 const waitMs = Type.Optional(Type.Integer({ minimum: 0, maximum: 5000, description: "Pause in milliseconds, only for wait." }));
 const captureOptions = Type.Object({
   scope: Type.Optional(choices(["monitor", "all", "region", "window"], "Capture scope, inferred from the specified fields.")),
@@ -45,11 +46,24 @@ const keyboard = {
   typeDelayMs: Type.Optional(Type.Integer({ minimum: 0, maximum: 1000, description: "Requested spacing in ms between Unicode characters for type. Omit for native speed." })),
   key: Type.Optional(Type.String({ minLength: 1, maxLength: 64, description: "One key or combination, e.g. Enter, Shift+Tab, Ctrl+A, Cmd+Left." })),
 };
+const selector = {
+  name: Type.Optional(Type.String({ minLength: 1, maxLength: 160 })),
+  automationId: Type.Optional(Type.String({ minLength: 1, maxLength: 160 })),
+  role: Type.Optional(Type.String({ minLength: 1, maxLength: 80 })),
+  enabled: Type.Optional(Type.Boolean()), selected: Type.Optional(Type.Boolean()),
+  toggle: Type.Optional(choices(["On", "Off", "Indeterminate"], "Expected TogglePattern state.")),
+};
+const waitTitle = Type.Optional(Type.String({ minLength: 1, maxLength: 240, description: "Case-insensitive window title substring for watch or waitUntil." }));
+const timeoutMs = Type.Optional(Type.Integer({ minimum: 50, maximum: 30000, description: "watch or waitUntil deadline, default 5000 ms." }));
 const step = Type.Object({
-  action: choices(["drag", "mousedown", "move", "mouseup", "click", "doubleclick", "scroll", "wait", "key", "type"],
-    "drag requires x,y,toX,toY. move requires x,y. mousedown, click, doubleclick and scroll may omit both for the current pointer. Pair each mousedown with mouseup. wait needs ms."),
-  window: Type.Optional(Type.String({ minLength: 1, description: "Override the sequence window for a pointer or keyboard step. A held drag keeps its starting window." })),
-  monitor: Type.Optional(Type.String({ minLength: 1, description: "Override monitor.* for this step, including both ends of a drag." })),
+  action: choices(["drag", "mousedown", "move", "mouseup", "click", "doubleclick", "scroll", "wait", "waitUntil", "key", "type"],
+    "drag requires x,y,toX,toY. move requires x,y. mousedown, click, doubleclick and scroll may omit both for the current pointer. Pair each mousedown with mouseup. wait needs ms. waitUntil gates later input; never waitUntil during a drag."),
+  window: Type.Optional(Type.String({ minLength: 1, description: "Window ID or earlier $variable. Input inherits the sequence default; waitUntil uses only its own selector. A held drag keeps its starting window." })),
+  condition: Type.Optional(choices(["window", "windowGone", "foreground", "focusChanged", "controlAppeared", "controlGone", "controlState"], "waitUntil: title or window for window conditions; previous focusId for focusChanged; window and control for controls.")),
+  as: Type.Optional(Type.String({ pattern: "^\\$[A-Za-z_][A-Za-z0-9_]{0,39}$", description: "On window or foreground waitUntil, bind a unique window to a fresh name, e.g. $dialog. After targeted input a title alone selects a newly visible window. Use an observed ID for an existing window." })),
+  title: waitTitle, timeoutMs,
+  control: Type.Optional(Type.Object(selector, { additionalProperties: false })),
+  monitor: Type.Optional(Type.String({ minLength: 1, description: "Override $monitor.* for this step, including both ends of a drag." })),
   element: nativeElement, toX: coord, toY: coord,
   ...pointer, ...keyboard,
   method: Type.Optional(choices(["paste"], "Type step only: temporarily paste supplied text. Requires paste permission. Omit typeDelayMs.")),
@@ -64,30 +78,24 @@ const pagination = {
   limit: Type.Optional(Type.Integer({ minimum: 1, maximum: pageSize.max, description: `Browser find/read page size (default ${pageSize.default}).` })),
   offset: Type.Optional(Type.Integer({ minimum: 0, description: "Browser find/read: use nextOffset from the previous result." })),
 };
-const selector = {
-  name: Type.Optional(Type.String({ minLength: 1, maxLength: 160 })),
-  automationId: Type.Optional(Type.String({ minLength: 1, maxLength: 160 })),
-  role: Type.Optional(Type.String({ minLength: 1, maxLength: 80 })),
-  enabled: Type.Optional(Type.Boolean()), selected: Type.Optional(Type.Boolean()),
-  toggle: Type.Optional(choices(["On", "Off", "Indeterminate"], "Expected TogglePattern state.")),
-};
 const control = Type.Optional(Type.Object({ ...selector, ...pagination }, { additionalProperties: false, description: "Exact name, automationId or role. Browser: any HTML tag or ARIA role; text for snippets, link for href. Native find: max 20; Windows accepts Button or ControlType.Button. State filters are native only." }));
 export const parameters = Type.Object({
-  action: choices(["status", "start", "stop", "windows", "focus", "screenshot", "move", "click", "doubleclick", "sequence", "scroll", "wait", "waitUntil", "type", "key", "inspect", "uia", "window", "clipboard", "find", "control", "browser"],
-    "start opens a session, stop ends it. sequence runs ordered input steps on the target. focus reads the keyboard target. browser optionally queries CDP tabs and operates dom: elements; control is for native elements."),
-  steps: Type.Optional(Type.Array(step, { minItems: 1, maxItems: 128, description: "For sequence only, up to 128 steps and 18 seconds estimated input. x, y, toX and toY accept expressions such as window.x + 20 or screen.centerY. Set window ID for window.*. Use drag for straight strokes; mousedown, moves and mouseup for paths." })),
+  action: choices(["status", "start", "stop", "tasks", "watch", "unwatch", "windows", "focus", "screenshot", "move", "click", "doubleclick", "sequence", "scroll", "wait", "waitUntil", "type", "key", "inspect", "uia", "window", "clipboard", "find", "control", "browser"],
+    "Input, sequence and waits queue immediately. Results and screenshots arrive automatically; do not follow actions with tasks. watch listens once without blocking later actions; waitUntil gates them. Reads follow earlier actions. tasks lists states or recovers a result. unwatch cancels one watch. stop interrupts everything."),
+  taskId: Type.Optional(Type.String({ minLength: 1, maxLength: 64, description: "unwatch: cancel this watch. tasks: recover a specific receipt and retained PNG. Not needed for normal delivery; do not poll." })),
+  steps: Type.Optional(Type.Array(step, { minItems: 1, maxItems: 128, description: "Up to 128 steps, 18 seconds including waitUntil timeouts. Use window IDs or bound $variables; $window.x + 20 and $screen.centerY are absolute. Use drag for straight strokes; mousedown, moves and mouseup for paths." })),
   scope: Type.Optional(choices(["monitor", "all", "region", "window"], "Screenshot scope. Defaults to primary monitor, or infers region/window from fields.")),
   monitor: Type.Optional(Type.String({ minLength: 1, description: "Monitor ID from status, for capture or monitor variables." })),
-  window: Type.Optional(Type.String({ minLength: 1, description: "Observed window ID. Native IDs guard pointer hits, bind window.* and may activate keyboard targets. Wayland wl: IDs only select AT-SPI controls, waits or the already focused keyboard window." })),
+  window: Type.Optional(Type.String({ minLength: 1, description: "Observed window ID. Native IDs guard pointer hits, bind $window.* and may activate keyboard targets. Wayland wl: IDs only select AT-SPI controls, waits or the already focused keyboard window." })),
   ...pointer, ...keyboard, width: coord, height: coord, ms: waitMs,
   text: Type.Optional(Type.String({ minLength: 1, maxLength: 16384, description: "Standalone type (LF may submit), clipboard write, or browser type. Never send secrets." })),
   method: Type.Optional(choices(["auto", "keyboard", "native", "paste"], "Standalone type. Auto never uses the clipboard; paste requires that feature. Native refuses keyboard fallback.")),
   verifyText: Type.Optional(Type.Boolean({ description: "Require exact target-side verification where supported. Does not return field contents." })),
-  element: Type.Optional(Type.String({ pattern: "^(uia|ax|atspi|dom):[a-f0-9]{24}$", description: "uia:/ax:/atspi: from inspect/find for control actions or element.* coordinates with the matching window. dom: for browser only; input also needs a foreground window." })),
+  element: Type.Optional(Type.String({ pattern: "^(uia|ax|atspi|dom):[a-f0-9]{24}$", description: "uia:/ax:/atspi: from inspect/find for control actions or $element.* coordinates with the matching window. dom: for browser only; input also needs a foreground window." })),
   ...pagination,
   operation: Type.Optional(choices(["invoke", "toggle", "select", "expand", "collapse", "tabs", "find", "click", "focus", "type", "activate", "minimize", "maximize", "restore", "move", "resize", "close", "read", "write", "status", "clear", "copy", "paste"], "browser: tabs; find (tab, control, optional container element); read (tab, container element → text and links); click/focus/type (foreground window, tab, dom: element; type also needs text). control/uia: listed native operations only. window: activate/minimize/maximize/restore/move (x,y)/resize (width,height)/close. clipboard: status (formats only), read, write, clear, copy selection or paste existing contents. Copy/paste require window or focusId.")),
   captureAfter: Type.Optional(Type.Union([Type.Boolean(), captureOptions], {
-    description: "After input or wait, return a PNG. true uses the specified window or monitor; use an object for another area.",
+    description: "Attach a PNG to the completion receipt. true uses the specified window or monitor; use an object for another area.",
   })),
   settleMs: Type.Optional(Type.Integer({ minimum: 0, maximum: 5000, description: "Pause before capture. Default 150 ms with captureAfter, 0 for pixel waits or no capture." })),
   verifyChange: Type.Optional(Type.Boolean({ description: "For input with captureAfter, compare the same area before and after. No retry." })),
@@ -97,21 +105,13 @@ export const parameters = Type.Object({
     x: position, y: position, width: regionSize, height: regionSize, ...changeThresholds,
   }, { additionalProperties: false }), { minItems: 1, maxItems: 16, description: "With verifyChange or a changed wait. Absolute rectangles inside captureAfter. Resolve x,y,width,height expressions once before input or on the first wait sample. All must meet their thresholds." })),
   tolerance: Type.Optional(Type.Integer({ minimum: 0, maximum: 254, description: "Ignore RGB channel differences up to this value. Default 0." })),
-  waitFor: Type.Optional(Type.Object({
-    control: Type.Optional(Type.Object(selector, { additionalProperties: false, description: "Unique name or automationId; optional role. State filters only for controlState." })),
-    event: choices(["windowOpened", "windowClosed", "focusChanged", "foregroundChanged", "controlAppeared", "controlGone", "controlState", "changed", "stable"], "Wait after one dispatch. Check status.capabilities.waitFor. Pixel waits need captureAfter; stable means quiet, not necessarily changed."),
-    window: Type.Optional(Type.String({ pattern: "^(?:[0-9]{1,20}|0x[0-9a-fA-F]{1,8}|wl:[0-9a-f]{24})$", description: "Observed window ID. Control waits require this or the input window. Not for focusChanged." })),
-    title: Type.Optional(Type.String({ minLength: 1, maxLength: 240, description: "Case-insensitive title substring. Open/close need title or window. Not for focusChanged." })),
-    timeoutMs: Type.Optional(Type.Integer({ minimum: 50, maximum: 30000, description: "Wait after input, default 5000 ms. Check waitFor.matched before continuing." })),
-    intervalMs: Type.Optional(Type.Integer({ minimum: 50, maximum: 5000, description: "Poll interval, default 250 ms; Windows event reconciliation 1000 ms." })),
-    stableMs: Type.Optional(Type.Integer({ minimum: 50, maximum: 30000, description: "For stable only, required quiet time, default 500 ms." })),
-  }, { additionalProperties: false })),
+  event: Type.Optional(choices(["windowOpened", "windowClosed", "focusChanged", "foregroundChanged", "controlAppeared", "controlGone", "controlState", "changed", "stable"],
+    "watch only. Register before the action. Open/close need title or window. Controls need window and a unique name or automationId. Pixel events need captureAfter.")),
   control,
   condition: Type.Optional(choices(["window", "windowGone", "foreground", "focusChanged", "changed", "stable", "controlAppeared", "controlGone", "controlState"],
     "waitUntil only. Use title or window for window conditions, previous focusId for focusChanged, captureAfter for pixel conditions.")),
-  title: Type.Optional(Type.String({ minLength: 1, maxLength: 240, description: "Case-insensitive window title substring for waitUntil." })),
-  timeoutMs: Type.Optional(Type.Integer({ minimum: 50, maximum: 30000, description: "waitUntil deadline, default 5000 ms." })),
-  intervalMs: Type.Optional(Type.Integer({ minimum: 50, maximum: 5000, description: "Polling interval, default 250 ms. Windows event waits reconcile every 1000 ms by default." })),
+  title: waitTitle, timeoutMs,
+  intervalMs: Type.Optional(Type.Integer({ minimum: 50, maximum: 5000, description: "Sampling interval for pixels or missing event sources (default 250 ms). Omit for event-driven waits without periodic reads." })),
   stableMs: Type.Optional(Type.Integer({ minimum: 50, maximum: 30000, description: "For stable, required quiet time, default 500 ms." })),
   tab: Type.Optional(Type.String({ minLength: 1, maxLength: 128, description: "Page ID from browser operation tabs. Required for all other browser operations. Not a desktop window ID." })),
   path: Type.Optional(Type.String({ minLength: 1, description: "Optional new .png file in the active workspace." })),
@@ -133,8 +133,8 @@ function validatePng(png: Buffer, area: { width: number; height: number }) {
 // the application. Only explicit checks contribute to the verification result.
 function receipt(result: Result, input: boolean): Result {
   if (!input) return result;
-  const d = result.data as { verified?: boolean; changed?: boolean; waitFor?: { matched: boolean }; foreground?: boolean; clipboardChanged?: boolean };
-  const checks = [d.verified, d.changed, d.waitFor?.matched, d.foreground, d.clipboardChanged].filter(v => v !== undefined);
+  const d = result.data as { verified?: boolean; changed?: boolean; foreground?: boolean; clipboardChanged?: boolean; waits?: { matched: boolean }[] };
+  const checks = [d.verified, d.changed, d.foreground, d.clipboardChanged, d.waits?.every(w => w.matched)].filter(v => v !== undefined);
   const verification = !checks.length ? "notRequested" : checks.every(Boolean) ? "matched" : "unmatched";
   return { ...result, data: { ...d, verification } };
 }
@@ -142,9 +142,16 @@ function receipt(result: Result, input: boolean): Result {
 export async function perform(
   target: Target, args: Args, signal: AbortSignal,
   beforeInput?: (desktop: Desktop) => Promise<void>,
-  session: { readonly lease?: string; readonly windowManagement?: boolean; readonly access?: AccessState } = {},
+  session: { readonly lease?: string; readonly windowManagement?: boolean; readonly access?: AccessState; verifying?(dispatched?: object): void; watch?: WatchRegistration } = {},
 ): Promise<Result> {
   const { action } = args;
+  if ("waitFor" in args || (args.event !== undefined && action !== "watch")) throw new Error("Use a separate watch with event before input");
+  const wait = waitSpec(args, !!target.windowsEvents);
+  if (wait && target.duplex && !target.persistent) await desktop(target, "status", signal);
+  if (action === "watch") {
+    const worker = target;
+    target = { ...worker, invoke: (request, s) => worker.invoke({ ...request, lease: session.lease }, s, undefined, true) };
+  }
   checkBrowserTarget(args);
   if (action === "sequence") {
     const window = sequenceWindow(args);
@@ -165,12 +172,12 @@ export async function perform(
   const shot: Selection | undefined = args.captureAfter === true ? { window: action === "window" || accessible ? undefined : args.window, monitor: args.monitor }
     : args.captureAfter ? withSelectors(args.captureAfter) : undefined;
   const cropElement = shot && (references(shot, "element") || args.verifyRegions?.some(r => references(r, "element")));
-  if (shot?.element && !cropElement) throw new Error("Use captureAfter.element with element.* in the crop or verifyRegions");
+  if (shot?.element && !cropElement) throw new Error("Use captureAfter.element with $element.* in the crop or verifyRegions");
   const pointElement = ["move", "click", "doubleclick", "scroll"].includes(action) && references({ x: args.x, y: args.y }, "element");
   const windowElement = action === "window" && references(args, "element");
   if (args.element !== undefined && !["browser", "control", "uia"].includes(action) && !pointElement && !windowElement && !cropElement &&
       !(action === "screenshot" && references(args, "element")) && !args.steps?.some(s => references(s, "element"))) {
-    throw new Error("Use a native element with element.* coordinates or a listed control operation");
+    throw new Error("Use a native element with $element.* coordinates or a listed control operation");
   }
   if (args.typeDelayMs !== undefined && action !== "type") throw new Error("typeDelayMs requires type");
   if (args.modifiers !== undefined && !["click", "doubleclick", "scroll"].includes(action)) throw new Error("Use modifiers on a click, scroll or drag step");
@@ -208,7 +215,7 @@ export async function perform(
       throw new Error("find requires window and a nonempty control filter");
     }
   }
-  // Read-only PI1 queries stay separate from desktop-gated browser input.
+  // Read-only PI2 queries stay separate from desktop-gated browser input.
   if (isBrowserRead(args)) {
     if (args.operation === "tabs") {
       only("operation");
@@ -220,7 +227,7 @@ export async function perform(
     const data = decode(await target.invoke({ action: "browserFind", tab: args.tab, port, control }, signal));
     return { data: browserResult(data, control, read) };
   }
-  const resultFields = ["waitFor", "captureAfter", "settleMs", "path", "verifyChange", "diffOnly", ...Object.keys(changeThresholds), "verifyRegions", "tolerance"];
+  const resultFields = ["captureAfter", "settleMs", "path", "verifyChange", "diffOnly", ...Object.keys(changeThresholds), "verifyRegions", "tolerance"];
   if (clipboardKey) {
     only("operation", "window", "focusId", ...resultFields);
     if (!args.window && !args.focusId) throw new Error("Clipboard copy and paste require window or focusId");
@@ -238,11 +245,7 @@ export async function perform(
     only("window", "element", "operation", ...resultFields);
   } else if (args.operation !== undefined) throw new Error("operation requires window, clipboard, control or browser");
   const input = isInput(args) || clipboardKey;
-  if (args.waitFor !== undefined && !input) throw new Error("waitFor requires input");
-  const wait = waitSpec(args, !!target.windowsEvents);
-  const pixelWait = visual(wait);
-  const eventWait = target.windowsEvents && !pixelWait ? wait : undefined;
-  const polling = eventWait ? undefined : wait;
+  const gated = action === "sequence" && args.steps?.some(s => s.action === "waitUntil");
   const wayland = session.access?.sharing === "wayland-portal";
   if (wait?.window && wayland !== waylandWindow(wait.window)) throw new Error("Wait window belongs to a different backend");
   const comparison: Comparison = { ...args, verifyRegions: undefined };
@@ -279,21 +282,16 @@ export async function perform(
     probe: (kind, poll = signal) => desktop(target, kind, poll),
     find: (window, control, poll = signal) => perform(target, { action: "find", window, control }, poll, undefined, session),
   };
-  if (action === "waitUntil") {
-    if (eventWait) {
-      const raw = await target.invoke({ action, eventWait: nativeWaitSpec(eventWait), lease: session.lease }, signal);
-      signal.throwIfAborted();
-      return { data: eventResult(decode(raw), eventWait) };
-    }
-    const { capture, data } = await pollWait(comparison, wait!, signal, observe);
-    return { data: { ...capture?.data, ...data }, png: capture?.png };
+  if (wait) {
+    session.verifying?.();
+    return observeCondition(target, comparison, wait, signal, observe, session.lease, args.event, session.watch);
   }
   if ([args.condition, args.timeoutMs, args.intervalMs, args.stableMs, args.title, action === "find" ? undefined : args.control].some(v => v !== undefined)) {
     throw new Error("Condition options require waitUntil");
   }
   if (args.verifyChange && (!input || !shot)) throw new Error("verifyChange requires input and captureAfter");
   if (args.diffOnly && !args.verifyChange) throw new Error("diffOnly requires verifyChange");
-  if (!args.verifyChange && !pixelWait && (args.verifyRegions !== undefined || args.minChangedPixels !== undefined ||
+  if (!args.verifyChange && (args.verifyRegions !== undefined || args.minChangedPixels !== undefined ||
       args.minChangedWidth !== undefined || args.minChangedHeight !== undefined || args.tolerance !== undefined)) {
     throw new Error("Comparison options require verifyChange or a visual wait");
   }
@@ -309,35 +307,29 @@ export async function perform(
   let baseline: ReturnType<typeof frame> | undefined;
   // Validate the requested crop before sending any input, then resample geometry
   // after the action (the target may have moved or changed its title).
-  const settleMs = args.settleMs ?? (shot && !pixelWait && action !== "wait" ? 150 : 0);
-  let prior: Awaited<ReturnType<typeof beforeWait>> = {};
+  const settleMs = args.settleMs ?? (shot && action !== "wait" ? 150 : 0);
   let afterRegion: { x: number; y: number; width: number; height: number; settleMs: number; monitors: object[] } | undefined;
   let inlinePng: Buffer | undefined;
   let inputDesktop: Desktop;
   async function checkObservation(d: Desktop) {
     inputDesktop = d;
     if (args.verifyText && action === "type" && d.platform === "darwin") throw new Error("Exact AX verification is unavailable. No text sent.");
-    if (eventWait && !d.nativeEvents) throw new Error("Windows helper does not support event waits; no input sent");
-    if (args.waitFor && !capabilities(d, target, session.access).waitFor.includes(args.waitFor.event)) {
-      throw new Error(`Wait for ${args.waitFor.event} unavailable on this desktop; no input sent`);
-    }
     if (!shot) return;
     const windows = d.windows ?? (d.focused?.window ? [d.focused.window] : []);
     const { area } = await planCapture({ ...d, windows }, shot, signal);
-    if (args.verifyChange || pixelWait) checkComparison(area, comparison);
+    if (args.verifyChange) checkComparison(area, comparison);
     // Dynamic expressions, window crops and monitor selections must resolve
     // against a fresh post-action desktop. Only fold literal regions into input.
-    if (!polling && target.inlineRegion && !shot.window && !shot.monitor && settleMs <= 1000
+    if (target.inlineRegion && !shot.window && !shot.monitor && settleMs <= 1000
       && [shot.x, shot.y, shot.width, shot.height].every(Number.isSafeInteger)) {
       const monitors = d.monitors.map(({ x, y, width, height }) => ({ x, y, width, height }));
       afterRegion = { ...area, settleMs, monitors };
     }
   }
   async function sendInput(command: { action: string; [key: string]: unknown }) {
-    if (args.verifyChange || wait?.condition === "changed") baseline = frame(await observe.capture(), comparison);
-    if (polling) prior = await beforeWait(polling, observe);
+    if (args.verifyChange) baseline = frame(await observe.capture(), comparison);
     signal.throwIfAborted();
-    const raw = await target.invoke({ ...command, afterRegion, eventWait: nativeWaitSpec(eventWait), lease: session.lease }, signal);
+    const raw = await target.invoke({ ...command, afterRegion, lease: session.lease }, signal);
     signal.throwIfAborted();
     if (!afterRegion) return decode(raw);
     try {
@@ -352,53 +344,39 @@ export async function perform(
       throw new Error(`Input was dispatched but capture is invalid. Observe before retrying: ${error instanceof Error ? error.message : error}`);
     }
   }
-  async function finish(data: object, reply?: { waitFor?: unknown; focusAfter?: unknown }, inputFocusId?: string): Promise<Result> {
-    let sampled: Result | undefined;
-    let focus = reply?.focusAfter;
-    let sampledFocus = false;
-    let changedTo: string | undefined;
-    if (wait) {
-      let state;
-      if (eventWait) state = eventResult(reply?.waitFor, eventWait);
-      else {
-        try {
-          if (pixelWait && settleMs) await delay(settleMs, undefined, { signal });
-          const result = await pollWait(comparison, wait, signal, observe, { ...prior, frame: baseline });
-          sampled = result.capture;
-          state = result.data;
-          // A delayed change can supersede the worker's immediate hint. A
-          // single newer sample is observable but is not a settled pair.
-          const f = result.focus;
-          if (f) {
-            sampledFocus = f.focusId !== (focus as { focusId?: string } | null)?.focusId;
-            focus = { focusId: f.focusId, window: f.window?.id, role: f.element?.role,
-              textInput: f.textInput, nativeInsert: f.nativeInsert };
-          }
-        } catch (error) {
-          signal.throwIfAborted();
-          throw new Error(`Input dispatched but wait failed. Observe before continuing; do not replay: ${error instanceof Error ? error.message : error}`);
+  async function finish(data: object, reply?: { focusAfter?: unknown; foregroundWindow?: unknown }, inputFocusId?: string): Promise<Result> {
+    if (shot || settleMs) session.verifying?.(input ? data : undefined);
+    if (inputFocusId) data = { ...data, inputFocusId };
+    if (!inlinePng && settleMs) await delay(settleMs, undefined, { signal });
+    if (reply?.focusAfter !== undefined || (gated && !reply)) {
+      let hint = observedFocus(reply?.focusAfter, inputDesktop, inputFocusId);
+      // After a transition the field can be momentarily unavailable. Reconcile
+      // once, not by polling, and distinguish a single read from a settled pin.
+      if (hint.focusStatus === "unavailable" && inputDesktop.focusAvailable &&
+          ((gated && !reply) || (reply?.focusAfter === null && inputDesktop.windowsSessionId && (shot || settleMs)))) {
+        const focused = await observe.probe("focus").then(d => checkedFocus(d, {})).catch(() => undefined);
+        signal.throwIfAborted();
+        if (focused && !(inputDesktop.windowsSessionId && inputDesktop.uia && !focused.element)) {
+          hint = observedFocus({ ...focused, window: focused.window?.id, role: focused.element?.role }, inputDesktop, inputFocusId);
+          if (hint.focusId) hint.focusStatus = "observed";
         }
       }
-      if (wait.condition === "focusChanged" && state.matched) changedTo = state.focusId;
-      data = { ...data, waitFor: { ...state, event: args.waitFor!.event } };
-    }
-    if (inputFocusId) data = { ...data, inputFocusId };
-    if (focus !== undefined) {
-      const hint = observedFocus(focus, inputDesktop, inputFocusId ?? prior.focusId, sampledFocus);
-      data = { ...data, ...(changedTo && hint.focusId === changedTo && { focusChanged: true }), ...hint };
+      if (hint.focusStatus === "unavailable" && inputDesktop.windowsSessionId && typeof reply?.foregroundWindow === "string" && /^\d{1,20}$/.test(reply.foregroundWindow)) {
+        data = { ...data, foregroundWindow: reply.foregroundWindow };
+      }
+      data = { ...data, ...hint };
       if (action === "window" && args.operation === "activate" && !target.windowsEvents && hint.focusWindow) {
         data = { ...data, foreground: hint.focusWindow === args.window };
       }
     }
-    if (!pixelWait && !inlinePng && settleMs) await delay(settleMs, undefined, { signal });
-    if (!shot || (pixelWait && !sampled)) return receipt({ data }, input);
+    if (!shot) return receipt({ data }, input);
     try {
       let result: Result;
       if (inlinePng && afterRegion) {
         const { x, y, width, height } = afterRegion;
         result = { data: { ...data, area: { x, y, width, height }, mapping }, png: inlinePng };
       } else {
-        const capture = sampled ?? await observe.capture();
+        const capture = await observe.capture();
         result = { data: { ...data, ...capture.data }, png: capture.png };
       }
       return receipt(args.verifyChange && baseline ? verified(baseline, result, comparison) : result, input);
@@ -430,7 +408,7 @@ export async function perform(
     const preferNative = method === "auto" && text && text.length > 1024 && !args.typeDelayMs;
     const planKeys = (value: string) => {
       const chunks = textChunks(value, args.typeDelayMs);
-      if (chunks.length > 1 && (args.waitFor || args.verifyChange)) throw new Error("Multi-part input cannot combine waitFor or verifyChange; use native or paste instead");
+      if (chunks.length > 1 && args.verifyChange) throw new Error("Multi-part input cannot use verifyChange; use native or paste instead");
       return chunks.map(part => ({ action, ...part, ...(method === "keyboard" && { keyboardOnly: true }) }));
     };
     const keys = text && method !== "paste" && !requireNative && !preferNative ? planKeys(text) : undefined;
@@ -508,7 +486,7 @@ export async function perform(
       ...(action === "type" && ["replaceSelection", "insertText", "sendInput", "keyboard", "paste"].includes(result.typeMethod) && { typeMethod: result.typeMethod }),
       ...(inlinePng && { cursor: result.cursor, systemCursor: result.cursor }) }, result, f.focusId);
   }
-  const hasTargets = args.window !== undefined || args.steps?.some(s => s.window !== undefined);
+  const hasTargets = args.window !== undefined || args.steps?.some(s => s.window !== undefined || s.as !== undefined);
   const controlTarget = accessible && (action === "inspect" || action === "find" || action === "control");
   // The worker resolves wl: directly, without collecting unrelated titles or
   // inventing window geometry. A native guard still requires a window probe.
@@ -581,6 +559,27 @@ export async function perform(
   if (!isInput(args)) throw new Error("Unknown computer action");
   await checkObservation(d);
   const monitors = d.monitors.map(({ x, y, width, height }) => ({ x, y, width, height }));
+  if (gated) {
+    // One public ticket, one verification baseline, one optional final capture.
+    // Only a contiguous input segment is a single native transaction.
+    afterRegion = undefined;
+    try {
+      const { data, reply } = await gatedSequence(args, d, target, signal, observe, session, !!beforeInput, resolveElement, async () => {
+        await beforeInput?.(d);
+        if (args.verifyChange) baseline = frame(await observe.capture(), comparison);
+      });
+      return finish(data, reply);
+    } catch (error) {
+      if (error instanceof SequenceFailure && error.progress.phase === "dispatch" && shot && !args.diffOnly && !signal.aborted &&
+          !/stopped|revoked|cancelled|disconnect|lease|unavailable:/i.test(error.message)) {
+        // Only the requested area, never a full-screen fallback. A failed
+        // capture must not replace the original step or imply verification.
+        const capture = await observe.capture().catch(() => undefined);
+        if (capture) error.observation = { ...capture, data: { ...error.observation?.data, ...capture.data } };
+      }
+      throw error;
+    }
+  }
   const plan = action === "sequence" ? await planSequence(args, d, !!beforeInput, resolveElement) : undefined;
   const steps = plan?.steps;
   if (!steps && !d.mouse) throw new Error("Mouse control unavailable. " + d.notes.join(" "));

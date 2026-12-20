@@ -409,9 +409,10 @@ impl<N: Clone> Tree<N> {
         }
         let mut child = provider.first_child(node)?;
         while let Some(current) = child {
-            // Resolve a returned reference with at least the same scan budget.
-            // Inspection and event waits keep their original bounds.
-            let (max_depth, max_nodes) = if self.find || wanted.is_some() {
+            // Only unfiltered inspection uses the smaller output budget.
+            // A wait searches the same tree as find, but tests state only
+            // after establishing a unique visible identity in condition().
+            let (max_depth, max_nodes) = if filter.is_some() || wanted.is_some() {
                 (24, 1024)
             } else {
                 (INSPECT_DEPTH, INSPECT_NODES)
@@ -458,7 +459,8 @@ impl<N: Clone> Tree<N> {
     pub fn condition(mut self, filter: &Selector, gone: bool) -> Result<(bool, Option<Item>)> {
         ensure!(
             !self.truncated,
-            "UIA tree incomplete; cannot confirm control condition"
+            "UIA tree incomplete; cannot confirm control condition ({} nodes visited)",
+            self.visited
         );
         // Resolve by identity before testing state; state cannot disambiguate controls.
         ensure!(

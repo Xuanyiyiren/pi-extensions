@@ -209,7 +209,7 @@ test("staged extension stays cold on import, uses a real npm tarball once and la
     };
     const { default: computer } = await import('./index.min.js');
     let tool;
-    computer({ events: new EventEmitter(), on() {}, registerCommand() {}, registerTool(t) { tool = t; } });
+    computer({ events: new EventEmitter(), on() {}, registerCommand() {}, registerMessageRenderer() {}, registerTool(t) { tool = t; } });
     assert.equal(calls, 0);
     await assert.rejects(tool.execute('status', {action:'status'}, undefined, undefined, {cwd:process.cwd()}), /No DISPLAY/);
     assert.equal(calls, process.env.OFFLINE === '1' ? 0 : 1);

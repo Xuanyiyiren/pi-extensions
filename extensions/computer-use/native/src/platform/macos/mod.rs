@@ -2,11 +2,13 @@
 mod capture;
 mod clipboard;
 mod display;
+mod events;
 mod focus;
 mod input;
 mod overlay;
 mod quartz;
 mod window;
+pub(super) use events::listen;
 pub use overlay::overlay;
 
 use super::unix;
@@ -80,10 +82,17 @@ impl Desktop<'_> {
             allowed,
             || {
                 self.live()?;
-                check_window(Some(w), None)?;
+                window::live_window(w)?;
                 Ok(focus::read().is_ok_and(|f| f.window == *w))
             },
-            || focus::manage(self, w, &crate::protocol::WindowOp::Activate).map(|_| true),
+            || {
+                focus::manage(
+                    self,
+                    &window::live_window(w)?,
+                    &crate::protocol::WindowOp::Activate,
+                )
+                .map(|_| true)
+            },
         )
         .map(drop)
     }
@@ -137,9 +146,6 @@ pub(super) fn execute(req: Request, cancelled: &AtomicBool, serve: bool) -> Resu
         // Reject a revoked lease before even querying the graphical session.
         d.live()?;
         session()?;
-        if !matches!(req.action, Action::Window { .. }) {
-            check_window(req.guard.as_ref(), None)?;
-        }
         let mut value = match &req.action {
             Action::Status | Action::Windows | Action::Focus => status(&req.action)?,
             Action::PrepareKeyboard { auto_activate } => {
@@ -152,7 +158,10 @@ pub(super) fn execute(req: Request, cancelled: &AtomicBool, serve: bool) -> Resu
                 );
                 result
             }
-            Action::Screenshot(area) => return capture::capture(&d, *area, req.guard.as_ref()),
+            Action::Screenshot(area) => {
+                check_window(req.guard.as_ref(), None)?;
+                return capture::capture(&d, *area, req.guard.as_ref());
+            }
             Action::Window { op } => {
                 focus::manage(&d, req.guard.as_ref().context("Missing window")?, op)?
             }
@@ -161,7 +170,10 @@ pub(super) fn execute(req: Request, cancelled: &AtomicBool, serve: bool) -> Resu
                 let w = req.guard.as_ref().context("Select a window")?;
                 crate::browser::act(input, w, cancelled, || {
                     d.live()?;
-                    ensure!(focus::read()?.window == *w, "Select the foreground window");
+                    ensure!(
+                        focus::read()?.window.same_snapshot(w),
+                        "Select the foreground window"
+                    );
                     Ok(())
                 })?
             }

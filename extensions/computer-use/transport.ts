@@ -5,7 +5,7 @@ import { WORKSPACE_FILES_REQUEST_CHANNEL } from "@99percentpeople/pi-workspace-f
 import type { RemoteExecution } from "../ssh-remote/src/workspace/exec.ts";
 import { prepareNative, type NativeLaunch, type TargetOptions } from "./binary.ts";
 import type { EventWait } from "./observe.ts";
-import { DesktopWorker } from "./worker.ts";
+import { DesktopError, DesktopWorker, type Subscription } from "./worker.ts";
 
 type Remote = Extract<RemoteExecution, { kind: "remote" }>;
 type Stream = (chunk: Buffer) => void;
@@ -16,10 +16,12 @@ export interface Target {
   /** Negotiated with the current worker, never inferred from the OS alone. */
   readonly inlineRegion?: boolean;
   readonly persistent?: boolean;
+  readonly duplex?: boolean;
   readonly windowsEvents?: boolean;
   bindWindowsSession?(id: number | undefined): void;
   close?(): Promise<void>;
-  invoke(request: Request, signal: AbortSignal, stream?: Stream): Promise<Buffer>;
+  listen?(request: Request, signal: AbortSignal, pulse: () => void): Promise<Subscription>;
+  invoke(request: Request, signal: AbortSignal, stream?: Stream, probe?: boolean): Promise<Buffer>;
 }
 const maxBytes = 32 * 1024 * 1024;
 const timeoutSeconds = 25;
@@ -91,6 +93,15 @@ export function createTarget(remote?: Remote, reuse = false, options: TargetOpti
   let inlineRegion = false;
   let sharing = false;
   let windowsSessionId: number | undefined;
+  const encode = (request: Request, browser = false) => Buffer.from(JSON.stringify({ ...request, remote: !!remote,
+    windowsSessionId: browser ? undefined : windowsSessionId })).toString("base64");
+  function failure(error: unknown) {
+    if (sharing && !(error instanceof DesktopError)) {
+      closed = true;
+      return new Error(`Wayland portal stopped: ${cleanError(error)}`);
+    }
+    return new Error(cleanError(error));
+  }
   return {
     windowsEvents: windows,
     bindWindowsSession: windows ? id => {
@@ -101,13 +112,23 @@ export function createTarget(remote?: Remote, reuse = false, options: TargetOpti
     } : undefined,
     get inlineRegion() { return !!worker && inlineRegion; },
     get persistent() { return !!worker; },
+    get duplex() { return reuse ? duplex : !remote || remote.duplex === true; },
     async close() {
       closed = true;
       await worker?.close();
     },
     label: remote ? cleanError(remote.target) : "local",
     remote: !!remote,
-    async invoke(request, signal, stream) {
+    async listen(request, signal, pulse) {
+      if (closed || !worker) throw new Error("Listening requires a persistent desktop worker (duplex SSH).");
+      try {
+        const sub = await worker.listen(encode(request), signal, pulse);
+        const result = sub.result.catch(e => { throw failure(e); });
+        void result.catch(() => {});
+        return { ...sub, result };
+      } catch (error) { throw failure(error); }
+    },
+    async invoke(request, signal, stream, probe) {
       const browser = request.action === "tabs" || request.action === "browserFind";
       // The chooser is interactive, unlike a normal frame or input request.
       const waitMs = request.action === "waylandStart" ? 50_000 : request.eventWait?.timeoutMs ?? 0;
@@ -125,7 +146,8 @@ export function createTarget(remote?: Remote, reuse = false, options: TargetOpti
       check();
       const native = binary ??= await prepare(remote, options, signal);
       check();
-      const payload = Buffer.from(JSON.stringify({ ...request, remote: !!remote, windowsSessionId: browser ? undefined : windowsSessionId })).toString("base64");
+      const payload = encode(request, browser);
+      if (probe && !worker) throw new Error("Desktop observer disconnected");
       if (duplex && !overlay) {
         if (!worker) {
           const launch = remote ? native.command("serve") : await native.local(signal);
@@ -147,20 +169,15 @@ export function createTarget(remote?: Remote, reuse = false, options: TargetOpti
         }
         if (worker) {
           let reply: Buffer;
-          try { reply = await worker.request(payload, signal, waitMs); }
+          const current = worker;
+          try { reply = await current.request(payload, signal, waitMs, probe); }
           catch (error) {
-            await worker.close();
-            worker = undefined;
-            // Grants belong to one process. A replacement worker must not
-            // inherit an active session after a lost or malformed reply.
-            if (sharing) {
-              closed = true;
-              throw new Error(`Wayland portal stopped: ${cleanError(error)}`);
+            if (!(error instanceof DesktopError)) {
+              await current.close();
+              if (worker === current) worker = undefined;
             }
-            throw new Error(cleanError(error));
+            throw failure(error);
           }
-          // A complete error frame is a request failure, not a broken pipe.
-          if (reply[0] === 0x21) throw new Error(cleanError(reply.subarray(1, 4097).toString()));
           if (request.action === "waylandStart") sharing = true;
           return reply;
         }

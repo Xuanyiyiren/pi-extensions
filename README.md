@@ -280,8 +280,10 @@ Ask Pi to **operate a desktop and show what changed** on Windows, Linux
 
 - **Watch the action.** An animated pointer tracks the shared mouse. The control
   banner stays visible on the desktop but out of Pi's screenshots.
-- **Batch and verify.** Send up to 128 steps in one request, then compare up to
-  16 screen regions or wait for a window to settle.
+- **Queue and verify.** Pi can work while [actions and sequences](extensions/computer-use/REFERENCE.md#queue-and-results)
+  run in order. It receives combined results and screenshots automatically (Pi 1.5.0+).
+  Send up to 128 steps in one request and compare up to 16 screen regions.
+  Register a [watch](extensions/computer-use/REFERENCE.md#watch-a-transition) before input to observe a transition, or [use `waitUntil` inside a sequence](extensions/computer-use/REFERENCE.md#cross-window-sequences) to bind a new window as `$dialog` and continue in it.
 - **Operate windows and controls.** Arrange windows, find accessible controls
   using UIA, AX or AT-SPI, and insert long text. Pi can use desktop input or
   optional browser operations. Clipboard access and foreground CDP input are

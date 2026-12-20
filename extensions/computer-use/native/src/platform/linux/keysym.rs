@@ -1,4 +1,4 @@
-//! PI1's `x11` chord field carries keysyms for both Linux backends.
+//! PI2's `x11` chord field carries keysyms for both Linux backends.
 //! Only X11 translates those symbols to keycodes via its active keymap.
 use anyhow::{Context, Result, bail, ensure};
 use xkeysym::{Keysym, key};

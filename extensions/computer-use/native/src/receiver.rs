@@ -16,6 +16,8 @@ pub struct Hint {
     pub role: Option<String>,
     pub text_input: bool,
     pub native_insert: bool,
+    #[cfg(windows)]
+    pub ime_mode: &'static str,
 }
 
 #[cfg(any(windows, test))]
@@ -25,7 +27,6 @@ pub use guarded::*;
 mod guarded {
     use crate::protocol::Window;
     use anyhow::{Result, ensure};
-    use serde::Deserialize;
 
     // A writable value need not be text, and a text pattern can be read-only.
     // Outside known editors require both signals from the focused element.
@@ -42,104 +43,48 @@ mod guarded {
         }
     }
 
-    #[derive(Clone, Deserialize, PartialEq, Eq)]
-    #[serde(deny_unknown_fields)]
-    pub struct TitleChange {
-        prefix: String,
-        suffix: String,
-    }
-    impl TitleChange {
-        pub fn validate(&self) -> Result<()> {
-            ensure!(
-                !self.prefix.trim().is_empty()
-                    && !self.suffix.trim().is_empty()
-                    && self.prefix.len() <= 16
-                    && self.suffix.encode_utf16().count() <= 240,
-                "Invalid receiver title constraint"
-            );
-            Ok(())
-        }
-    }
-
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    pub enum Transition<'a> {
-        Initial,
-        Continue,
-        Pinned(&'a TitleChange),
-    }
-    impl Transition<'_> {
-        // This prefilter can never authorize dispatch by itself. A pinned
-        // transition additionally requires both live UIA identities below.
-        pub fn accepts_frame(self, expected: &Window, actual: &Window, foreground: bool) -> bool {
-            if matches!(self, Self::Pinned(_)) && !foreground {
-                return false;
-            }
-            if expected == actual {
-                return true;
-            }
-            if self == Self::Initial || !foreground || !expected.same_frame(actual) {
-                return false;
-            }
-            if let Self::Pinned(rule) = self
-                && expected.title.ends_with(&rule.suffix)
-                && actual
-                    .title
-                    .strip_prefix(&rule.prefix)
-                    .and_then(|s| s.strip_suffix(&rule.suffix))
-                    .is_some_and(|name| !name.trim().is_empty())
-            {
-                return true;
-            }
-            expected.edit_marker_changed(actual)
-        }
-    }
-
+    // A tabbed editor can switch documents without replacing its top-level
+    // window. Keep independent UIA evidence, not a guessed title format.
     pub struct DocumentPin {
-        pub rule: TitleChange,
         focus_id: String,
         tab_id: String,
     }
     impl DocumentPin {
         // Only seed an edit or verify an actual change. Ordinary keystrokes
-        // never walk the tab tree. A focus move invalidates a pending exception.
+        // never walk the tab tree. A focus move invalidates a pending pin.
         pub fn advance(
             pending: &mut Option<Self>,
             guard: &mut Window,
             actual: &Window,
             focus_id: &str,
-            next: Option<&TitleChange>,
+            next: bool,
             tab: impl FnOnce() -> Result<Option<String>>,
         ) -> Result<()> {
             if let Some(pin) = pending {
-                if guard != actual {
+                if guard != actual || guard.title != actual.title {
                     ensure!(
-                        Transition::Pinned(&pin.rule).accepts_frame(guard, actual, true)
+                        guard == actual
                             && pin.focus_id == focus_id
                             && tab()?.as_ref() == Some(&pin.tab_id),
                         "Selected tab or editor changed. Observe again."
                     );
                     guard.clone_from(actual);
-                    if let Some(rule) = next {
-                        pin.rule = rule.clone();
-                    } else {
+                    if !next {
                         *pending = None;
                     }
                     return Ok(());
                 }
                 if pin.focus_id == focus_id {
-                    if let Some(rule) = next {
-                        pin.rule = rule.clone();
-                    }
                     return Ok(());
                 }
                 *pending = None;
             }
-            if let Some(rule) = next
-                && guard.same_frame(actual)
+            if next
+                && guard == actual
                 && let Some(tab_id) = tab()?
             {
+                guard.clone_from(actual);
                 *pending = Some(Self {
-                    rule: rule.clone(),
                     focus_id: focus_id.into(),
                     tab_id,
                 });
@@ -259,8 +204,18 @@ mod tests {
             role: Some("Text".into()),
             text_input: true,
             native_insert: false,
+            #[cfg(windows)]
+            ime_mode: "unknown",
         };
         after(&action, &mut value, || Ok(Some(hint("new")))).unwrap();
+        #[cfg(windows)]
+        assert_eq!(
+            value["focusAfter"]
+                .as_object_mut()
+                .unwrap()
+                .remove("imeMode"),
+            Some(json!("unknown"))
+        );
         assert_eq!(
             value,
             json!({"sent":true,"focusAfter":{"focusId":"new","role":"Text",
@@ -273,89 +228,51 @@ mod tests {
     }
 
     #[test]
-    fn marker_changes_while_sampling_only_settle_on_the_original_foreground_frame() {
-        use Transition::*;
-        let base = frame("Scene");
-        let dirty = frame("* Scene");
-        assert!(!Initial.accepts_frame(&base, &dirty, true));
-        assert!(!Continue.accepts_frame(&base, &dirty, false));
-        let mut samples = [&base, &dirty, &dirty].into_iter();
-        let result = simulate(
-            || {
-                samples
-                    .next()
-                    .filter(|w| Continue.accepts_frame(&base, w, true))
-            },
-            100,
-        );
-        assert!(result == Some(&dirty));
-        assert_eq!(samples.len(), 0);
-        assert!(!Continue.accepts_frame(&base, &frame("* * Scene"), true));
-        let mut other = dirty.clone();
-        other.id = "6".into();
-        assert!(!Continue.accepts_frame(&base, &other, true));
-        #[cfg(windows)]
-        {
-            other = dirty.clone();
-            other.pid += 1;
-            assert!(!Continue.accepts_frame(&base, &other, true));
-            other = dirty.clone();
-            other.owner = Some("12".into());
-            assert!(!Continue.accepts_frame(&base, &other, true));
-        }
+    fn title_updates_do_not_prevent_a_stable_receiver_sample() {
+        let mut samples = [frame("Progress 1"), frame("Progress 2")].into_iter();
+        assert_eq!(simulate(|| samples.next(), 70).unwrap().title, "Progress 2");
     }
 
     #[test]
-    fn title_constraint_is_one_shot_and_requires_both_live_identities() {
+    fn renamed_document_still_requires_both_pinned_identities() {
         let base = frame("First - Editor");
-        let edited = frame("*新标题 😀 - Editor");
-        let rule: TitleChange =
-            serde_json::from_value(json!({"prefix":"*","suffix":" - Editor"})).unwrap();
-        rule.validate().unwrap();
+        let edited = frame("Saved 新标题 😀");
         let mut guard = base.clone();
         let mut pin = None;
         let live = || Ok(Some("tab".to_string()));
-        DocumentPin::advance(&mut pin, &mut guard, &base, "editor", Some(&rule), live).unwrap();
+        DocumentPin::advance(&mut pin, &mut guard, &base, "editor", true, live).unwrap();
         assert!(pin.is_some());
-        for policy in [Transition::Initial, Transition::Continue] {
-            assert!(!policy.accepts_frame(&base, &edited, true));
-        }
-        assert!(!Transition::Pinned(&rule).accepts_frame(&base, &edited, false));
-        for title in [
-            "Saved - Editor",
-            "*Changed - Other",
-            "*Missing suffix",
-            "* - Editor",
-        ] {
-            assert!(!Transition::Pinned(&rule).accepts_frame(&base, &frame(title), true));
-        }
+        let mut resized = base.clone();
+        resized.bounds.x = -1200;
+        resized.bounds.width = 1000;
+        DocumentPin::advance(&mut pin, &mut guard, &resized, "editor", false, || {
+            panic!("resizing is not a document change")
+        })
+        .unwrap();
+        assert!(pin.is_some());
         let mut other = edited.clone();
-        other.bounds.x += 1;
-        assert!(DocumentPin::advance(&mut pin, &mut guard, &other, "editor", None, live).is_err());
-        other = edited.clone();
         other.id = "8".into();
-        assert!(DocumentPin::advance(&mut pin, &mut guard, &other, "editor", None, live).is_err());
+        assert!(DocumentPin::advance(&mut pin, &mut guard, &other, "editor", false, live).is_err());
         for (focus, tab) in [
             ("editor", None),
             ("other", Some("tab")),
             ("editor", Some("different")),
         ] {
             assert!(
-                DocumentPin::advance(&mut pin, &mut guard, &edited, focus, None, || Ok(
+                DocumentPin::advance(&mut pin, &mut guard, &edited, focus, false, || Ok(
                     tab.map(String::from)
                 ))
                 .is_err()
             );
         }
-        DocumentPin::advance(&mut pin, &mut guard, &base, "editor", None, || {
+        DocumentPin::advance(&mut pin, &mut guard, &base, "editor", false, || {
             panic!("redundant tab scan")
         })
         .unwrap();
-        DocumentPin::advance(&mut pin, &mut guard, &edited, "editor", None, live).unwrap();
-        assert!(pin.is_none() && guard == edited);
-        assert!(!Transition::Continue.accepts_frame(&guard, &frame("*Second - Editor"), true));
-        DocumentPin::advance(&mut pin, &mut guard, &edited, "editor", Some(&rule), live).unwrap();
-        DocumentPin::advance(&mut pin, &mut guard, &edited, "other", None, || {
+        DocumentPin::advance(&mut pin, &mut guard, &edited, "editor", false, live).unwrap();
+        assert!(pin.is_none() && guard.same_snapshot(&edited));
+        DocumentPin::advance(&mut pin, &mut guard, &edited, "editor", true, live).unwrap();
+        DocumentPin::advance(&mut pin, &mut guard, &edited, "other", false, || {
             panic!("redundant tab scan")
         })
         .unwrap();
@@ -368,13 +285,13 @@ mod tests {
             "ControlType.Slider",
             "ControlType.RadioButton",
             "ControlType.Window",
-            "ControlType.DataItem",
             "ControlType.Pane",
+            "ControlType.DataItem",
             "ControlType.Document",
             "ControlType.Custom",
         ] {
-            assert!(!text_receiver(role, false, None, false));
             assert!(!text_receiver(role, false, Some(true), false));
+            assert!(!text_receiver(role, false, None, false));
         }
     }
 
@@ -382,8 +299,8 @@ mod tests {
     fn nonstandard_editors_need_both_text_and_writability() {
         for role in ["ControlType.Document", "ControlType.Custom"] {
             assert!(text_receiver(role, false, Some(true), true));
-            assert!(!text_receiver(role, false, None, true));
             assert!(!text_receiver(role, false, Some(false), true));
+            assert!(!text_receiver(role, false, None, true));
         }
     }
 
@@ -392,21 +309,7 @@ mod tests {
         for (role, native) in [("ControlType.Edit", false), ("ControlType.Document", true)] {
             assert!(text_receiver(role, native, None, false));
             assert!(text_receiver(role, native, Some(true), false));
-            assert!(!text_receiver(role, native, Some(false), false));
             assert!(!text_receiver(role, native, Some(false), true));
-        }
-    }
-
-    #[test]
-    fn invalid_constraints_do_not_authorize_title_changes() {
-        for bad in [
-            json!({"ignoreTitle":true}),
-            json!({"prefix":"", "suffix":" - Editor"}),
-            json!({"prefix":"*", "suffix":" "}),
-        ] {
-            if let Ok(rule) = serde_json::from_value::<TitleChange>(bad) {
-                assert!(rule.validate().is_err());
-            }
         }
     }
 

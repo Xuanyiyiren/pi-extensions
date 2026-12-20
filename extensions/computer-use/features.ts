@@ -67,10 +67,11 @@ export function authorize(args: Args, scope: Scope) {
     }
   }
   if (["inspect", "find", "uia", "control"].includes(args.action) || elementCoordinates(args)
-    || args.condition?.startsWith("control") || args.waitFor?.event.startsWith("control")) need("controls");
+    || args.event?.startsWith("control")) need("controls");
   for (const step of args.action === "sequence" ? args.steps ?? [] : [args]) {
     if (step.action === "type" || step.action === "key" || step.modifiers?.length) need("keyboard");
     if (step.method === "paste") need("paste");
+    if (step.condition?.startsWith("control")) need("controls");
     if (["move", "click", "doubleclick", "scroll", "mousedown", "mouseup", "drag"].includes(step.action)) need("pointer");
   }
 }

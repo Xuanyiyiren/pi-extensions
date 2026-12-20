@@ -6,14 +6,15 @@ Let Pi operate your desktop and show you what changed.
 
 > Draw three lines on the blank canvas, check each stroke, and show me only the changed area.
 
+- Pi can keep working while the desktop runs [queued actions](https://github.com/99percentpeople/pi-extensions/blob/master/extensions/computer-use/REFERENCE.md#queue-and-results). Inputs, sequences and waits return task IDs immediately. When only a screenshot or check is needed, Pi collects it before the next model request without a separate `tasks` call. Independent work can continue. Desktop reads wait for earlier actions; stop interrupts them.
 - Watch the animated pointer while Pi clicks, drags and types. Pi can choose curved travel or precise straight segments, including continuous polylines.
-- Capture a window or region and compare before-and-after screenshots. `verifyRegions` accepts expressions like `window.left + 20` to check specific parts of the image. `status.capabilities` shows what the current session can use. Attach `waitFor` to one input to check a transition, or use read-only `waitUntil` to check state. Confirm `matched`; a timeout never replays input.
-- Use `element.centerX`, `element.bottom + 10` and other [control coordinates](https://github.com/99percentpeople/pi-extensions/blob/master/extensions/computer-use/REFERENCE.md#native-control-coordinates) for pointer input, captures and verification with a native control reference and its window (Windows, macOS and X11).
-- Target different windows in one sequence, including owned Windows panels. Pointer presses check the actual hit; keyboard steps can activate the named window.
+- Capture a window or region and compare before-and-after screenshots. `verifyRegions` accepts expressions like `$window.left + 20` to check specific parts of the image. `status.capabilities` shows what the current session can use. Register a [one-shot `watch`](https://github.com/99percentpeople/pi-extensions/blob/master/extensions/computer-use/REFERENCE.md#watch-a-transition) before an action to observe a transition, even during a sequence. Use `waitUntil` instead to gate subsequent actions on a condition. Check `matched`; a timeout never replays input.
+- Use `$element.centerX`, `$element.bottom + 10` and other [control coordinates](https://github.com/99percentpeople/pi-extensions/blob/master/extensions/computer-use/REFERENCE.md#native-control-coordinates) for pointer input, captures and verification with a native control reference and its window (Windows, macOS and X11).
+- [Switch windows in one sequence](https://github.com/99percentpeople/pi-extensions/blob/master/extensions/computer-use/REFERENCE.md#cross-window-sequences). A `waitUntil` step can bind a window with `as:"$dialog"`. Use `window:"$dialog"` on later steps. A title alone selects a unique newly visible window after targeted input. After `windowGone`, bind a reopened window with a new name, even if its ID stays the same. A rename, move or resize keeps the same binding. After `waitUntil`, `$window.*` uses the latest bounds. Pointer hits and keyboard targets are still checked.
 - Focus the editor before typing. One `type` targets one field and never transfers remaining characters to another receiver. If focus changes, inspect what arrived before continuing.
-- Manage windows and operate inspected UIA, AX or AT-SPI controls without bringing the window to the front. On Windows, `Button` and `ControlType.Button` match the same role. A search marked `scanIncomplete` cannot establish that an item is missing.
+- Manage windows and operate inspected UIA, AX or AT-SPI controls without bringing the window to the front. On Windows, `Button` and `ControlType.Button` match the same role. Control waits search as far as `find`. A search marked `scanIncomplete` cannot establish that an item is missing.
 - Type long text or use direct editor insertion with optional target-side verification.
-- When supported, specify `window` to follow keyboard focus inside it. `inputFocusId` identifies the original receiver. A fresh `focusId` can pin the current field. Check `focusRole`, `textInput` and `nativeInsert` when available. A new dialog needs its own target; never reuse the previous field's ID.
+- When supported, specify `window` to follow keyboard focus inside it. `inputFocusId` identifies the original receiver. A fresh `focusId` can pin the current field. Check `focusRole`, `textInput`, `nativeInsert` and Windows `imeMode` when available; use `focus` if uncertain. A new dialog needs its own target; never reuse the previous field's ID.
 - Pi can choose desktop input, native controls or optional browser operations. With a local CDP debugging port, `action:"browser"` can [find any HTML tag or ARIA role](https://github.com/99percentpeople/pi-extensions/blob/master/extensions/computer-use/REFERENCE.md#read-only-browser-inspection), including on internal pages. `find` returns container previews and link addresses. Use `read` on a container for its text and links, or search inside it. Returned URLs include credentials, query parameters and fragments, which can reach the model and session history. Results are paged (default 50, up to 200, 32 KiB per page); pass `nextOffset` as `offset` to continue. No whole-page DOM dump.
 - Browser input and clipboard access are separate opt-ins. For browser input use a `dom:` reference, the foreground `window`, `tab` and a listed `click`, `focus` or `type` operation.
 
@@ -23,7 +24,7 @@ Let Pi operate your desktop and show you what changed.
 pi install npm:@99percentpeople/pi-computer-use
 ```
 
-Run `/reload` in Pi, then `/computer status` to check the target.
+Requires Pi 1.5.0 or newer for completion notifications. Run `/reload` in Pi, then `/computer status` to check the target.
 
 | Command | What it does |
 | --- | --- |
@@ -35,7 +36,7 @@ Run `/reload` in Pi, then `/computer status` to check the target.
 | `/computer start +clipboardRead +clipboardWrite +paste` | Enable clipboard operations, including reading text into the session |
 | `/computer stop` | Stop and block further access until you resume |
 
-First use starts a session. Stop with `/computer stop`, or press **Esc** on the controlled desktop while Pi's indicator is visible. On Wayland, use the system sharing controls instead of Esc. In Pi, click a result in fullscreen mode to expand its details and screenshots, or use the tool shortcut (default **Ctrl+O**) to toggle all results.
+A queued task has not necessarily run. Check its receipt and the app state before acting on a result. A failed action, failed registration or unmet `waitUntil` cancels later queued actions. Once armed, a watch reports independently; `unwatch` cancels just that watch. Pi closes control automatically at the end of the run. To interrupt, use `/computer stop`, or press **Esc** on the controlled desktop while Pi's indicator is visible. On Wayland, use the system sharing controls instead of Esc. In Pi, click a result in fullscreen mode to expand its details and screenshots, or use the tool shortcut (default **Ctrl+O**) to toggle all results.
 
 Set defaults in `/99settings` → **Computer Use** → **Permissions**. Scope is fixed at session start; stop before changing it. `clipboardRead`, `clipboardWrite`, `paste` and `browserInput` are off by default. Clipboard `read` exposes text to the model and session history. `status` reports formats only. `copy` replaces the target clipboard with the selection, `paste` uses its existing contents, and `clear` removes all formats. These operations do not return the contents. For supplied text, use `type` with `method: "paste"`, standalone or in a sequence. This needs only `+paste` with keyboard enabled. Feature switches apply to this tool, not other tools or applications.
 

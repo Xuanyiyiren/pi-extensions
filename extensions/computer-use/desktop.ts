@@ -67,25 +67,25 @@ export function capabilities(d: Desktop, target: Target, access?: AccessState) {
   const controlInput = input && controls && (!d.portal || pointer) && (!d.uia || !!d.uiaActions);
   const clipboard = input && !d.portal;
   const events = !target.windowsEvents || d.nativeEvents === true;
-  const waitFor: NonNullable<Args["waitFor"]>["event"][] = [];
+  const watch: NonNullable<Args["event"]>[] = [];
   const waitUntil: NonNullable<Args["condition"]>[] = [];
   if (capture) {
-    waitFor.push("changed", "stable");
+    watch.push("changed", "stable");
     waitUntil.push("changed", "stable");
   }
   if (events && focus) {
-    waitFor.push("focusChanged");
+    watch.push("focusChanged");
     waitUntil.push("focusChanged");
   }
   if (events && windows) {
-    waitFor.push("windowOpened", "windowClosed");
+    watch.push("windowOpened", "windowClosed");
     waitUntil.push("window", "windowGone");
     if (focus || d.portal === "active") {
-      waitFor.push("foregroundChanged");
+      watch.push("foregroundChanged");
       waitUntil.push("foreground");
     }
     if (controls) {
-      waitFor.push("controlAppeared", "controlGone", "controlState");
+      watch.push("controlAppeared", "controlGone", "controlState");
       waitUntil.push("controlAppeared", "controlGone", "controlState");
     }
   }
@@ -98,7 +98,7 @@ export function capabilities(d: Desktop, target: Target, access?: AccessState) {
     paste: clipboard && keyboard && scope.paste,
     browserRead: open && scope.browserRead ? "unprobed" : false,
     browserInput: browserInput ? "unprobed" : false,
-    waitFor: pointer || keyboard || windowManagement || controlInput || browserInput ? waitFor : [], waitUntil,
+    watch: target.persistent || target.duplex ? watch : [], waitUntil,
   };
 }
 
@@ -124,7 +124,7 @@ export function elementResolver(target: Target, signal: AbortSignal, session: { 
   return async (d, window, element, poll = signal) => {
     if (d.portal) throw new Error("Wayland controls have no screen coordinates");
     if (!window || !element || !/^(uia|ax|atspi):[a-f0-9]{24}$/.test(element)) {
-      throw new Error("element.* requires window and a native element from inspect or find");
+      throw new Error("$element.* requires window and a native element from inspect or find");
     }
     if (!capabilities(d, target, session.access).controls) throw new Error("Accessibility controls unavailable or disabled");
     if (!element.startsWith(`${d.controls ?? "uia"}:`)) throw new Error("Wrong element provider. Inspect again.");
@@ -151,21 +151,21 @@ export function elementResolver(target: Target, signal: AbortSignal, session: { 
 // is not a denial or revocation of a sharing session.
 export function waylandDevices(args: Args, selected: Scope, control: boolean) {
   if (elementCoordinates(args)) throw new Error("Wayland controls have no screen coordinates. Use shared-monitor pixels.");
-  const wait = args.waitFor?.event ?? args.condition;
-  const windowWait = wait && !["focusChanged", "changed", "stable"].includes(wait);
+  const wait = args.event ?? args.condition;
+  const windowWait = (wait && !["focusChanged", "changed", "stable"].includes(wait)) ||
+    args.steps?.some(step => step.action === "waitUntil" && step.condition !== "focusChanged");
   const target = ["inspect", "find", "control"].includes(args.action);
   const keyboard = ["focus", "key", "type"].includes(args.action);
   const crop = typeof args.captureAfter === "object" ? args.captureAfter : undefined;
   if (!selected.controls && (windowWait || target || args.action === "windows" || (keyboard && args.window))) {
     throw new Error("Computer feature controls is disabled for this session. Wayland windows require AT-SPI controls.");
   }
-  if ((args.window !== undefined && (!(target || keyboard || args.action === "waitUntil") || !waylandWindow(args.window)))
-    || (args.waitFor?.window !== undefined && !waylandWindow(args.waitFor.window))
+  if ((args.window !== undefined && (!(target || keyboard || args.action === "waitUntil" || args.action === "watch") || !waylandWindow(args.window)))
     || (target && !args.window) || crop?.window !== undefined || crop?.scope === "window" || args.scope === "window"
-    || args.steps?.some(step => step.window !== undefined)) {
+    || args.steps?.some(step => step.as !== undefined || (step.window !== undefined && (step.action !== "waitUntil" || !waylandWindow(step.window))))) {
     throw new Error("Wayland window IDs (wl:) identify accessible controls, waits or the current keyboard target, never screen coordinates.");
   }
-  if ((wait === "focusChanged" || args.action === "focus") && (!control || !selected.keyboard)) {
+  if ((wait === "focusChanged" || args.steps?.some(s => s.condition === "focusChanged") || args.action === "focus") && (!control || !selected.keyboard)) {
     throw new Error("Wayland focus requires a keyboard grant.");
   }
   if (args.steps?.some(step => step.method === "paste") || args.method === "paste"
@@ -255,7 +255,8 @@ export function checkedFocus(d: Desktop, args: Pick<Args, "window" | "focusId">,
 }
 
 interface FocusHint {
-  focusStatus: "stable" | "observed" | "unavailable";
+  focusStatus: "stable" | "unavailable" | "observed";
+  imeMode?: Focus["imeMode"];
   focusId?: string;
   focusWindow?: string;
   focusChanged?: boolean;
@@ -266,14 +267,15 @@ interface FocusHint {
 
 // Dispatch and post-input focus are separate facts: a dialog may now own
 // focus. An inconclusive sample cannot undo input or justify repeating it.
-export function observedFocus(raw: unknown, d: Desktop, previous?: string, sampled = false): FocusHint {
-  const hint = raw as { focusId?: unknown; window?: unknown; role?: unknown; textInput?: unknown; nativeInsert?: unknown } | null;
+export function observedFocus(raw: unknown, d: Desktop, previous?: string): FocusHint {
+  const hint = raw as { focusId?: unknown; window?: unknown; role?: unknown; textInput?: unknown; nativeInsert?: unknown; imeMode?: unknown } | null;
   const stream = d.portal === "active";
   if (typeof hint?.focusId !== "string" || !hint.focusId || hint.focusId.length > 512 || /[\x00-\x1f\x7f-\x9f]/.test(hint.focusId)
     || (stream ? !d.keyboard || (hint.window !== undefined && (!d.listWindows || !waylandWindow(hint.window)))
       : typeof hint.window !== "string" || !/^(?:0x[0-9a-f]+|\d{1,20})$/i.test(hint.window))) return { focusStatus: "unavailable" };
-  const { focusId, window: focusWindow, role, textInput, nativeInsert } = hint;
-  return { focusStatus: sampled ? "observed" : "stable", focusId, ...(typeof focusWindow === "string" && { focusWindow }),
+  const { focusId, window: focusWindow, role, textInput, nativeInsert, imeMode } = hint;
+  return { focusStatus: "stable", focusId, ...(typeof focusWindow === "string" && { focusWindow }),
+    ...(d.windowsSessionId && (imeMode === "closed" || imeMode === "native" || imeMode === "alphanumeric" || imeMode === "unknown") && { imeMode }),
     ...(previous && { focusChanged: previous !== focusId }),
     ...(typeof role === "string" && /^[a-zA-Z.]{1,70}$/.test(role) && { focusRole: role }),
     ...(typeof textInput === "boolean" && { textInput }),

@@ -1,9 +1,9 @@
-//! PI1 worker lifetime and OS selection. Keep unsafe system bindings local to
+//! PI2 worker lifetime and OS selection. Keep unsafe system bindings local to
 //! their implementations; platform-independent planning lives above this layer.
+#[cfg(any(windows, target_os = "macos"))]
+use crate::protocol::Command;
 use anyhow::Result;
 use std::time::{Duration, Instant};
-#[cfg(any(windows, target_os = "macos"))]
-use {crate::protocol::Command, std::sync::atomic::AtomicBool};
 
 #[cfg(unix)]
 mod unix;
@@ -34,11 +34,7 @@ mod windows {
 #[cfg(target_os = "linux")]
 pub use linux::{overlay, worker};
 #[cfg(target_os = "macos")]
-use macos::execute;
-#[cfg(target_os = "macos")]
 pub use macos::overlay;
-#[cfg(windows)]
-use windows::execute;
 #[cfg(windows)]
 pub use windows::{EventWait, overlay};
 
@@ -61,9 +57,18 @@ fn wait_until(deadline: Instant, poll_ms: u64, live: impl Fn() -> Result<()>) ->
 // These platforms open a fresh desktop for each request. Linux additionally
 // needs a worker-scoped portal session, including checks on browser-only reads.
 #[cfg(any(target_os = "macos", windows))]
-pub fn worker(cancelled: &AtomicBool, serve: bool) -> impl Fn(Command) -> Result<Vec<u8>> + '_ {
-    move |command| match command {
-        Command::Desktop(req) => execute(*req, cancelled, serve),
+pub fn worker(
+    cancelled: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    _serve: bool,
+) -> impl Fn(Command, Option<&crate::pipe::Subscription>) -> Result<Vec<u8>> + '_ {
+    move |command, watch| match command {
+        #[cfg(target_os = "macos")]
+        Command::Desktop(req) => match watch {
+            Some(watch) => macos::listen(&req, cancelled, watch),
+            None => macos::execute(*req, cancelled, _serve),
+        },
+        #[cfg(windows)]
+        Command::Desktop(req) => windows::execute(*req, cancelled, watch),
         Command::Browser(query) => crate::browser::execute(query, cancelled),
     }
 }

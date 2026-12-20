@@ -1,5 +1,5 @@
 //! WinEvent and UIA callbacks only wake the worker. Re-read the guarded
-//! state after input, and periodically reconcile missing notifications.
+//! state on wake. Reconcile at the deadline, or earlier if explicitly requested.
 use super::{
     Desktop, focus,
     uia::Watch,
@@ -37,15 +37,18 @@ pub struct EventWait {
     condition: Condition,
     window: Option<String>,
     title: Option<String>,
+    #[serde(default)]
+    exclude_ids: Vec<String>,
     focus_id: Option<String>,
-    control: Option<Selector>,
+    pub(super) control: Option<Selector>,
     timeout_ms: u32,
     interval_ms: u32,
 }
 impl EventWait {
     fn validate(&self) -> Result<()> {
         ensure!(
-            (50..=30000).contains(&self.timeout_ms) && (50..=5000).contains(&self.interval_ms),
+            (50..=30000).contains(&self.timeout_ms)
+                && (self.interval_ms == 0 || (50..=5000).contains(&self.interval_ms)),
             "Invalid event deadline"
         );
         let control = matches!(
@@ -70,7 +73,8 @@ impl EventWait {
         Ok(())
     }
     fn matches(&self, w: &Window) -> bool {
-        self.window.as_ref().is_none_or(|id| *id == w.id)
+        !self.exclude_ids.contains(&w.id)
+            && self.window.as_ref().is_none_or(|id| *id == w.id)
             && self
                 .title
                 .as_ref()
@@ -129,7 +133,7 @@ impl Drop for Listener<'_> {
     }
 }
 impl<'a> Listener<'a> {
-    pub fn subscribe(d: &Desktop, spec: &'a EventWait, before_input: bool) -> Result<Self> {
+    pub fn subscribe(d: &Desktop, spec: &'a EventWait, transition: bool) -> Result<Self> {
         spec.validate()?;
         let mut listener = Self {
             spec,
@@ -139,8 +143,8 @@ impl<'a> Listener<'a> {
         };
         if let Some(filter) = &spec.control {
             let watch = Watch::subscribe(spec.window.as_deref().context("Missing UIA window")?)?;
-            // Both subscriptions precede the baseline and the first input step.
-            if before_input {
+            // Subscribe before the baseline; the host releases the FIFO on ready.
+            if transition {
                 let (matched, _, _) =
                     watch.sample(d, filter, spec.condition == Condition::ControlGone)?;
                 ensure!(
@@ -176,7 +180,7 @@ impl<'a> Listener<'a> {
             );
             listener.hooks.push(hook);
         }
-        if before_input {
+        if transition {
             match spec.condition {
                 Condition::Window => {
                     listener.prior = spec.matching()?.into_iter().map(|w| w.id).collect()
@@ -186,9 +190,11 @@ impl<'a> Listener<'a> {
                     "No matching window to close before input"
                 ),
                 Condition::FocusChanged => listener.prior.push(focus::read()?.focus_id),
-                Condition::ForegroundChanged => listener
-                    .prior
-                    .push((unsafe { GetForegroundWindow() } as isize).to_string()),
+                Condition::ForegroundChanged => listener.prior.push(
+                    describe(unsafe { GetForegroundWindow() })
+                        .context("Cannot identify foreground window")?
+                        .id,
+                ),
                 _ => anyhow::bail!("Missing UIA control selector"),
             }
         } else if let Some(id) = &spec.focus_id {
@@ -196,13 +202,20 @@ impl<'a> Listener<'a> {
         }
         Ok(listener)
     }
-    pub fn wait(self, d: &Desktop) -> Result<Value> {
+    pub fn wait(self, d: &Desktop, watch: Option<&crate::pipe::Subscription>) -> Result<Value> {
+        let live = || {
+            ensure!(
+                watch.is_none_or(|w| w.live()),
+                "Desktop subscription cancelled"
+            );
+            d.live()
+        };
         let start = Instant::now();
         let deadline = start + Duration::from_millis(self.spec.timeout_ms.into());
         let mut samples = 0u32;
         let mut wakes = 0u32;
         loop {
-            d.live()?;
+            live()?;
             pump()?;
             samples += 1;
             let count = SIGNALS.get();
@@ -243,7 +256,7 @@ impl<'a> Listener<'a> {
                 },
             };
             if matched || Instant::now() >= deadline {
-                d.live()?;
+                live()?;
                 let mut result = json!({
                     "condition": self.spec.condition, "samples": samples,
                     "matched": matched, "timedOut": !matched, "window": window,
@@ -260,10 +273,13 @@ impl<'a> Listener<'a> {
                 }
                 return Ok(result);
             }
-            let next =
-                deadline.min(Instant::now() + Duration::from_millis(self.spec.interval_ms.into()));
+            let next = if self.spec.interval_ms == 0 {
+                deadline
+            } else {
+                deadline.min(Instant::now() + Duration::from_millis(self.spec.interval_ms.into()))
+            };
             while Instant::now() < next && SIGNALS.get() == count {
-                d.live()?;
+                live()?;
                 let ms = next
                     .saturating_duration_since(Instant::now())
                     .as_millis()
@@ -290,6 +306,21 @@ impl<'a> Listener<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn previous_ids_do_not_mask_a_new_match_with_the_same_title() {
+        let spec: EventWait = serde_json::from_value(json!({"condition":"window",
+            "title":"Panel", "excludeIds":["10", "11"], "timeoutMs":500, "intervalMs":0}))
+        .unwrap();
+        let mut panel: Window = serde_json::from_value(json!({"id":"10", "pid":7, "title":"Panel",
+            "x":1, "y":1, "width":100, "height":80}))
+        .unwrap();
+        assert!(!spec.matches(&panel));
+        panel.id = "12".into();
+        assert!(spec.matches(&panel));
+        panel.title = "Other".into();
+        assert!(!spec.matches(&panel));
+    }
 
     #[test]
     fn malformed_control_wait_cannot_turn_into_unconditional_input() {

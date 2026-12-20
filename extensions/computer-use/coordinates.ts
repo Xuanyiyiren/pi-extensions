@@ -18,7 +18,7 @@ export interface Selection {
 }
 
 export function references(r: Selection & { toX?: Coordinate; toY?: Coordinate }, name: "window" | "monitor" | "element") {
-  return [r?.x, r?.y, r?.width, r?.height, r?.toX, r?.toY].some(v => typeof v === "string" && v.includes(name + "."));
+  return [r?.x, r?.y, r?.width, r?.height, r?.toX, r?.toY].some(v => typeof v === "string" && v.includes("$" + name + "."));
 }
 
 export function isRect(r: Rect): boolean {
@@ -105,11 +105,11 @@ function bounds(rects: Rect[]): Rect {
 }
 
 // Tiny arithmetic grammar. Only whitelisted variables, no JS evaluation or property access.
-export function coordinate(value: Coordinate | undefined, vars: Map<string, number>, name: string): number {
+export function coordinate(value: Coordinate | undefined, vars: Map<string, number>, name: string, deferred?: ReadonlySet<string>): number {
   if (typeof value === "number" && Number.isSafeInteger(value)) return value;
-  const invalid = (): never => { throw new Error(`Invalid ${name}. Use a screen integer or an expression like window.x + 20.`); };
+  const invalid = (): never => { throw new Error(`Invalid ${name}. Use a screen integer or an expression like $window.x + 20.`); };
   if (typeof value !== "string" || value.length > 128) return invalid();
-  const tokens = value.match(/[a-zA-Z]+\.[a-zA-Z]+|\d+(?:\.\d+)?|\.\d+|\S/g) ?? [];
+  const tokens = value.match(/\$[a-zA-Z]+\.[a-zA-Z]+|\d+(?:\.\d+)?|\.\d+|\S/g) ?? [];
   let index = 0;
   function atom(): number {
     const token = tokens[index++];
@@ -121,19 +121,24 @@ export function coordinate(value: Coordinate | undefined, vars: Map<string, numb
       return n;
     }
     if (/^(?:\d|\.\d)/.test(token)) return Number(token);
-    if (token?.startsWith("window.") && !vars.has("window.x")) {
-      throw new Error(`Invalid ${name}. Set window to an ID from windows before using window.* expressions.`);
+    if (!token?.startsWith("$")) return invalid();
+    // Propagate unknown geometry only in a discarded preflight, never at dispatch.
+    if (deferred?.has(token)) return NaN;
+    if (token.startsWith("$window.") && !vars.has("$window.x")) {
+      throw new Error(`Invalid ${name}. Set window to an ID or bound variable before using $window.* expressions.`);
     }
-    if (token?.startsWith("element.") && !vars.has("element.x")) {
-      throw new Error(`Invalid ${name}. Set window and a native element from inspect or find before using element.*.`);
+    if (token.startsWith("$element.") && !vars.has("$element.x")) {
+      throw new Error(`Invalid ${name}. Set window and a native element from inspect or find before using $element.*.`);
     }
     return vars.get(token) ?? invalid();
   }
   function product(): number {
     let v = atom();
     while (tokens[index] === "*" || tokens[index] === "/") {
-      v = tokens[index++] === "*" ? v * atom() : v / atom();
-      if (!Number.isFinite(v)) return invalid();
+      const op = tokens[index++], right = atom();
+      if (op === "/" && right === 0) return invalid();
+      v = op === "*" ? v * right : v / right;
+      if (!Number.isFinite(v) && !(deferred && Number.isNaN(v))) return invalid();
     }
     return v;
   }
@@ -145,7 +150,7 @@ export function coordinate(value: Coordinate | undefined, vars: Map<string, numb
     return v;
   }
   const result = Math.round(sum());
-  if (!Number.isSafeInteger(result) || index !== tokens.length) return invalid();
+  if (index !== tokens.length || !(Number.isSafeInteger(result) || (deferred && Number.isNaN(result)))) return invalid();
   return result;
 }
 
@@ -170,17 +175,28 @@ export function geometry(d: Desktop, args: Selection, element?: Rect) {
     vars.set(name + ".centerX", r.x + Math.floor(r.width / 2));
     vars.set(name + ".centerY", r.y + Math.floor(r.height / 2));
   }
-  add("screen", screen);
-  add("monitor", monitor);
-  if (win) add("window", win);
-  if (win && element) add("element", element);
+  add("$screen", screen);
+  add("$monitor", monitor);
+  if (win) add("$window", win);
+  if (win && element) add("$element", element);
   if (d.cursor) {
-    vars.set("cursor.x", d.cursor.x);
-    vars.set("cursor.y", d.cursor.y);
+    vars.set("$cursor.x", d.cursor.x);
+    vars.set("$cursor.y", d.cursor.y);
   }
-  function point(): Point {
-    const p = { x: coordinate(args.x, vars, "x"), y: coordinate(args.y, vars, "y") };
-    if (!d.monitors.some(r => contains(r, p))) throw new Error("Point is outside all monitors");
+  function point(preflight?: { unbound: boolean }): Point {
+    const deferred = preflight && new Set<string>();
+    if (deferred) {
+      if (d.cursor) { deferred.add("$cursor.x"); deferred.add("$cursor.y"); }
+      // A known ID can move just as far as a not-yet-bound window. Only
+      // the real post-gate plan knows the coordinates for either one.
+      if (preflight.unbound || win) for (const key of vars.keys()) {
+        if (key.startsWith("$screen.")) deferred.add(key.replace("$screen.", "$window."));
+      }
+    }
+    const p = { x: coordinate(args.x, vars, "x", deferred), y: coordinate(args.y, vars, "y", deferred) };
+    const valid = deferred ? d.monitors.some(r => (Number.isNaN(p.x) || (p.x >= r.x && p.x < r.x + r.width)) &&
+      (Number.isNaN(p.y) || (p.y >= r.y && p.y < r.y + r.height))) : d.monitors.some(r => contains(r, p));
+    if (!valid) throw new Error("Point is outside all monitors");
     return p;
   }
   const capture = (): Rect => {

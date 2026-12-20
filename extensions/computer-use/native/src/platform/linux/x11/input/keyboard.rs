@@ -117,7 +117,7 @@ impl Input<'_> {
         self.desktop.live()?;
         let (window, id) = self.desktop.focus()?;
         ensure!(
-            id == expected && self.guard.is_none_or(|w| w.id == window.id),
+            id == expected && self.guard.is_none_or(|w| *w == window),
             "Focus changed. Run focus again."
         );
         Ok(())

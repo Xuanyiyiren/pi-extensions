@@ -1,5 +1,5 @@
 //! An X selection is a live owner, not a server-side string. Keep its X
-//! connection in the PI1 worker, never a detached process on the user's host.
+//! connection in the PI2 worker, never a detached process on the user's host.
 use super::Desktop;
 use crate::platform::unix::is_live;
 use crate::protocol::{ClipboardOp, Window, check_text};

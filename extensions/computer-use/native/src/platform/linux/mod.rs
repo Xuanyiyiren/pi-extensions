@@ -1,6 +1,7 @@
 //! Select the desktop once per worker. A Wayland session must never fall
 //! through to XWayland, even if the portal is unavailable or revoked.
 mod atspi;
+mod events;
 mod keysym;
 mod wayland;
 mod x11;
@@ -10,10 +11,16 @@ use anyhow::{Result, ensure};
 use std::{env, sync::atomic::AtomicBool};
 pub use x11::overlay;
 
-pub fn worker(cancelled: &AtomicBool, serve: bool) -> impl FnMut(Command) -> Result<Vec<u8>> + '_ {
-    let mut wayland = wayland::Wayland::detect();
-    move |command| match command {
-        Command::Desktop(req) => match &mut wayland {
+pub fn worker(
+    cancelled: &AtomicBool,
+    serve: bool,
+) -> impl Fn(Command, Option<&crate::pipe::Subscription>) -> Result<Vec<u8>> + '_ {
+    let wayland = wayland::Wayland::detect();
+    move |command, watch| match command {
+        Command::Desktop(req) if let Some(watch) = watch => {
+            events::listen(&req, cancelled, wayland.as_ref(), watch)
+        }
+        Command::Desktop(req) => match &wayland {
             Some(session) => session.execute(*req, cancelled, serve),
             None => x11::execute(*req, cancelled, serve),
         },

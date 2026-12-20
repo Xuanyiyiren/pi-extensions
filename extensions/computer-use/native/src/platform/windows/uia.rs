@@ -325,8 +325,8 @@ fn selected_tab(view: &View<'_>, root: &Element, pid: u32) -> Result<Option<Stri
     Ok(selected)
 }
 
-// Missing/ambiguous capabilities retain strict title checks. On a later
-// step they cannot satisfy an existing pin. Recheck even after a failed walk.
+// Missing/ambiguous capabilities cannot satisfy an existing document pin.
+// Recheck the receiver even after a failed walk.
 pub(super) fn document_tab(d: &Desktop, target: &focus::Focus) -> Result<Option<String>> {
     let (root, child) = target.handles;
     let pid = target.window.pid;

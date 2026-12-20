@@ -1,9 +1,9 @@
 //! The host plans expressions, chords and drags. Only resolved desktop commands
-//! cross this pipe. stdout is reserved for PI1 frames (or one raw reply).
+//! cross this pipe. stdout is reserved for PI2 frames (or one raw reply).
 use anyhow::{Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
-use std::io::{BufRead, Read, Write};
+use std::io::{BufRead, Read};
 
 const MAX_LINE: u64 = 8 * 1024 * 1024;
 pub const MAX_REPLY: usize = 32 * 1024 * 1024;
@@ -16,11 +16,10 @@ pub struct Rect {
     pub height: u16,
 }
 
-#[derive(Clone, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct Window {
     pub id: String,
     pub title: String,
-    #[cfg(windows)]
     #[serde(default)]
     pub pid: u32,
     #[cfg(windows)]
@@ -30,31 +29,29 @@ pub struct Window {
     pub bounds: Rect,
 }
 
-// Only for a subsequent step in the same guarded input sequence. Do not
-// weaken equality for preflight, activation, captures, browser or UIA actions.
-#[cfg(any(windows, test))]
-impl Window {
-    pub fn edit_marker_changed(&self, other: &Self) -> bool {
-        let prefix = |s: &str, base: &str| {
-            !base.is_empty() && ["* ", "● "].iter().any(|p| s.strip_prefix(p) == Some(base))
-        };
-        (prefix(&self.title, &other.title) || prefix(&other.title, &self.title))
-            && self.same_frame(other)
-    }
-
-    pub fn same_frame(&self, other: &Self) -> bool {
+// Keyboard receivers and bindings follow the window, not its presentation.
+// Pixel plans additionally pin the frame they were computed against.
+impl PartialEq for Window {
+    fn eq(&self, other: &Self) -> bool {
         #[cfg(windows)]
-        if self.pid == 0 || self.owner.is_some() {
+        if self.owner != other.owner {
             return false;
         }
-        let mut expected = self.clone();
-        expected.title.clone_from(&other.title);
-        expected == *other
+        self.id == other.id && self.pid == other.pid
+    }
+}
+impl Window {
+    pub fn same_frame(&self, other: &Self) -> bool {
+        self == other && self.bounds == other.bounds
+    }
+    // Browser input additionally correlates the observed title with a CDP tab.
+    pub fn same_snapshot(&self, other: &Self) -> bool {
+        self.same_frame(other) && self.title == other.title
     }
 }
 
 // Keep browser-only reads separate from platform input, session and HUD
-// commands. Both modes use the same PI1 pipe and response size checks.
+// commands. Both modes use the same PI2 pipe and response size checks.
 #[derive(Deserialize)]
 #[serde(untagged)]
 pub enum Command {
@@ -81,6 +78,9 @@ pub struct Request {
     pub after: Option<AfterRegion>,
     pub lease: Option<String>,
     pub guard: Option<Window>,
+    #[cfg(target_os = "macos")]
+    #[serde(rename = "watchWindow")]
+    pub watch_window: Option<String>,
     // An AT-SPI top level is never a geometric guard or activation target.
     #[cfg(target_os = "linux")]
     #[serde(rename = "accessibleWindow")]
@@ -155,6 +155,7 @@ pub enum Action {
         steps: Vec<Step>,
         #[serde(default)]
         auto_activate: bool,
+        previous_window: Option<String>,
         step_guards: Option<Vec<Option<Window>>>,
     },
     #[serde(untagged)]
@@ -241,20 +242,23 @@ pub enum Step {
         chord: Chord,
         focus_id: Option<String>,
         #[cfg(windows)]
-        pin_title: Option<crate::receiver::TitleChange>,
+        #[serde(default)]
+        pin_document: bool,
     },
     Paste {
         text: String,
         focus_id: Option<String>,
         #[cfg(windows)]
-        pin_title: Option<crate::receiver::TitleChange>,
+        #[serde(default)]
+        pin_document: bool,
     },
     Type {
         text: String,
         type_delay_ms: Option<u16>,
         focus_id: Option<String>,
         #[cfg(windows)]
-        pin_title: Option<crate::receiver::TitleChange>,
+        #[serde(default)]
+        pin_document: bool,
     },
     Move(Pointer),
     Click(Pointer),
@@ -326,14 +330,19 @@ pub struct Motion {
     pub min_distance: u8,
 }
 
-fn frame(out: &mut impl Write, data: &[u8]) -> Result<()> {
-    writeln!(out, "PI1 {}", data.len())?;
-    out.write_all(data)?;
-    out.flush()?;
-    Ok(())
+impl Request {
+    pub fn is_listener(&self) -> bool {
+        #[cfg(windows)]
+        return matches!(self.action, Action::WaitUntil);
+        #[cfg(unix)]
+        matches!(
+            self.action,
+            Action::Windows | Action::Focus | Action::Inspect
+        )
+    }
 }
 
-pub fn read_message<T: serde::de::DeserializeOwned>(input: &mut impl BufRead) -> Result<Option<T>> {
+pub fn read_line(input: &mut impl BufRead) -> Result<Option<Vec<u8>>> {
     let mut line = Vec::new();
     let size = input
         .by_ref()
@@ -349,69 +358,52 @@ pub fn read_message<T: serde::de::DeserializeOwned>(input: &mut impl BufRead) ->
     if line.last() == Some(&b'\r') {
         line.pop();
     }
-    // Never include a malformed request or typed text in diagnostics.
-    let message = STANDARD
-        .decode(&line)
-        .ok()
-        .and_then(|data| serde_json::from_slice(&data).ok())
-        .ok_or_else(|| anyhow::anyhow!("Invalid desktop request"))?;
-    Ok(Some(message))
+    Ok(Some(line))
 }
 
-pub fn run(
-    mut input: impl BufRead,
-    mut out: impl Write,
-    serve: bool,
-    mut dispatch: impl FnMut(Command) -> Result<Vec<u8>>,
-) -> Result<()> {
-    if serve {
-        frame(&mut out, if cfg!(windows) { b"region-v1" } else { b"" })?;
-    }
-    loop {
-        let Some(request) = read_message(&mut input)? else {
-            ensure!(serve, "Missing desktop request");
-            return Ok(());
-        };
-        let result = dispatch(request).and_then(|data| {
-            ensure!(
-                data.len() <= MAX_REPLY,
-                "Desktop result exceeds 32 MiB. Use a smaller region."
-            );
-            Ok(data)
-        });
-        if !serve {
-            out.write_all(&result?)?;
-            out.flush()?;
-            return Ok(());
-        }
-        match result {
-            Ok(data) => frame(&mut out, &data)?,
-            Err(error) => frame(&mut out, format!("!{error}").as_bytes())?,
-        }
-    }
+pub fn decode<T: serde::de::DeserializeOwned>(line: &[u8]) -> Result<T> {
+    // Never include a malformed request or typed text in diagnostics.
+    STANDARD
+        .decode(line)
+        .ok()
+        .and_then(|data| serde_json::from_slice(&data).ok())
+        .ok_or_else(|| anyhow::anyhow!("Invalid desktop request"))
+}
+
+pub fn read_message<T: serde::de::DeserializeOwned>(input: &mut impl BufRead) -> Result<Option<T>> {
+    read_line(input)?.as_deref().map(decode).transpose()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pipe::run;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
-    fn only_exact_dirty_marker_transitions_preserve_identity() {
+    fn window_identity_survives_layout_changes_but_pixel_plans_require_the_frame() {
         let base: Window = serde_json::from_value(serde_json::json!({"id":"42","pid":23,"title":"Demo","x":1,"y":2,"width":640,"height":480})).unwrap();
-        for prefix in ["* ", "● "] {
+        for title in ["* Demo", "● Other", "Saved 新文件", "Rendering 12%"] {
             let mut edited = base.clone();
-            edited.title = format!("{prefix}Demo");
-            assert!(base.edit_marker_changed(&edited) && edited.edit_marker_changed(&base));
-            assert!(edited != base);
-            edited.bounds.x += 2;
-            assert!(!base.edit_marker_changed(&edited));
+            edited.title = title.into();
+            assert!(edited.same_frame(&base) && !edited.same_snapshot(&base));
+            edited.title.clone_from(&base.title);
+            edited.bounds.x = -1500;
+            edited.bounds.width = 1440;
+            assert!(edited == base && !edited.same_frame(&base) && !edited.same_snapshot(&base));
             edited.bounds = base.bounds;
+            edited.pid += 1;
+            assert!(edited != base);
+            edited.pid = base.pid;
             edited.id = "43".into();
-            assert!(!base.edit_marker_changed(&edited));
+            assert!(edited != base);
         }
-        let mut other = base.clone();
-        other.title = "● Other".into();
-        assert!(!base.edit_marker_changed(&other));
+        #[cfg(windows)]
+        {
+            let mut owned = base.clone();
+            owned.owner = Some("18".into());
+            assert!(owned != base);
+        }
     }
     #[cfg(target_os = "linux")]
     #[test]
@@ -448,26 +440,39 @@ mod tests {
     fn raw_and_framed_replies_preserve_binary_bytes() {
         let line = format!("{}\n", STANDARD.encode(r#"{"action":"status"}"#));
         let mut out = vec![];
-        run(line.as_bytes(), &mut out, false, |_| Ok(vec![0, 10, 255])).unwrap();
+        run(
+            line.as_bytes(),
+            &mut out,
+            false,
+            &AtomicBool::new(false),
+            |_, _| Ok(vec![0, 10, 255]),
+        )
+        .unwrap();
         assert_eq!(out, [0, 10, 255]);
         out.clear();
-        let mut count = 0;
-        run(line.repeat(2).as_bytes(), &mut out, true, |_| {
-            count += 1;
-            if count == 1 {
-                anyhow::bail!("guard")
-            }
-            Ok(vec![0, 10, 255])
-        })
+        let first = AtomicBool::new(true);
+        let requests = format!("1 call {line}2 call {line}");
+        run(
+            requests.as_bytes(),
+            &mut out,
+            true,
+            &AtomicBool::new(false),
+            |_, _| {
+                if first.swap(false, Ordering::Relaxed) {
+                    anyhow::bail!("guard")
+                }
+                Ok(vec![0, 10, 255])
+            },
+        )
         .unwrap();
         let hello = if cfg!(windows) {
-            &b"PI1 9\nregion-v1"[..]
+            &b"PI2 0 result 9\nregion-v1"[..]
         } else {
-            &b"PI1 0\n"[..]
+            &b"PI2 0 result 0\n"[..]
         };
         assert_eq!(
             out.strip_prefix(hello),
-            Some(&b"PI1 6\n!guardPI1 3\n\0\n\xff"[..])
+            Some(&b"PI2 1 error 5\nguardPI2 2 result 3\n\0\n\xff"[..])
         );
     }
 
@@ -515,13 +520,52 @@ mod tests {
     }
 
     #[test]
+    fn observation_channels_reject_input_and_activation_before_dispatch() {
+        for command in [
+            r#"{"action":"sequence","steps":[]}"#,
+            r#"{"action":"prepareKeyboard","autoActivate":true}"#,
+            r#"{"action":"insert","focusId":"fixture","text":"private"}"#,
+            r#"{"action":"window","operation":"activate"}"#,
+        ] {
+            let encoded = STANDARD.encode(command);
+            assert!(decode::<Command>(encoded.as_bytes()).is_ok());
+            for op in ["probe", "listen"] {
+                let input = format!("1 {op} {encoded}\n");
+                let cancelled = AtomicBool::new(false);
+                let error = run(input.as_bytes(), vec![], true, &cancelled, |_, _| {
+                    panic!("input escaped the executor")
+                })
+                .unwrap_err();
+                assert_eq!(
+                    error.to_string(),
+                    if op == "probe" {
+                        "Only observations may bypass desktop ordering"
+                    } else {
+                        "Invalid desktop listener"
+                    }
+                );
+                assert!(cancelled.load(Ordering::Acquire));
+            }
+        }
+    }
+
+    #[test]
     fn reject_truncated_unknown_and_oversized_requests_before_dispatch() {
         for line in [
             STANDARD.encode(r#"{"action":"status"}"#),
             format!("{}\n", STANDARD.encode(r#"{"action":"bad"}"#)),
             "A".repeat(MAX_LINE as usize + 1),
         ] {
-            assert!(run(line.as_bytes(), Vec::new(), true, |_| panic!("dispatched")).is_err());
+            assert!(
+                run(
+                    line.as_bytes(),
+                    Vec::new(),
+                    true,
+                    &AtomicBool::new(false),
+                    |_, _| panic!("dispatched")
+                )
+                .is_err()
+            );
         }
     }
 }
