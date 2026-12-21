@@ -4643,8 +4643,13 @@ test("native macOS cache uses BSD stat, verifies bytes and leaves the PI2 pipe i
     assert.match(source, /shasum -a 256/);
     assert.doesNotMatch(source, /sha256sum|stat -c|mv -fT|swift/);
     if (action === "probe") assert.doesNotMatch(source, /mkdir|mktemp|chmod|exec "\$bin"/);
-    // On Linux only, translate the BSD format specifiers for the fixture.
-    if (process.platform === "linux") source = source.replaceAll("stat -f ", "stat -c ").replaceAll("%Lp", "%a");
+    // Check the macOS commands before adapting them to Linux for execution.
+    if (process.platform === "linux") {
+      source = source
+        .replaceAll("stat -f ", "stat -c ")
+        .replaceAll("%Lp", "%a")
+        .replaceAll("shasum -a 256", "sha256sum");
+    }
     return execFileSync("/bin/sh", ["-c", source], { input, env: { ...process.env, HOME: home }, stdio: "pipe" });
   };
   assert.throws(() => unixCache("darwin", hash + ";", "once"), /digest/);
