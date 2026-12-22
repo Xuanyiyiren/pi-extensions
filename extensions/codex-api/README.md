@@ -27,7 +27,7 @@ monitoring — **no OpenAI API key required**.
   even with a third-party provider active (DeepSeek, Google, …), it reuses Pi's
   logged-in `openai-codex` OAuth account (enable **Other providers** in
   `/99settings`).
-- **First-party search** — `codex_search` runs web and image queries, page
+- **First-party search** — `codex_search` runs web, literature and image queries, page
   navigation, PDF screenshots, finance, weather, sports, and time lookups, and
   renders clean result cards instead of raw citations.
 - **Fast mode** — requests the priority service tier on both subscription text
@@ -108,6 +108,57 @@ are read directly from the remote host. Fast mode and answer
 detail apply to both text transports; reasoning availability follows the selected
 model. Recorded token usage is not a quota snapshot or evidence of API-key billing.
 
+### Structured answers
+
+For an explicitly requested JSON result, pass `output_schema` to `codex_ask`:
+
+```json
+{
+  "prompt": "Extract the language of: Bonjour",
+  "output_schema": {
+    "type": "object",
+    "properties": { "language": { "type": "string" } },
+    "required": ["language"],
+    "additionalProperties": false
+  }
+}
+```
+
+Both OAuth transports request `text.format` with `type: "json_schema"` and
+`strict: true` for this call only. Require every property and disallow extra
+properties in every object. Pi checks the root field list and rejects truncated,
+non-JSON or wrong-field answers. Nested constraints are enforced by the service,
+not by executing the supplied schema locally. The result is plain JSON text.
+
+## Search options
+
+Any tool-capable model can call `codex_search` directly. Sign in with
+`/login openai-codex` and enable **Other providers** for third-party or API-key
+callers. No model selection, saved chat default or `codex_ask` is needed.
+
+The extension sends commands to `POST /backend-api/codex/alpha/search` without
+forwarding conversation history or starting another chat. The endpoint requires a
+`model` field and checks it for paper search support. The extension sends
+`gpt-6.2-sol` in that field for all callers, including PDF pre-opens. It neither
+changes Pi's active model nor exposes a model parameter or setting for search.
+
+`codex_search` accepts these optional arguments alongside its existing commands:
+
+- `literature_search_query` takes up to four `{ "q": "…" }` queries with the
+  same `domains` and `recency` options as `search_query`. It can search arXiv
+  full text, not just titles and abstracts. Open and cite the original papers.
+  There is no caller allowlist. If the service rejects paper search, the
+  extension reports the error without retrying or switching to web search.
+- `filters` accepts `allowed_domains` and `blocked_domains` for the entire
+  request, including PDF pre-opens. Use bare domains. These are backend search
+  filters, **not** a network access policy. Per-query `domains` still works.
+- `user_location` supplies an approximate search location, e.g.
+  `{ "country": "FR", "city": "Toulouse", "timezone": "Europe/Paris" }`.
+  `region` is optional too. The extension doesn't infer a location or save a
+  location preference. As with other tool arguments, it can appear in history.
+- With `image_query`, `image_settings` accepts `max_results` and `caption`.
+  These are requests to the search service, not local image generation.
+
 ## Search output
 
 Use Pi's tool shortcut (`app.tools.expand`, default `Ctrl+O`) to toggle all
@@ -116,7 +167,7 @@ to toggle just that call. Hints reflect the configured binding.
 
 `codex_search` keeps each result family readable:
 
-- Web and image searches merge raw results with partial metadata into compact
+- Web, paper and image searches merge raw results with partial metadata into compact
   source cards. Partial failures and unrecognized response blocks stay visible.
   Citation links also resolve across short or missing separator lines.
 - Pure search model output removes word-limit annotations and redundant blank
@@ -191,8 +242,8 @@ pi install npm:@99percentpeople/pi-codex-api
 3. For search, images, quota, or reset cards, also sign in with
    `/login openai-codex` (**OpenAI Codex**).
 4. If a third-party model remains active, enable **Other providers** in
-   `/99settings`. Save a subscription default in Pi or specify an exact
-   `openai/<model-id>` or `openai-codex/<model-id>`.
+   `/99settings`. Only `codex_ask` may need a saved subscription default or an
+   explicit `openai/<model-id>` or `openai-codex/<model-id>`.
 
 With the Codex login available, ask *"generate an image of a neon ramen shop"*
 or *"search the web for today's Rust releases"* and the model can call those tools.
@@ -316,6 +367,33 @@ namespace. Search and Image default to enabled; Ask Codex defaults to disabled.
 Existing explicit tool settings are preserved; configurations without an
 `askEnabled` setting also default to disabled.
 
+### Image background and animation
+
+Describe how you'll use the image. The AI chooses the background and format
+per call, respecting any explicit preferences. No separate switches are needed.
+For example, a sticker for use over photos can be a transparent PNG, while a
+looping loading indicator can be a GIF. Still images default to PNG.
+
+- `transparent_background`: `true` requests transparency, `false` requests an
+  opaque background. If omitted, the image model decides. The saved path
+  includes size and background information when the service reports them.
+- `gif`: `{}` requests the defaults (9 frames, 200 ms each). The AI can also
+  specify `frame_count` (2–16) and `frame_duration_ms` (20–2,000). For GIF edits,
+  use still references such as a regular sprite sheet, not the GIF itself.
+
+The bundled `gpt-image-prompts` skill covers GPT Image 2 and 2.5. It explains
+how to describe transparent edges, motion paths, seamless loops, and what to
+preserve in an edit. Framing cues guide composition, not exact pixel dimensions.
+To get a prompt without generating an image, try:
+
+```text
+/skill:gpt-image-prompts Write a prompt for a looping loading icon that works over photos.
+```
+
+GIF output is [experimental upstream](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/features/src/lib.rs).
+Availability depends on the selected image model, backend and account. The tool
+checks the file signature before saving and never retries or switches models automatically.
+
 ### Images 2.5 availability
 
 OpenAI [announced Images 2.5 on September 8, 2026](https://openai.com/index/introducing-chatgpt-images-2-5/).
@@ -331,7 +409,6 @@ There is no silent fallback or automatic retry that could generate a second imag
 The existing conservative size limits, five-reference limit, and
 `auto`/`low`/`medium`/`high` quality choices are retained for the subscription
 backend; additional public API options are not assumed to be supported.
-The bundled prompting skill and demo were originally written for GPT Image 2.
 
 ## How it works
 
@@ -343,18 +420,28 @@ The bundled prompting skill and demo were originally written for GPT Image 2.
   again before completion; `openai` HTTP delegation also refuses actual `sk-` API
   keys even if the registry's OAuth snapshot became stale
 - Codex backend requests honor resolved base URLs only on the exact HTTPS
-  `chatgpt.com` origin and reject URL credentials and redirects. Nullable optional
-  headers delete defaults rather than sending `"null"`; mandatory authentication
-  headers are always rebuilt from the selected Codex credentials
-- The extension also ships the **`gpt-image-prompts`** skill for crafting
-  production-grade image prompts — invoke it with `/skill:gpt-image-prompts`
+  `chatgpt.com` origin and reject URL credentials and redirects. The backend
+  client defaults to `originator: pi` and `version` from the running Pi SDK.
+  Provider headers can override these defaults or remove them with `null`;
+  mandatory authentication headers are rebuilt from the selected Codex credentials
 
 ## Validation and development
 
 The 0.7.0 regression suite uses Pi 1.11.0's real model registry and both
 Responses adapters with mock HTTP. It covers text/vision, model selection,
 reasoning levels, stale OAuth, credential isolation, headers, SSE quota events,
-polling and reset outcomes. These tests do not call a live subscription.
+polling and reset outcomes. These tests use offline fixtures, not a live subscription.
+Strict JSON output, location, image search settings, image backgrounds and
+experimental GIF generation/editing were checked against the Codex 0.179.0
+request types only.
+
+**Separate live search check, 2026-12-22:** With Pi's version header, indexed
+paper search worked with `gpt-6.2-sol`, `gpt-6.2-astra` and `gpt-6.3-astra`.
+Sending `gpt-5.6-luna` or `deepseek-flash` as the request's `model` worked for
+web search but returned HTTP 403 for papers. With `deepseek-flash` as the active
+model in an isolated Pi context and the unmodified Codex catalog, `codex_search`
+returned 12 paper references in one request with no chat completion. This tested
+the search endpoint, not DeepSeek inference.
 
 **Earlier live smoke test, 2026-11-09:** existing `openai-codex` OAuth successfully handled
 standalone text, vision input, web search and opening a returned reference,

@@ -245,9 +245,9 @@ Use a ChatGPT Codex subscription from Pi without an API key.
 
 | Tool or command | Purpose |
 | --- | --- |
-| `codex_ask` | Ask a live Codex model for an explicit multilingual text or vision second opinion |
-| `codex_image` | Generate or edit images and save non-overwriting PNG outputs |
-| `codex_search` | Search web/images, navigate pages, capture PDF pages, and query finance, weather, sports, or time data |
+| `codex_ask` | Delegate a standalone text or vision request, optionally with a strict JSON output schema |
+| `codex_image` | Generate or edit images with AI-selected backgrounds and PNG or short GIF output, without overwriting files |
+| `codex_search` | Search the web, papers or images, filter sources, navigate pages, capture PDFs, and query finance, weather, sports or time |
 | `/codex-usage` | Show quota, plan information, and reset cards |
 | `/codex-redeem` | Confirm and redeem an available reset card |
 
@@ -260,8 +260,9 @@ back to API-key billing.
 **Search, images, quota, and reset cards require `/login openai-codex`.**
 The `openai` token is never sent to those endpoints. Codex quota updates from
 stream events and response headers, with optional polling for stale data.
-Use **Other providers** to delegate while a third-party or API-key model is active;
-each feature still needs its own subscription credentials.
+Enable **Other providers** to use the tools from a third-party or API-key model.
+Any authorized model can call `codex_search` directly, including for papers,
+without switching models, selecting a chat default or enabling `codex_ask`.
 
 The **Tools** submenu in `/99settings` toggles Search, Image, and Ask Codex.
 Fast mode and Answer detail cover both subscription text transports, not normal

@@ -11,9 +11,9 @@
 
 | 工具或命令 | 功能 |
 | --- | --- |
-| `codex_ask` | 显式请求 Codex 第二意见、翻译、改写、分析，或查看图片文件及最近对话中的图片 |
-| `codex_image` | 生成或编辑图片，保存为不覆盖已有文件的 PNG |
-| `codex_search` | 网页/图片搜索、页面导航、PDF 截图，以及金融、天气、体育和时间查询 |
+| `codex_ask` | 显式委托文字或视觉任务，可要求按 JSON Schema 返回结构化结果 |
+| `codex_image` | 生成或编辑图片，AI 按用途选择背景和 PNG 或 GIF 格式，不覆盖已有文件 |
+| `codex_search` | 网页、论文、图片搜索，来源筛选、页面导航、PDF 截图，以及金融、天气、体育和时间查询 |
 | `/codex-usage` | 查看 Codex 套餐、脱敏账户、额度与重置卡 |
 | `/codex-redeem` | 选择并确认兑换可用的 Codex 额度重置卡 |
 
@@ -79,6 +79,27 @@ Pi 1.11.0 提供两种订阅登录，分别面向不同服务。登录其中一�
 - **max_output_tokens**：可请求 16–32,768，默认 8,192。**这不是保证**：Pi 会省略
   ChatGPT sign-in 不支持的字段，后端可能不接受或不执行该上限。
 
+### 结构化回答
+
+明确要求返回 JSON 时，可向 `codex_ask` 传 `output_schema`，例如：
+
+```json
+{
+  "prompt": "识别以下文字的语言：Bonjour",
+  "output_schema": {
+    "type": "object",
+    "properties": { "language": { "type": "string" } },
+    "required": ["language"],
+    "additionalProperties": false
+  }
+}
+```
+
+两种 OAuth 路径都只对本次请求设置 `text.format` 的 `type: "json_schema"` 和 `strict: true`。
+每个对象都要把全部属性列为必填，并设置 `additionalProperties: false`。插件检查根对象的字段列表，
+拒绝截断、非 JSON 或根字段不符的结果；嵌套约束由服务端执行，不在本机执行传入的 Schema。
+工具返回纯 JSON 文本。
+
 ### 默认模型如何选择
 
 1. 指定 `model` 时精确匹配。只写 ID 时优先使用当前订阅提供方，同名且当前不是订阅模型时优先 `openai`。
@@ -94,10 +115,30 @@ SSH Remote 激活时，`image_paths` 指向远端主机上的图片。
 
 ## 搜索与引用
 
+所有支持工具调用的模型都能直接使用 `codex_search`。先用 `/login openai-codex` 登录；
+从第三方或 API-key 模型调用时，开启 **Other providers** 即可。无需选择搜索模型、
+保存默认对话模型或开启 `codex_ask`。
+
+插件直接请求 `POST /backend-api/codex/alpha/search`，不转发会话历史，也不另开模型对话。
+该接口要求填写 `model` 字段，并据此判断是否支持论文检索。无论当前对话模型是什么，
+插件都在请求中填写 `gpt-6.2-sol`，PDF 预打开也一样。这个字段不会切换当前模型，
+也不作为工具参数或设置项。
+
 用 Pi 的工具快捷键（`app.tools.expand`，默认 `Ctrl+O`）统一展开或折叠工具结果。
 全屏模式下，点击 `codex_search` 或 `codex_ask` 结果只切换这一条。提示跟随实际按键配置。
 
-`codex_search` 将网页/图片搜索结果渲染为来源卡片，将页面和结构化查询分别整理显示。
+`codex_search` 支持以下可选参数：
+
+- `literature_search_query`：最多四条论文检索，支持与 `search_query` 相同的 `q`、`domains`、
+  `recency`。可检索 arXiv 正文，不限于题名和摘要。请打开并引用原文。
+  插件不限制调用方的模型 ID。服务端拒绝检索时直接返回错误，不自动重试或改用网页搜索。
+- `filters`：`allowed_domains`、`blocked_domains` 使用不含协议和路径的域名，对整次请求及 PDF 预打开生效。
+  这是服务端搜索筛选条件，不是网络访问控制。单条查询仍可用 `domains`。
+- `user_location`：只传用户明确提供的近似位置，如 `{"country":"FR","city":"Toulouse","timezone":"Europe/Paris"}`，
+  也可填 `region`。插件不自动定位、不保存位置偏好；参数和其他调用一样可能进入会话历史。
+- `image_settings`：配合 `image_query` 请求返回数量 `max_results` 和图片描述 `caption`。
+
+`codex_search` 将网页、论文和图片搜索结果渲染为来源卡片，将页面和结构化查询分别整理显示。
 纯搜索会合并原文与不完整的元数据，保留部分失败和未知响应说明；短分隔符或仅换行
 分隔时也能解析引用链接。模型输出移除 wordlim 标记和多余空行，保留完整摘要、日期
 及所有来源引用编号，包括同一 URL 对应的多个编号。
@@ -139,6 +180,17 @@ SSH Remote 激活时，`image_paths` 指向远端主机上的图片。
 保留现有尺寸约束、最多五张参考图，以及 `auto` / `low` / `medium` / `high` quality 选项；
 不假设公开 Images API 的所有参数都适用于订阅后端。
 
+直接描述图片用途即可，不需要单独开关。AI 每次按用途选择背景和格式，优先遵循你明确指定的要求。
+例如，叠加在照片上的贴纸可用透明 PNG，循环转动的加载图标可用 GIF。普通静态图默认输出 PNG。
+
+- `transparent_background`：`true` 请求透明背景，`false` 请求不透明背景，省略时由图片模型决定。
+  若后端提供尺寸和背景信息，工具会随保存路径一起显示。
+- `gif`：`{}` 使用默认值（9 帧，每帧 200 毫秒）。AI 也可按需指定 `frame_count`（2–16 帧）
+  和 `frame_duration_ms`（每帧 20–2,000 毫秒）。编辑动画请用规则网格帧图等静态参考，不要直接传 GIF。
+
+GIF 仍是[官方实验功能](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/features/src/lib.rs)，
+能否使用取决于所选图片模型、账户和后端。工具保存前检查文件头，不自动切换模型或重试。
+
 编辑可使用图片文件或最近对话中的图片，两种引用方式不能混用。每次保存使用新路径，不覆盖已有文件。
 
 `codex_image` 的 `referenced_paths`、`output_path` 和 `codex_ask` 的 `image_paths`
@@ -146,8 +198,13 @@ SSH Remote 激活时，`image_paths` 指向远端主机上的图片。
 SSH Remote 0.8.2 起可在远端账户权限范围内使用当前目录以外的路径，
 例如 `../assets/ref.jpg`、`/tmp/result.png` 或 `D:\Exports\result.png`。
 
-随包提供的 `gpt-image-prompts` skill 可通过
-`/skill:gpt-image-prompts` 加载。
+随包提供的 `gpt-image-prompts` Skill 适用于 GPT Image 2 和 2.5，涵盖透明边缘、运动轨迹、
+无缝循环，以及编辑时要保留的细节。提示词能引导构图，但不保证精确的宽高比或像素尺寸。
+如果只需要提示词，不生成图片，可以这样用：
+
+```text
+/skill:gpt-image-prompts 帮我写一段提示词，做一个能叠加在照片上、循环转动的加载图标。
+```
 
 ## 额度与重置卡
 
@@ -193,9 +250,16 @@ Fast/detail 不修改普通 API-key 或第三方请求。`openai` 的回复和�
 - 委托前重新检查 OAuth；`openai` HTTP 发送前额外拒绝实际的 `sk-` API key，
   即使模型注册表的 OAuth 快照因认证文件变化而过时，也不会静默走付费 API。
 - Codex 后端仅向 HTTPS `chatgpt.com` 同源地址发送认证，不允许 URL 用户名/密码或重定向。
-- 可选请求头中的 `null` 按删除处理；必需的认证头由所选 Codex 凭据重新构造。
+- 后端客户端默认发送 `originator: pi` 和运行中 Pi SDK 的 `version`。提供商可覆盖默认头或用 `null` 删除；
+  必需的认证头由所选 Codex 凭据重新构造。
 - 0.7.0 回归使用真实 Pi 1.11.0 ModelRegistry 与两种 Responses 适配器，HTTP 全部模拟。
   覆盖模型选择、推理等级、文字与视觉、登录隔离、Fast/detail、SSE 额度更新、轮询与兑换结果，不消耗订阅额度。
+  结构化 JSON、搜索位置、图片搜索设置、图片背景和实验性 GIF 只按 Codex 0.179.0 接口做了离线验证。
+- **单独的线上搜索验证（2026-12-22）：** 带 Pi 版本头时，`gpt-6.2-sol`、`gpt-6.2-astra`、
+  `gpt-6.3-astra` 的 Indexed 论文检索成功。直接把 `gpt-5.6-luna` 或 `deepseek-flash` 填入
+  请求的 `model` 字段时，网页搜索成功，论文检索返回 HTTP 403。在隔离的 Pi 环境中保留完整
+  Codex 模型列表，以 `deepseek-flash` 为当前模型，`codex_search` 一次请求返回 12 条论文引用，
+  没有额外模型对话。实测的是搜索服务，不涉及 DeepSeek 推理。
 - **此前的真实冒烟测试（2026-11-09）：**使用已有 `openai-codex` OAuth 完成文字委托、视觉识别、网页搜索与
   打开返回引用、结构化时间查询、WHAM 额度和重置卡只读查询，以及一次 `gpt-image-2.5-sunburst`
   PNG 生成；已检查 PNG 签名和尺寸，视觉调用正确识别了生成图片的内容。

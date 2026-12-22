@@ -58,6 +58,16 @@ const ReasoningSchema = stringEnum(
   "Optional reasoning level supported by the selected model. Omit to follow Pi's provider behavior",
 );
 
+const OutputSchema = Type.Object({
+  type: stringEnum(["object"]),
+  properties: Type.Object({}, { additionalProperties: Type.Object({}, { additionalProperties: true }) }),
+  required: Type.Array(Type.String(), { uniqueItems: true }),
+  additionalProperties: Type.Boolean(),
+}, {
+  additionalProperties: true,
+  description: "Strict JSON Schema for a requested structured answer. Every object must require all its properties and set additionalProperties to false",
+});
+
 const VerbositySchema = stringEnum(
   ["auto", "low", "medium", "high"],
   "Per-call answer detail override. Omit to use the /99settings default",
@@ -213,6 +223,35 @@ export function resolveCodexAskModel(
   );
 }
 
+function structuredOutputPayload(payload: unknown, schema: object): unknown {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    throw new Error("Cannot apply output_schema to a non-object Responses payload");
+  }
+  const { text } = payload as { text?: object };
+  return {
+    ...payload,
+    text: {
+      ...text,
+      format: { name: "codex_output_schema", type: "json_schema", strict: true, schema },
+    },
+  };
+}
+
+function checkStructuredAnswer(answer: string, required: string[]): void {
+  // Nested constraints belong to the strict Responses decoder. Don't compile
+  // model-supplied patterns or resolve schema references in the Pi process.
+  let value: unknown;
+  try {
+    value = JSON.parse(answer);
+  } catch {
+    throw new Error("Codex did not return valid JSON for output_schema");
+  }
+  if (!value || typeof value !== "object" || Array.isArray(value)
+    || Object.keys(value).length !== required.length || required.some((key) => !Object.hasOwn(value, key))) {
+    throw new Error("Codex JSON did not match the requested output_schema fields");
+  }
+}
+
 export async function completeCodexAsk(
   ctx: Pick<ExtensionContext, "modelRegistry">,
   model: CodexTextModel,
@@ -276,14 +315,14 @@ export function registerCodexAskTool(
     name: "codex_ask",
     label: "Ask Codex",
     description:
-      "Ask a ChatGPT subscription model for a standalone text or vision second opinion through openai ChatGPT OAuth or openai-codex OAuth. Supports translation, rewriting, analysis, and reasoning/detail controls; never uses API-key billing.",
+      "Ask a ChatGPT subscription model for a standalone text or vision second opinion through openai ChatGPT OAuth or openai-codex OAuth. Supports structured JSON, translation, rewriting, analysis, and reasoning/detail controls; never uses API-key billing.",
     promptSnippet: "Ask the logged-in Codex subscription for an explicit standalone second opinion",
     promptGuidelines: [
       "Use codex_ask only when the user explicitly asks to consult Codex, requests a Codex second opinion, or delegates a specific translation, rewrite, analysis, or image-understanding task to Codex.",
       "Do not call codex_ask merely because the active model is already Codex; normal assistant responses already use Codex. Never invoke it recursively or automatically for routine work.",
       "The call is standalone and does not receive the Pi conversation or workspace automatically. Put all necessary context, target language, and output format in prompt, while avoiding unrelated secrets or large context dumps.",
       "Omit model unless the user names an exact openai or openai-codex model ID from Pi's model list. Use provider/model-id to disambiguate logins. Omit reasoning, verbosity, and max_output_tokens unless the user requests those controls.",
-      "For vision, use image_paths for files or num_last_images_to_include for recent conversation images; never provide both and use the smallest necessary number.",
+      "For vision, use image_paths for files or num_last_images_to_include for recent conversation images; never provide both and use the smallest necessary number. Use output_schema only for requested structured JSON.",
     ],
     parameters: Type.Object({
       prompt: Type.String({
@@ -296,6 +335,7 @@ export function registerCodexAskTool(
       })),
       reasoning: Type.Optional(ReasoningSchema),
       verbosity: Type.Optional(VerbositySchema),
+      output_schema: Type.Optional(OutputSchema),
       image_paths: Type.Optional(Type.Array(Type.String({ minLength: 1 }), {
         maxItems: MAX_ASK_IMAGES,
         description: "PNG, JPEG, WebP, or GIF files in the local workspace or, with SSH Remote, anywhere the remote account can read",
@@ -315,6 +355,15 @@ export function registerCodexAskTool(
       const config = getConfig();
       if (config.askEnabled === false) {
         throw new Error("codex_ask is disabled in /99settings > Codex API > Tools");
+      }
+      const schema = params.output_schema;
+      if (schema) {
+        const fields = Object.keys(schema.properties);
+        const required = new Set(schema.required);
+        if (schema.additionalProperties !== false || required.size !== fields.length
+          || required.size !== schema.required.length || fields.some((key) => !required.has(key))) {
+          throw new Error("output_schema must require every property exactly once and set additionalProperties to false");
+        }
       }
       const paths = params.image_paths ?? [];
       const recentCount = params.num_last_images_to_include;
@@ -370,6 +419,7 @@ export function registerCodexAskTool(
           ...(selected.provider === "openai-codex" ? observeRequest?.(ctx) : undefined),
           reasoningEffort: requestedReasoning === "off" ? "none" : requestedReasoning,
           textVerbosity: verbosity === "auto" ? undefined : verbosity,
+          onPayload: schema ? (payload) => structuredOutputPayload(payload, schema) : undefined,
         },
       );
       signal?.throwIfAborted();
@@ -378,6 +428,10 @@ export function registerCodexAskTool(
       }
       const answer = contentText(response.content).trim();
       if (!answer) throw new Error("Codex returned no text answer");
+      if (schema) {
+        if (response.stopReason !== "stop") throw new Error(`Codex structured answer incomplete: ${response.stopReason}`);
+        checkStructuredAnswer(answer, schema.required);
+      }
       const output = response.stopReason === "length"
         ? `${answer}\n\n[Codex stopped at an output limit]`
         : answer;
@@ -412,6 +466,7 @@ export function registerCodexAskTool(
           + (model ? ` ${theme.fg("accent", model)}` : "")
           + (reasoning ? ` ${theme.fg("dim", reasoning)}` : "")
           + (verbosity ? ` ${theme.fg("dim", verbosity)}` : "")
+          + (args.output_schema ? ` ${theme.fg("dim", "format=json_schema")}` : "")
           + (imageCount ? ` ${theme.fg("dim", `images=${imageCount}`)}` : "")
           + streamingSuffix(theme, context.argsComplete || context.executionStarted || !context.isPartial),
       );

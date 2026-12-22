@@ -3,9 +3,12 @@ import { access, readdir, readFile, stat } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { targets, unpack } from "../extensions/computer-use/npm-asset.ts";
 import { test } from "node:test";
-import type {
-  BashOperations,
-  ExtensionContext,
+import { fileURLToPath } from "node:url";
+import {
+  formatSkillsForPrompt,
+  loadSkillsFromDir,
+  type BashOperations,
+  type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import {
   createBgShellResolver,
@@ -79,10 +82,6 @@ test("active extensions are independently publishable workspace packages", async
   const todo = await readPackage("../extensions/todo/package.json");
   const sharedSettings = await readPackage("../packages/shared-settings/package.json");
   const workspaceFiles = await readPackage("../packages/workspace-files/package.json");
-  const codexApiSkill = await readFile(
-    new URL("../extensions/codex-api/skills/gpt-image-prompts/SKILL.md", import.meta.url),
-    "utf8",
-  );
 
   assert.equal(
     root.private,
@@ -146,10 +145,6 @@ test("active extensions are independently publishable workspace packages", async
   assert.equal(codexApi.publishConfig?.access, "public");
   assert.ok(codexApi.dependencies?.["@99percentpeople/pi-shared-settings"]);
   assert.ok(codexApi.dependencies?.["@99percentpeople/pi-workspace-files"]);
-  assert.match(codexApiSkill, /^---\nname: gpt-image-prompts\n/m);
-  assert.match(codexApiSkill, /Craft and refine production-ready prompts for GPT Image 2/);
-  assert.match(codexApiSkill, /prompt-writing skill only/);
-  assert.doesNotMatch(codexApiSkill, /codex_search|codex_image|output_path|referenced_(?:image_)?paths/);
 
   const computer = await readPackage("../extensions/computer-use/package.json");
   assertSourceExtensionPackage(computer, {
@@ -226,6 +221,30 @@ test("active extensions are independently publishable workspace packages", async
     build: "bun run ../../scripts/build-package.ts",
   });
   assert.equal(workspaceFiles.publishConfig?.access, "public");
+});
+
+test("Pi discovers the same prompt-only image skill in source and staging", async () => {
+  async function readSkill(root: "extensions" | "dist") {
+    const dir = fileURLToPath(new URL(`../${root}/codex-api/skills/`, import.meta.url));
+    const { skills, diagnostics } = loadSkillsFromDir({ dir, source: "path" });
+    assert.deepEqual(diagnostics, []);
+    const skill = skills.find((item) => item.name === "gpt-image-prompts");
+    assert.ok(skill);
+    assert.match(formatSkillsForPrompt([skill]), /gpt-image-prompts/);
+    assert.match(skill.description, /GPT Image 2\b.*2\.5\b/);
+    assert.match(skill.description, /transparent/i);
+    assert.match(skill.description, /\bGIF\b/i);
+    return readFile(skill.filePath, "utf8");
+  }
+
+  const source = await readSkill("extensions");
+  assert.match(source, /^---\r?\nname: gpt-image-prompts\r?\n/);
+  assert.match(source, /prompt-writing skill only/);
+  assert.match(source, /checkerboard/i);
+  assert.match(source, /seamless loop/i);
+  assert.doesNotMatch(source, /codex_search|codex_image|output_path|referenced_(?:image_)?paths/);
+  assert.doesNotMatch(source, /transparent_background|frame_count|frame_duration_ms/);
+  assert.equal(await readSkill("dist"), source);
 });
 
 test("root dist contains complete minified publish staging packages", async () => {

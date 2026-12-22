@@ -1,5 +1,5 @@
 import type { ProviderHeaders } from "@earendil-works/pi-ai";
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { VERSION, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { codexToolsAllowed } from "./auth.ts";
 
 const DEFAULT_CODEX_BASE_URL = "https://chatgpt.com/backend-api";
@@ -70,6 +70,7 @@ export function resolveCodexApiRoot(baseUrl = DEFAULT_CODEX_BASE_URL): string {
 }
 
 function errorMessage(status: number, statusText: string, body: unknown): string {
+  const fallback = `Codex API request failed with HTTP ${status}${statusText ? ` ${statusText}` : ""}`;
   if (body && typeof body === "object") {
     const error = (body as { error?: unknown }).error;
     if (typeof error === "string" && error.trim()) return error;
@@ -77,11 +78,12 @@ function errorMessage(status: number, statusText: string, body: unknown): string
       const message = (error as { message?: unknown }).message;
       if (typeof message === "string" && message.trim()) return message;
     }
-    const message = (body as { message?: unknown }).message;
+    const { message, detail } = body as { message?: unknown; detail?: unknown };
     if (typeof message === "string" && message.trim()) return message;
+    if (typeof detail === "string" && detail.trim()) return `${fallback}: ${detail.trim()}`;
   }
   if (typeof body === "string" && body.trim()) return body.trim();
-  return `Codex API request failed with HTTP ${status}${statusText ? ` ${statusText}` : ""}`;
+  return fallback;
 }
 
 async function responseBody(response: Response): Promise<unknown> {
@@ -153,7 +155,8 @@ export class CodexApiClient {
     signal?: AbortSignal,
   ): Promise<T> {
     signal?.throwIfAborted();
-    const headers = new Headers({ originator: "pi", accept: "application/json" });
+    // Codex checks the calling client's version for features such as literature search.
+    const headers = new Headers({ originator: "pi", version: VERSION, accept: "application/json" });
     if (body !== undefined) headers.set("content-type", "application/json");
     // ProviderHeaders uses null to suppress a default header, never the literal "null".
     for (const [name, value] of Object.entries(this.headers)) {
@@ -228,12 +231,18 @@ function resolveCodexAuthModel(
         + "Enable Other providers in /99settings to use them from another model.",
     );
   }
-  // Never resolve an `openai` token here: its resource/audience is the public Responses API.
-  const model = ctx.modelRegistry.getModelsOfType("chat", "openai-codex").find((candidate) =>
-    candidate.provider === "openai-codex" && ctx.modelRegistry.isUsingOAuth(candidate)
-  );
-  if (!model) throw codexOAuthUnavailable();
-  return model;
+  // Match the active ChatGPT model by ID when possible, never by sharing its token.
+  // Otherwise use the first registered Codex OAuth model, regardless of command.
+  const activeId = ctx.model?.provider === "openai" && ctx.modelRegistry.isUsingOAuth(ctx.model)
+    ? ctx.model.id : undefined;
+  let fallback: ExtensionContext["model"];
+  for (const model of ctx.modelRegistry.getModelsOfType("chat", "openai-codex")) {
+    if (model.provider !== "openai-codex" || !ctx.modelRegistry.isUsingOAuth(model)) continue;
+    if (!activeId || model.id === activeId) return model;
+    fallback ??= model;
+  }
+  if (!fallback) throw codexOAuthUnavailable();
+  return fallback;
 }
 
 export async function createCodexApiClient(

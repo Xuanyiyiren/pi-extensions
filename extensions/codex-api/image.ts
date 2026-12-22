@@ -45,13 +45,19 @@ export type CodexImagePhase =
   | "saving"
   | "completed";
 
+type ImageFormat = "png" | "gif";
+
 export interface CodexImageDetails {
   phase: CodexImagePhase;
   savedPath?: string;
+  background?: "transparent" | "opaque" | "auto";
+  size?: string;
 }
 
 interface ImageResponse {
   data?: Array<{ b64_json?: unknown }>;
+  background?: unknown;
+  size?: unknown;
 }
 
 interface ImageReference {
@@ -93,13 +99,17 @@ export function normalizeCodexImageSize(value?: string): string {
 function outputPath(
   files: WorkspaceFileSystem,
   toolCallId: string,
+  format: ImageFormat,
   requested?: string,
 ): string {
-  const path = requested?.trim()
-    ? requested.trim()
-    : `output/codex-images/${sanitizeFilePart(toolCallId)}.png`;
+  const path = requested?.trim() || `output/codex-images/${sanitizeFilePart(toolCallId)}.${format}`;
   const absolute = files.resolvePath(path);
-  return files.extname(absolute).toLowerCase() === ".png" ? absolute : `${absolute}.png`;
+  const extension = files.extname(absolute).toLowerCase();
+  if (extension === `.${format}`) return absolute;
+  if (extension === ".gif" || extension === ".png") {
+    throw new Error(`output_path must end in .${format} for this request. Set gif only for GIF output.`);
+  }
+  return `${absolute}.${format}`;
 }
 
 async function assertDoesNotExist(
@@ -163,12 +173,21 @@ function recentConversationImages(ctx: ExtensionContext, count: number): ImageRe
   return selected.map((image_url) => ({ image_url }));
 }
 
-function firstImage(response: ImageResponse): string {
+function firstImage(response: ImageResponse, format: ImageFormat): Buffer {
   const value = response.data?.[0]?.b64_json;
-  if (typeof value !== "string" || value.length === 0) {
+  if (typeof value !== "string" || !value.trim()) {
     throw new Error("Codex image API returned no image data");
   }
-  return value;
+  // An unsupported GIF request may come back as a still PNG. Never label it
+  // as animation, change the destination after preflight, or generate again.
+  const bytes = Buffer.from(value, "base64");
+  const matches = format === "gif"
+    ? /^GIF8[79]a$/.test(bytes.toString("latin1", 0, 6))
+    : bytes.toString("hex", 0, 8) === "89504e470d0a1a0a";
+  if (!matches) {
+    throw new Error(`Codex did not return the requested ${format.toUpperCase()} format. Nothing saved; no automatic retry.`);
+  }
+  return bytes;
 }
 
 function imagePhaseLabel(phase: CodexImagePhase): string {
@@ -176,7 +195,7 @@ function imagePhaseLabel(phase: CodexImagePhase): string {
   if (phase === "authenticating") return "Authenticating with Codex…";
   if (phase === "reading-references") return "Reading reference images…";
   if (phase === "generating") return "Waiting for Codex image generation…";
-  if (phase === "saving") return "Saving generated PNG…";
+  if (phase === "saving") return "Saving generated image…";
   return "Image completed";
 }
 
@@ -188,13 +207,14 @@ export function registerCodexImageTool(
     name: "codex_image",
     label: "Codex Image",
     description:
-      "Generate or edit a PNG with up to five reference images. Requires a separate openai-codex OAuth login; openai ChatGPT sign-in alone is insufficient. Uses the /99settings image model (default gpt-image-2.5-flare), never API-key billing.",
-    promptSnippet: "Generate or edit raster images through the active Codex subscription",
+      "Generate or edit a PNG or short GIF with up to five reference images. Requires separate openai-codex OAuth; openai ChatGPT sign-in alone is insufficient. Uses the /99settings image model (default gpt-image-2.5-flare), never API-key billing.",
+    promptSnippet: "Generate or edit static images and short GIF animations through the Codex subscription",
     promptGuidelines: [
       "Use codex_image for requested raster images or edits with openai-codex OAuth. Other active providers need Other providers enabled unless using openai ChatGPT OAuth; its token is not used for images.",
-      "Load the gpt-image-prompts skill before generating or editing an image; it covers prompt structure, composition, aspect-ratio control, exact text, and edit patterns.",
+      "Load the gpt-image-prompts skill before generating or editing images or GIFs. It covers framing, exact text, precise edits, transparent cutouts, and seamless loops.",
       "For a new image, omit both reference fields. For an edit, use referenced_paths for files or num_last_images_to_include for recent attached/generated conversation images; never provide both.",
-      "Omit size and quality unless explicitly requested; the backend may ignore size, so describe the aspect ratio in the prompt (see the skill).",
+      "Omit size and quality unless explicitly requested. Describe the intended aspect ratio and framing in the prompt; exact output dimensions are not guaranteed.",
+      "Choose the background and format from the intended use. Honor explicit preferences and preserve unrelated details in edits. Use transparent_background for cutouts and overlays. Use gif for short loops or simple motion; otherwise keep PNG. For GIF edits, use a regular still-image sprite sheet, not the GIF itself.",
       "Keep codex_image paths inside the local workspace. With SSH Remote active, use remote paths, including absolute paths and parent directories. Never overwrite an existing asset; report the saved path.",
     ],
     parameters: Type.Object({
@@ -214,12 +234,22 @@ export function registerCodexImageTool(
       size: Type.Optional(Type.String({
         minLength: 1,
         pattern: "^(auto|[1-9][0-9]*x[1-9][0-9]*)$",
-        description: "Exact Codex image output size as WIDTHxHEIGHT only when required. Edges must be divisible by 16 and at most 3840px, aspect ratio 1:3 to 3:1, total 655360 to 8294400 pixels. May be ignored by the backend; control the aspect ratio with composition words in the prompt (see the gpt-image-prompts skill).",
+        description: "Requested size as WIDTHxHEIGHT only when required. Edges must be divisible by 16 and at most 3840px, aspect ratio 1:3 to 3:1, total 655360 to 8294400 pixels. The backend may ignore size; describe the desired composition in the prompt too.",
       })),
       quality: Type.Optional(ImageQualitySchema),
+      transparent_background: Type.Optional(Type.Boolean({
+        description: "Choose true for an isolated asset to place over other content, false for an opaque backdrop, or omit to let the image model decide",
+      })),
+      gif: Type.Optional(Type.Object({
+        frame_count: Type.Optional(Type.Integer({ minimum: 2, maximum: 16 })),
+        frame_duration_ms: Type.Optional(Type.Integer({ minimum: 20, maximum: 2000 })),
+      }, {
+        additionalProperties: false,
+        description: "Choose for short animations, e.g. a looping loading indicator. Use {} for defaults (9 frames, 200 ms each); omit for still PNG. Experimental; depends on backend support",
+      })),
       output_path: Type.Optional(Type.String({
         minLength: 1,
-        description: "New PNG path on the active host; defaults under output/codex-images",
+        description: "New .png path (.gif with gif); defaults under output/codex-images on the active host",
       })),
     }, { additionalProperties: false }),
     async execute(toolCallId, params, signal, onUpdate, ctx) {
@@ -227,6 +257,8 @@ export function registerCodexImageTool(
       if (config.imageEnabled === false) {
         throw new Error("codex_image is disabled in /99settings > Codex API > Tools");
       }
+      const gif = params.gif;
+      const format = gif ? "gif" : "png";
       const references = params.referenced_paths ?? [];
       const recentImageCount = params.num_last_images_to_include;
       if (references.length > MAX_REFERENCE_IMAGES) {
@@ -237,7 +269,7 @@ export function registerCodexImageTool(
       }
       const operation = references.length === 0 && recentImageCount === undefined ? "generate" : "edit";
       const files = resolveWorkspaceFiles(pi, ctx.cwd);
-      const savedPath = outputPath(files, toolCallId, params.output_path);
+      const savedPath = outputPath(files, toolCallId, format, params.output_path);
       const quality: CodexImageQuality = params.quality ?? config.imageQuality ?? "auto";
       const size = normalizeCodexImageSize(params.size);
       const update = (phase: CodexImagePhase) => onUpdate?.({
@@ -263,9 +295,19 @@ export function registerCodexImageTool(
         update("reading-references");
         images = recentConversationImages(ctx, recentImageCount);
       }
+      if (gif && images?.some(({ image_url }) => /^data:image\/gif[;,]/i.test(image_url))) {
+        throw new Error("For GIF edits, provide the frames as a regular still-image sprite sheet, not a GIF reference");
+      }
+      const background = params.transparent_background === undefined
+        ? "auto" : params.transparent_background ? "transparent" : "opaque";
       const request = {
         prompt: params.prompt,
-        background: "auto",
+        background,
+        ...(gif && {
+          output_format: "gif",
+          frame_count: gif.frame_count,
+          frame_duration_ms: gif.frame_duration_ms,
+        }),
         model: config.imageModel ?? DEFAULT_CODEX_API_CONFIG.imageModel,
         quality,
         size,
@@ -274,29 +316,27 @@ export function registerCodexImageTool(
       const response = images === undefined
         ? await client.post<ImageResponse>("images/generations", request, signal)
         : await client.post<ImageResponse>("images/edits", { ...request, images }, signal);
-      const data = firstImage(response);
+      const bytes = firstImage(response, format);
       update("saving");
       await files.mkdir(files.dirname(savedPath), { signal });
       // Generation can take a long time. Do not overwrite an asset created
       // since the initial preflight check while the request was in flight.
       await assertDoesNotExist(files, savedPath, signal);
-      await files.writeFile(
-        savedPath,
-        Buffer.from(data, "base64"),
-        { signal },
-      );
-      // Image generation does not consume the Codex rate-limit window, so no
-      // usage refresh is needed here.
-
+      await files.writeFile(savedPath, bytes, { signal });
+      const details: CodexImageDetails = { phase: "completed", savedPath };
+      if (response.background === "transparent" || response.background === "opaque" || response.background === "auto") {
+        details.background = response.background;
+      }
+      if (typeof response.size === "string" && /^\d{1,5}x\d{1,5}$/.test(response.size)) details.size = response.size;
+      const info = [details.size, details.background && `background: ${details.background}`].filter(Boolean);
+      const label = format === "gif" ? "GIF" : "image";
+      const message = `${operation === "edit" ? "Edited" : "Generated"} ${label} saved to ${savedPath}`;
       return {
         content: [
-          { type: "text", text: `${operation === "edit" ? "Edited" : "Generated"} image saved to ${savedPath}` },
-          { type: "image", data, mimeType: "image/png" },
+          { type: "text", text: info.length ? `${message} (${info.join(", ")})` : message },
+          { type: "image", data: bytes.toString("base64"), mimeType: `image/${format}` },
         ],
-        details: {
-          phase: "completed",
-          savedPath,
-        } satisfies CodexImageDetails,
+        details,
       };
     },
     renderCall(args, theme, context) {
@@ -331,6 +371,9 @@ export function registerCodexImageTool(
           + (recentParameter ? ` ${theme.fg("dim", recentParameter)}` : "")
           + (sizeParameter ? ` ${theme.fg("dim", sizeParameter)}` : "")
           + (qualityParameter ? ` ${theme.fg("dim", qualityParameter)}` : "")
+          + (typeof args.transparent_background === "boolean"
+            ? ` ${theme.fg("dim", `background=${args.transparent_background ? "transparent" : "opaque"}`)}` : "")
+          + (args.gif ? ` ${theme.fg("dim", `gif=${args.gif.frame_count ?? 9}×${args.gif.frame_duration_ms ?? 200}ms`)}` : "")
           + (outputParameter ? ` ${theme.fg("muted", outputParameter)}` : "")
           + streamingSuffix(
               theme,

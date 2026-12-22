@@ -137,7 +137,7 @@ function normalizeSource(value: unknown): CodexSearchSource | undefined {
   const url = safeUrl(stringField(item, "url", "source_url", "sourceUrl", "page_url", "pageUrl"));
   const domain = stringField(item, "domain", "source_domain", "sourceDomain") ?? domainFor(url);
   const title = cleanInline(stringField(item, "title", "name", "caption") ?? domain ?? url ?? "Search result");
-  const snippetValue = stringField(item, "snippet", "description", "text", "content");
+  const snippetValue = stringField(item, "snippet", "description", "text", "content", "abstract", "caption");
   const cleanedSnippet = snippetValue ? cleanInline(snippetValue) : undefined;
   let snippet = cleanedSnippet && !/^Image:/i.test(cleanedSnippet) ? cleanedSnippet : undefined;
   if (snippet === title) snippet = undefined;
@@ -538,7 +538,13 @@ export function compactCodexSearchSources(output: string, sources: CodexSearchSo
       .replace(/^[ \t]+$/gm, "")
       .replace(/\n{3,}/g, "\n\n")
       .trim();
-    if (compacted) blocks.push(compacted);
+    if (compacted) {
+      // A result header may contain only its citation; the caption or paper
+      // abstract can be present exclusively in the out-of-band metadata.
+      const metadata = !source.snippet && source.refId
+        ? sources.find((item) => item.refId === source.refId) : undefined;
+      blocks.push(metadata?.snippet ? `${compacted}\n${metadata.snippet}` : compacted);
+    }
   }
   for (const source of sources) {
     if (source.refId ? seenRefs.has(source.refId) : source.url && seenUrls.has(source.url)) continue;
@@ -640,7 +646,7 @@ function searchDocuments(
 function isDocumentResult(block: string): boolean {
   const header = block.split("\n").slice(0, 2).join("\n");
   // Search snippets can contain numbered lines; an explicit search reference wins.
-  if (/citeturn\d+(?:search|image)\d+/.test(header)) return false;
+  if (/citeturn\d+(?:search|academia|literature|image)\d+/.test(header)) return false;
   return /citeturn\d+view\d+/.test(header)
     || /Source:\s*(?:open|click|find|screenshot)\b/i.test(header)
     || /^L\d+:/m.test(block)
@@ -653,7 +659,7 @@ export function createCodexSearchDisplay(
   results?: unknown[],
 ): CodexSearchDisplay {
   if (hasItems(params.open)) output = normalizeCodexOpenErrors(output);
-  const hasSearch = hasItems(params.search_query) || hasItems(params.image_query);
+  const hasSearch = hasItems(params.search_query) || hasItems(params.literature_search_query) || hasItems(params.image_query);
   const hasLookup = ["weather", "finance", "sports", "time"].some((key) => hasItems(params[key]));
   const hasDocument = ["open", "click", "find", "screenshot"].some((key) => hasItems(params[key]));
   if (Number(hasSearch) + Number(hasLookup) + Number(hasDocument) > 1) {

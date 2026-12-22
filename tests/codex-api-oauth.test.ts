@@ -4,10 +4,12 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { InMemoryCredentialStore, type AssistantMessage, type Model, type Api } from "@earendil-works/pi-ai";
+import { zstdDecompressSync } from "node:zlib";
+import { InMemoryCredentialStore, validateToolArguments, type AssistantMessage, type Model, type Api } from "@earendil-works/pi-ai";
 import {
   ModelRegistry,
   ModelRuntime,
+  VERSION,
   type ExtensionAPI,
   type ExtensionContext,
   type ToolDefinition,
@@ -214,6 +216,54 @@ test("Codex backend clients use only openai-codex credentials under an active op
   assert.deepEqual(resolvedProviders, ["openai-codex"], "never resolve the newer OpenAI token for a legacy endpoint");
 });
 
+test("all authorized providers call search directly without switching models or delegating", async (t) => {
+  const active = subscriptionModel("openai", "future-model");
+  const first = subscriptionModel("openai-codex", "gpt-5.6-luna");
+  const matching = subscriptionModel("openai-codex", active.id);
+  const known = subscriptionModel("openai-codex", "gpt-6.3-astra");
+  const ctx = fixture({ active, models: [active, first, matching, known] });
+  const completion = t.mock.method(ctx.modelRegistry, "complete");
+  const models: string[] = [];
+  const tool = captureTool((pi) => registerCodexSearchTool(pi, () => DEFAULT_CODEX_API_CONFIG));
+  const network = t.mock.method(globalThis, "fetch", async (url, init) => {
+    const request = new Request(url, init);
+    assert.equal(request.url, "https://chatgpt.com/backend-api/codex/alpha/search");
+    assert.equal(request.headers.get("authorization"), `Bearer ${legacyToken()}`);
+    assert.equal(request.headers.get("originator"), "pi");
+    assert.equal(request.headers.get("version"), VERSION);
+    const body = await request.json();
+    assert.deepEqual(body.settings.allowed_callers, ["direct"]);
+    assert.equal(body.input, undefined, "do not forward the conversation");
+    models.push(body.model);
+    return Response.json({ output: "Paper found" });
+  });
+  const args = { literature_search_query: [{ q: "Sample query" }] };
+  const web = { search_query: args.literature_search_query };
+  assert.equal(tool.parameters.properties?.model, undefined);
+  assert.equal(tool.parameters.properties?.search_model, undefined);
+  await tool.execute("paper", args, undefined, undefined, ctx);
+  await tool.execute("web", web, undefined, undefined, ctx);
+  ctx.model = subscriptionModel("openai", "no-codex-counterpart");
+  await tool.execute("unmatched", args, undefined, undefined, ctx);
+  ctx.model = known;
+  await tool.execute("codex", args, undefined, undefined, ctx);
+  assert.equal(ctx.model, known);
+  ctx.model = { ...active, provider: "anthropic", api: "anthropic-messages" };
+  await assert.rejects(tool.execute("blocked", args, undefined, undefined, ctx), /Other providers/);
+  const crossProvider = captureTool((pi) => registerCodexSearchTool(pi, () => ({
+    ...DEFAULT_CODEX_API_CONFIG, allowOtherProviders: true,
+  })));
+  await crossProvider.execute("third-party", args, undefined, undefined, ctx);
+  await crossProvider.execute("third-party-web", web, undefined, undefined, ctx);
+  assert.deepEqual(models, Array(6).fill("gpt-6.2-sol"), "independent of catalog order, matching ID and caller");
+  assert.equal(ctx.model.provider, "anthropic");
+  assert.equal(completion.mock.callCount(), 0);
+  ctx.model = active;
+  ctx.modelRegistry.isUsingOAuth = (model: Model<Api>) => model.provider === "openai";
+  await assert.rejects(tool.execute("expired", args, undefined, undefined, ctx), /separate Codex login/);
+  assert.equal(network.mock.callCount(), 6);
+});
+
 test("search and images report missing legacy OAuth before making any backend request", async (t) => {
   const temporary = await mkdtemp(join(tmpdir(), "pi-codex-oauth-tools-"));
   t.after(() => rm(temporary, { recursive: true, force: true }));
@@ -241,6 +291,7 @@ test("nullable provider headers delete defaults case-insensitively while retaini
     headers: {
       Originator: "overridden",
       ORIGINATOR: null,
+      Version: null,
       ACCEPT: null,
       "Content-Type": null,
       "X-Removed": null,
@@ -251,7 +302,7 @@ test("nullable provider headers delete defaults case-insensitively while retaini
   });
   const client = await createCodexApiClient(ctx, { fetch: async (input, init) => {
     const request = new Request(input, init);
-    for (const name of ["originator", "accept", "x-removed"]) assert.equal(request.headers.has(name), false);
+    for (const name of ["originator", "version", "accept", "x-removed"]) assert.equal(request.headers.has(name), false);
     // Fetch supplies its own text/plain default for a string body; our supplied
     // headers must still omit Content-Type rather than serializing null.
     assert.equal(new Headers(init?.headers).has("content-type"), false);
@@ -264,6 +315,14 @@ test("nullable provider headers delete defaults case-insensitively while retaini
   } });
   assert.deepEqual(await client.post("responses", { model: "gpt-test" }), { ok: true });
   assert.equal(client.accountId, "acct-legacy-test");
+});
+
+test("a provider can override Pi's default version without appending a second value", async () => {
+  const client = new CodexApiClient({
+    accessToken: legacyToken(), accountId: "acct-legacy-test", headers: { VERSION: "test-version" },
+    fetch: async (_input, init) => Response.json({ version: new Headers(init?.headers).get("version") }),
+  });
+  assert.deepEqual(await client.get("test"), { version: "test-version" });
 });
 
 test("resolved auth base URLs and direct clients reject insecure origins and URL credentials", async () => {
@@ -550,17 +609,17 @@ test("modern-only OAuth keeps legacy commands/status hidden; adding legacy auth 
   assert.equal(statuses.at(-1), undefined);
 });
 
-function responsesStream(model: string, extraEvents: object[] = []): Response {
+function responsesStream(model: string, extraEvents: object[] = [], text = "A native SDK test answer."): Response {
   const item = {
     type: "message", id: "msg-test", role: "assistant", status: "completed",
-    content: [{ type: "output_text", text: "A native SDK test answer.", annotations: [] }],
+    content: [{ type: "output_text", text, annotations: [] }],
   };
   const events = [
     { type: "response.created", response: { id: "resp-test", model, status: "in_progress", output: [] } },
     ...extraEvents,
     { type: "response.output_item.added", output_index: 0, item: { ...item, status: "in_progress", content: [] } },
     { type: "response.content_part.added", output_index: 0, content_index: 0, item_id: item.id, part: { type: "output_text", text: "", annotations: [] } },
-    { type: "response.output_text.delta", output_index: 0, content_index: 0, item_id: item.id, delta: "A native SDK test answer." },
+    { type: "response.output_text.delta", output_index: 0, content_index: 0, item_id: item.id, delta: text },
     { type: "response.output_item.done", output_index: 0, item },
     { type: "response.completed", response: {
       id: "resp-test", model, status: "completed", output: [item],
@@ -571,6 +630,84 @@ function responsesStream(model: string, extraEvents: object[] = []): Response {
     headers: { "content-type": "text/event-stream" },
   });
 }
+
+const outputSchema = {
+  type: "object",
+  properties: { label: { type: "string" }, tags: { type: "array", items: { type: "string" } } },
+  required: ["label", "tags"], additionalProperties: false,
+};
+
+test("codex_ask sends strict JSON Schema per call through both Pi 1.11 OAuth adapters (mock HTTP)", async (t) => {
+  const credentials = new InMemoryCredentialStore();
+  await credentials.modify("openai-codex", async () => ({
+    type: "oauth", access: legacyToken(), refresh: "unused", expires: Date.now() + 3600000, accountId: "acct-legacy-test",
+  }));
+  await credentials.modify("openai", async () => ({
+    type: "oauth", access: "test-openai-oauth-access", refresh: "unused", expires: Date.now() + 3600000,
+    clientId: "test-client", scopes: ["chatgpt.tokens.use.direct"],
+  }));
+  const registry = new ModelRegistry(await ModelRuntime.create({ credentials, modelsPath: null, allowModelNetwork: false }));
+  const complete = registry.complete.bind(registry);
+  // Force SSE so the real Codex adapter cannot open a websocket outside the mock.
+  t.mock.method(registry, "complete", (model, context, options) => complete(model, context, {
+    ...options, transport: "sse", maxRetries: 0,
+  }));
+  const requests: Array<{ url: string; auth: string | null; body: any }> = [];
+  const json = '{"label":"sample","tags":["test"]}';
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    const request = new Request(url, init);
+    const body = request.headers.get("content-encoding") === "zstd"
+      ? JSON.parse(zstdDecompressSync(await request.arrayBuffer()).toString("utf8"))
+      : await request.json();
+    requests.push({ url: request.url, auth: request.headers.get("authorization"), body });
+    return responsesStream(body.model, [], body.text?.format ? json : "Plain response");
+  });
+  const tool = captureTool((pi) => registerCodexAskTool(pi, () => ({
+    ...DEFAULT_CODEX_API_CONFIG, askEnabled: true, fastMode: true,
+  })));
+  for (const provider of ["openai-codex", "openai"]) {
+    const model = registry.getModelsOfType("chat", provider).find((item) => item.id === "gpt-6.3-astra");
+    assert.ok(model && registry.isUsingOAuth(model));
+    const ctx = fixture({ active: model });
+    ctx.modelRegistry = registry;
+    const checked = validateToolArguments(tool, {
+      id: "json", name: tool.name, arguments: { prompt: "Extract tags.", output_schema: outputSchema, verbosity: "high" },
+    });
+    const result = await tool.execute("json", checked, undefined, undefined, ctx);
+    const { body, url, auth } = requests.at(-1)!;
+    assert.equal(url, provider === "openai" ? "https://api.openai.com/v1/responses" : "https://chatgpt.com/backend-api/codex/responses");
+    assert.equal(auth, `Bearer ${provider === "openai" ? "test-openai-oauth-access" : legacyToken()}`);
+    assert.equal(body.service_tier, "priority");
+    assert.deepEqual(body.text, {
+      verbosity: "high", format: { name: "codex_output_schema", type: "json_schema", strict: true, schema: outputSchema },
+    });
+    assert.deepEqual(result.content, [{ type: "text", text: json }]);
+    assert.equal(result.usage?.totalTokens, 15);
+    assert.ok(!("output_schema" in result.details));
+    const plain = await tool.execute("text", { prompt: "Plain text" }, undefined, undefined, ctx);
+    assert.equal(requests.at(-1)?.body.text?.format, undefined);
+    assert.deepEqual(plain.content, [{ type: "text", text: "Plain response" }]);
+  }
+  assert.equal(requests.length, 4);
+});
+
+test("codex_ask rejects invalid schema fields before completion and never presents incomplete or non-JSON answers as structured", async () => {
+  const ctx = fixture();
+  const tool = captureTool((pi) => registerCodexAskTool(pi, () => ({ ...DEFAULT_CODEX_API_CONFIG, askEnabled: true })));
+  const run = (output_schema: object) => tool.execute("json", { prompt: "Extract", output_schema }, undefined, undefined, ctx);
+  await assert.rejects(run({ ...outputSchema, additionalProperties: true }), /additionalProperties to false/);
+  await assert.rejects(run({ ...outputSchema, required: ["label"] }), /require every property/);
+  await assert.rejects(run({ ...outputSchema, required: ["label", "other"] }), /require every property/);
+  for (const [text, stopReason, message] of [
+    ["Not a JSON object", "stop", /valid JSON/],
+    ["[]", "stop", /output_schema fields/],
+    ['{"label":"test","other":[]}', "stop", /output_schema fields/],
+    ['{"label":"test","tags":[]}', "length", /incomplete: length/],
+  ] as const) {
+    ctx.modelRegistry.complete = async () => answer(ctx.model, { content: [{ type: "text", text }], stopReason });
+    await assert.rejects(run(outputSchema), message);
+  }
+});
 
 test("Pi 1.11 Codex adapter forwards live SSE limits to the standalone request observer (mock HTTP)", async (t) => {
   const credentials = new InMemoryCredentialStore();

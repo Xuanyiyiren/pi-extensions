@@ -37,8 +37,11 @@ const SearchQuery = Type.Object({
   })),
 }, { additionalProperties: false });
 
+const DomainList = Type.Array(Type.String({ minLength: 1 }), { minItems: 1 });
+
 const SEARCH_OPERATIONS = new Set([
   "search",
+  "literature",
   "image",
   "open",
   "click",
@@ -55,6 +58,11 @@ const SearchCommandsSchema = Type.Object({
     minItems: 1,
     maxItems: 4,
     description: "Run up to four related web searches",
+  })),
+  literature_search_query: Type.Optional(Type.Array(SearchQuery, {
+    minItems: 1,
+    maxItems: 4,
+    description: "Search scientific papers, including arXiv full text. Open and cite primary sources",
   })),
   image_query: Type.Optional(Type.Array(SearchQuery, {
     minItems: 1,
@@ -118,6 +126,26 @@ const SearchCommandsSchema = Type.Object({
   time: Type.Optional(Type.Array(Type.Object({
     utc_offset: Type.String({ pattern: "^[+-][0-9]{2}:[0-9]{2}$" }),
   }, { additionalProperties: false }), { minItems: 1 })),
+  user_location: Type.Optional(Type.Object({
+    country: Type.Optional(Type.String({ pattern: "^[A-Za-z]{2}$", description: "Two-letter country code" })),
+    region: Type.Optional(Type.String({ minLength: 1 })),
+    city: Type.Optional(Type.String({ minLength: 1 })),
+    timezone: Type.Optional(Type.String({ minLength: 1, description: "IANA time zone" })),
+  }, {
+    minProperties: 1, additionalProperties: false,
+    description: "Approximate location for this request only, when explicitly supplied for the search. Never infer it from the host",
+  })),
+  filters: Type.Optional(Type.Object({
+    allowed_domains: Type.Optional(DomainList),
+    blocked_domains: Type.Optional(DomainList),
+  }, {
+    minProperties: 1, additionalProperties: false,
+    description: "Request-wide domain filters for the search service. Use bare domains, not URLs",
+  })),
+  image_settings: Type.Optional(Type.Object({
+    max_results: Type.Optional(Type.Integer({ minimum: 1 })),
+    caption: Type.Optional(Type.Boolean()),
+  }, { minProperties: 1, additionalProperties: false, description: "Options for image_query only" })),
   response_length: Type.Optional(stringEnum(["short", "medium", "long"],
     "Search/lookup response size; does not reliably shorten opened page bodies",
   )),
@@ -177,6 +205,8 @@ export const COMMAND_SUPPORTED_MODES: Readonly<
   Record<string, readonly CodexEffectiveSearchMode[]>
 > = {
   search_query: ["cached", "indexed", "live"],
+  // Indexed verified on a supported model; forward cached/live as upstream does.
+  literature_search_query: ["cached", "indexed", "live"],
   image_query: ["cached", "indexed", "live"],
   open: ["cached", "indexed", "live"],
   click: ["cached", "indexed", "live"],
@@ -244,10 +274,8 @@ function extractTurnRef(output: string): string | undefined {
  */
 export async function primeScreenshotRefs(
   client: CodexApiClient,
-  sessionId: string,
-  screenshotItems: any[],
-  effectiveMode: CodexEffectiveSearchMode,
-  searchContextSize: string,
+  request: { id: string; model: string; settings: Record<string, unknown>; max_output_tokens: number },
+  screenshotItems: Array<{ ref_id: string }>,
   signal?: AbortSignal,
 ): Promise<boolean> {
   let primedAny = false;
@@ -256,18 +284,11 @@ export async function primeScreenshotRefs(
     if (!refId || TURN_REF_PATTERN.test(refId)) continue;
     try {
       const primed = await client.post<SearchResponse>("alpha/search", {
-        id: sessionId,
-        model: client.modelId,
+        ...request,
         commands: {
           open: [{ ref_id: refId, lineno: 0 }],
           response_length: "short",
         },
-        settings: {
-          search_context_size: searchContextSize,
-          allowed_callers: ["direct"],
-          external_web_access: externalWebAccess(effectiveMode),
-        },
-        max_output_tokens: 12_000,
       }, signal);
       const output = typeof primed.output === "string"
         ? primed.output
@@ -278,6 +299,7 @@ export async function primeScreenshotRefs(
         primedAny = true;
       }
     } catch {
+      signal?.throwIfAborted();
       // Leave the original ref_id in place so the backend reports the error.
     }
   }
@@ -446,19 +468,16 @@ function formatSearchArgumentParts(
   effectiveMode?: CodexEffectiveSearchMode,
 ): string[] {
   const parts: string[] = [];
-  for (const item of argumentItems(params.search_query)) {
-    const options = [
-      item?.recency !== undefined ? `recent=${item.recency}d` : "",
-      item?.domains?.length ? `domains=${item.domains.join(",")}` : "",
-    ].filter(Boolean).join(" ");
-    parts.push(`search ${quote(item?.q)}${options ? ` ${options}` : ""}`);
-  }
-  for (const item of argumentItems(params.image_query)) {
-    const options = [
-      item?.recency !== undefined ? `recent=${item.recency}d` : "",
-      item?.domains?.length ? `domains=${item.domains.join(",")}` : "",
-    ].filter(Boolean).join(" ");
-    parts.push(`image ${quote(item?.q)}${options ? ` ${options}` : ""}`);
+  for (const [operation, queries] of [
+    ["search", params.search_query], ["literature", params.literature_search_query], ["image", params.image_query],
+  ]) {
+    for (const item of argumentItems(queries)) {
+      const options = [
+        item?.recency !== undefined ? `recent=${item.recency}d` : "",
+        Array.isArray(item?.domains) && item.domains.length ? `domains=${item.domains.join(",")}` : "",
+      ].filter(Boolean).join(" ");
+      parts.push(`${operation} ${quote(item?.q)}${options ? ` ${options}` : ""}`);
+    }
   }
   for (const item of argumentItems(params.open)) {
     parts.push(`open ${item?.ref_id ?? ""}${item?.lineno !== undefined ? `:${item.lineno}` : ""}`);
@@ -489,6 +508,9 @@ function formatSearchArgumentParts(
   }
   for (const item of argumentItems(params.time)) {
     parts.push(`time ${item?.utc_offset ?? ""}`);
+  }
+  for (const key of ["filters", "user_location", "image_settings"]) {
+    if (params[key]) parts.push(`${key}=${JSON.stringify(params[key])}`);
   }
   if (params.response_length) parts.push(`response=${params.response_length}`);
   if (effectiveMode) parts.push(`mode=${effectiveMode}`);
@@ -539,11 +561,11 @@ export function registerCodexSearchTool(
     name: "codex_search",
     label: "Codex Search",
     description:
-      "Search web/images, navigate references, capture PDF pages, and query finance, weather, sports, or time. Requires a separate openai-codex OAuth login; openai ChatGPT sign-in alone is insufficient. Search before opening.",
-    promptSnippet: "Search and navigate web sources or query current structured data through Codex",
+      "Search web, papers or images, navigate references, capture PDF pages, and query finance, weather, sports, or time. Requires a separate openai-codex OAuth login; openai ChatGPT sign-in alone is insufficient. Search before opening.",
+    promptSnippet: "Search and navigate web sources, papers or images, or query structured data through Codex",
     promptGuidelines: [
-      "codex_search requires openai-codex OAuth; other active providers need Other providers enabled unless using openai ChatGPT OAuth.",
-      "For web research, search first and open only strong ref_ids; use image_query only for images. With short output, batch at most three queries; a fourth needs medium or long.",
+      "codex_search uses openai-codex OAuth directly, not codex_ask. Enable Other providers for non-subscription models.",
+      "For web research, search first and open only strong ref_ids; use image_query for images and literature_search_query for papers. With short output, batch at most three queries; a fourth needs medium or long.",
       "Direct URLs are best effort; do not retry blocked URLs. Navigate at most three pages per call; open/click/find may return full documents despite response_length or lineno, so split large batches.",
       "Use finance, weather, sports, and time for structured data, separately from page navigation. Weather: duration=1 for current conditions; after no data, retry once, then search. Crypto: BTC/ETH, not BTC-USD. market does not resolve unsupported exchanges. NHL standings: search nhl.com instead.",
       "Use cached for stable facts, indexed for recent sources, and live for same-day events; only Auto honors search_mode. Lookup families are routed to a supported mode. For breaking news, include the exact date and recency=1, and disclose freshness limits.",
@@ -557,24 +579,19 @@ export function registerCodexSearchTool(
       if (config.searchEnabled === false) {
         throw new Error("codex_search is disabled in /99settings > Codex API > Tools");
       }
-      const { search_mode: requestedMode, ...commands } = params;
-      if (!hasCommand(commands as Record<string, unknown>)) {
+      const { search_mode: requestedMode, user_location, filters, image_settings, ...commands } = params;
+      if (!hasCommand(commands)) {
         throw new Error("codex_search requires at least one search or lookup command");
+      }
+      if (image_settings && !commands.image_query?.length) {
+        throw new Error("image_settings requires an image_query");
       }
       // The backend requires tool: "sports" on every sports item; the field
       // is hidden from the model schema, so inject it unconditionally here.
-      for (const item of argumentItems(commands.sports)) {
-        if (item && typeof item === "object") {
-          item.tool = "sports";
-        }
-      }
-      const effectiveMode = resolveSearchModeForCommands(
-        config.searchMode,
-        requestedMode,
-        commands as Record<string, unknown>,
-      );
-      const sessionId = ctx.sessionManager.getSessionId();
-      const screenshotItems = argumentItems(commands.screenshot);
+      if (commands.sports) commands.sports = commands.sports.map((item) => ({ ...item, tool: "sports" }));
+      const effectiveMode = resolveSearchModeForCommands(config.searchMode, requestedMode, commands);
+      const screenshotItems = commands.screenshot?.map((item) => ({ ...item })) ?? [];
+      if (screenshotItems.length) commands.screenshot = screenshotItems;
       onUpdate?.({
         content: [{ type: "text", text: "Authenticating with Codex…" }],
         details: { mode: effectiveMode, phase: "authenticating" },
@@ -582,34 +599,37 @@ export function registerCodexSearchTool(
       const client = await createCodexApiClient(ctx, {
         allowOtherProviders: config.allowOtherProviders,
       });
-      if (screenshotItems.some((item) => !TURN_REF_PATTERN.test(String(item?.ref_id ?? "")))) {
+      // alpha/search requires a model ID and checks it for literature support.
+      // This is a request field, not a chat invocation. Keep it independent of the caller.
+      const request = {
+        id: ctx.sessionManager.getSessionId(),
+        model: "gpt-6.2-sol",
+        settings: {
+          search_context_size: config.searchContextSize,
+          allowed_callers: ["direct"],
+          external_web_access: externalWebAccess(effectiveMode),
+          user_location: user_location && {
+            ...user_location, type: "approximate", country: user_location.country?.toUpperCase(),
+          },
+          filters,
+        },
+        max_output_tokens: 12_000,
+      };
+      if (screenshotItems.some((item) => !TURN_REF_PATTERN.test(item.ref_id))) {
         onUpdate?.({
           content: [{ type: "text", text: "Opening PDF to resolve screenshot reference…" }],
           details: { mode: effectiveMode, phase: "searching" },
         });
-        await primeScreenshotRefs(
-          client,
-          sessionId,
-          screenshotItems,
-          effectiveMode,
-          config.searchContextSize,
-          signal,
-        );
+        await primeScreenshotRefs(client, request, screenshotItems, signal);
       }
       onUpdate?.({
         content: [{ type: "text", text: "Waiting for Codex search…" }],
         details: { mode: effectiveMode, phase: "searching" },
       });
       const response = await client.post<SearchResponse>("alpha/search", {
-        id: sessionId,
-        model: client.modelId,
+        ...request,
+        settings: { ...request.settings, image_settings },
         commands,
-        settings: {
-          search_context_size: config.searchContextSize,
-          allowed_callers: ["direct"],
-          external_web_access: externalWebAccess(effectiveMode),
-        },
-        max_output_tokens: 12_000,
       }, signal);
       const responseOutput = typeof response.output === "string"
         ? response.output
