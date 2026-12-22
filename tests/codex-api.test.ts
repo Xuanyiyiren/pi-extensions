@@ -2678,6 +2678,33 @@ test("Codex usage shows limit reached instead of a percentage", () => {
   assert.equal(formatCodexStatus(normalHeaderSnapshots, false, now), "Codex 5h 50% 1h");
 });
 
+test("Codex status shows the longest window only when that limit is reached, regardless of server order", () => {
+  const now = 1_700_000_000_000;
+  const short = { windowMinutes: 300, resetsAt: now / 1000 + 7200 };
+  const long = { windowMinutes: 10080, resetsAt: now / 1000 + 3 * 86400 };
+  for (const [shortUsed, longUsed, limitReached, expected] of [
+    [30, 60, false, "Codex 5h 70% 2h"],
+    [100, 60, true, "Codex 5h limit reached 2h"],
+    [30, 100, true, "Codex weekly limit reached 3d"],
+    [100, 100, true, "Codex weekly limit reached 3d"],
+    [30, 100, false, "Codex 5h 70% 2h"],
+  ] as const) {
+    const primary = { ...short, usedPercent: shortUsed };
+    const secondary = { ...long, usedPercent: longUsed };
+    const snapshot = { limitId: "codex", limitReached, primary, secondary };
+    assert.equal(formatCodexStatus([snapshot], false, now), expected);
+    assert.equal(formatCodexStatus([{ ...snapshot, primary: secondary, secondary: primary }], true, now), `${expected} Fast`);
+  }
+
+  // Duration, not time until reset, defines the longer window. Unknown durations don't qualify.
+  const primary = { ...short, usedPercent: 20 };
+  const secondary = { usedPercent: 100, resetsAt: now / 1000 + 900 };
+  const snapshot = { limitId: "codex", limitReached: true, primary, secondary };
+  assert.equal(formatCodexStatus([snapshot], false, now), "Codex 5h 80% 2h");
+  assert.equal(formatCodexStatus([{ ...snapshot, secondary: { ...secondary, windowMinutes: 1440 } }], false, now),
+    "Codex daily limit reached 15m");
+});
+
 test("Codex commands stay hidden until OAuth login becomes available", async () => {
   const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => unknown>();
   const commands = new Map<string, unknown>();
@@ -4295,6 +4322,29 @@ test("Codex live limit events update only the matching subscription and suppleme
     h.state.oauthAvailable = false;
     emit({});
     assert.equal(h.handle.getSnapshots()[0].primary?.usedPercent, 38, "logged-out events are ignored");
+  } finally {
+    await h.close();
+  }
+});
+
+test("Codex status switches back to the short window when a live update restores weekly quota", async () => {
+  const h = await codexUsageTimerHarness();
+  const { ctx, statuses } = h.makeContext();
+  try {
+    await h.handlers.get("session_start")!({}, ctx);
+    const live = h.handle.observeRequest(ctx)!;
+    live.onResponse({ status: 429, headers: {
+      "x-codex-rate-limit-reached-type": "rate_limit_reached",
+      "x-codex-secondary-used-percent": "100",
+      "x-codex-secondary-window-minutes": "10080",
+      "x-codex-secondary-reset-at": String(h.state.now / 1000 + 3 * 86400),
+    } });
+    assert.equal(statuses.at(-1), "Codex weekly limit reached 3d");
+    live.onProviderStreamEvent({
+      type: "codex.rate_limits", rate_limits: { limit_reached: false, secondary: { used_percent: 1 } },
+    });
+    assert.equal(statuses.at(-1), "Codex 5h 90% 1h 30m");
+    assert.equal(h.state.usageFetches, 1);
   } finally {
     await h.close();
   }

@@ -234,8 +234,10 @@ rate limit redeem
 - Each limit window shows remaining capacity as a bar; when exhausted it reads
   `limit reached` instead of `0% left`
 - Earned reset cards, sorted by expiry, with local-time expiry timestamps
-- The status bar mirrors this compactly: `Codex weekly 65% 5d 3h` →
-  `Codex weekly limit reached 5d 14h`
+- The status bar shows only the shortest active window, even when that window
+  alone is exhausted. If Codex reports a limit and the longest window is out
+  of quota, the bar shows its reset time instead (e.g. `Codex weekly limit reached 3d`).
+  Once that quota returns, the bar switches back to the shortest window.
 - When a refresh fails the status never stays on the transient
   `Codex syncing…`: expired/invalid OAuth tokens show `Codex auth expired`
   (red), other failures keep the last known usage or show `Codex usage unavailable`

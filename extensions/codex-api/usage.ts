@@ -528,20 +528,27 @@ export function formatCodexStatus(
 ): string | undefined {
   const snapshot = snapshots.find((item) => item.limitId === "codex") ?? snapshots[0];
   if (!snapshot) return undefined;
-  const shortest = activeWindows(snapshot, now)
+  const [shortest, longest] = activeWindows(snapshot, now)
     .sort((left, right) => {
       const leftWindow = left.window.windowMinutes ?? Number.POSITIVE_INFINITY;
       const rightWindow = right.window.windowMinutes ?? Number.POSITIVE_INFINITY;
       if (leftWindow !== rightWindow) return leftWindow - rightWindow;
       return (left.window.resetsAt ?? Number.POSITIVE_INFINITY) - (right.window.resetsAt ?? Number.POSITIVE_INFINITY);
-    })[0];
+    });
   if (!shortest) return undefined;
-  const remaining = remainingPercent(shortest.window);
-  const reset = resetText(shortest.window.resetsAt, now);
-  const usage = windowReached(shortest.window, snapshot.limitReached === true)
+
+  // A short-window reset cannot restore an exhausted longer allowance.
+  // Unknown durations sort last but don't establish a longer window.
+  const limitReached = snapshot.limitReached === true;
+  const showLongest = longest?.window.windowMinutes !== undefined
+    && longest.window.windowMinutes > (shortest.window.windowMinutes ?? Number.POSITIVE_INFINITY)
+    && windowReached(longest.window, limitReached);
+  const { label, window } = showLongest ? longest : shortest;
+  const reset = resetText(window.resetsAt, now);
+  const usage = windowReached(window, limitReached)
     ? "limit reached"
-    : `${percent(remaining)}%`;
-  return `Codex ${shortest.label} ${usage}${reset ? ` ${reset}` : ""}${fastMode ? " Fast" : ""}`;
+    : `${percent(remainingPercent(window))}%`;
+  return `Codex ${label} ${usage}${reset ? ` ${reset}` : ""}${fastMode ? " Fast" : ""}`;
 }
 
 interface UsageController {
