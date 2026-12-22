@@ -165,20 +165,27 @@ Use Pi's tool shortcut (`app.tools.expand`, default `Ctrl+O`) to toggle all
 results, or click a `codex_search` or `codex_ask` result in fullscreen mode
 to toggle just that call. Hints reflect the configured binding.
 
-`codex_search` keeps each result family readable:
+Each collapsed `codex_search` call uses **one header row and up to five result
+rows**, including warnings and a single expand hint. Batch headers group commands
+by type and count. Long rows are clipped to the available terminal width instead
+of wrapping. Parallel calls have separate limits.
+
+The preview shows at most **three items per call**, shared across search sources,
+opened pages and structured lookups. Mixed calls reserve one slot per nonempty
+group. Multi-item previews use one row per item and report the number omitted.
+Expand to see the full query list, links, excerpts and warnings. These display
+limits do not change the results sent to the model or saved in history.
 
 - Web, paper and image searches merge raw results with partial metadata into compact
-  source cards. Partial failures and unrecognized response blocks stay visible.
+  source cards. Partial failures and unrecognized response blocks are retained.
   Citation links also resolve across short or missing separator lines.
 - Pure search model output removes word-limit annotations and redundant blank
   lines while retaining full excerpts, dates and every source reference ID,
   including multiple IDs for the same URL.
 - Mixed calls retain source cards, document bodies from `open`/`click`/`find`/
-  `screenshot`, and structured lookup cards. One combined expand hint summarizes
-  all hidden content. Source reference IDs and document line numbers remain
-  available for subsequent navigation; unfamiliar result text is preserved.
-- `open`, `click`, and `find` render grouped document previews; collapsed output
-  shows at most three documents, while expanded output keeps every result.
+  `screenshot`, and structured lookup cards. Source reference IDs and document
+  line numbers remain available for subsequent navigation; unfamiliar result
+  text is preserved.
 - Weather forecasts, finance quotes, sports standings/schedules, and time
   lookups render structured cards. Weather alert details are reduced to their
   actionable summaries instead of injecting the provider's full object dump.

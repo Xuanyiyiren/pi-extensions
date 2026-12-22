@@ -5,8 +5,10 @@ import {
   truncateHead,
   type ExtensionAPI,
   type ExtensionContext,
+  type KeybindingHints,
   type Theme,
 } from "@earendil-works/pi-coding-agent";
+import { replaceControlCharacters, sliceByColumn, visibleWidth, type Component } from "@earendil-works/pi-tui";
 import { toolExpansionHint } from "@99percentpeople/pi-shared-settings";
 import { Type } from "typebox";
 import { createCodexApiClient, type CodexApiClient } from "./client.ts";
@@ -23,7 +25,6 @@ import {
   normalizeCodexOpenErrors,
   codexSearchDocumentOutput,
   type CodexSearchDisplay,
-  type CodexSearchDisplayLine,
   type CodexSearchDisplayLineRole,
 } from "./search-display.ts";
 
@@ -466,6 +467,7 @@ function argumentItems(value: unknown): any[] {
 function formatSearchArgumentParts(
   params: Record<string, any>,
   effectiveMode?: CodexEffectiveSearchMode,
+  collapsed = false,
 ): string[] {
   const parts: string[] = [];
   for (const [operation, queries] of [
@@ -509,6 +511,17 @@ function formatSearchArgumentParts(
   for (const item of argumentItems(params.time)) {
     parts.push(`time ${item?.utc_offset ?? ""}`);
   }
+  if (collapsed && parts.length > 1) {
+    const counts = new Map<string, number>();
+    for (const part of parts) {
+      const name = part.split(" ", 1)[0];
+      counts.set(name, (counts.get(name) ?? 0) + 1);
+    }
+    const summary = [...counts].map(([name, count]) => count > 1 ? `${name} ×${count}` : name);
+    if (counts.size === 1) summary[0] += parts[0].slice(parts[0].indexOf(" "));
+    if (effectiveMode) summary.push(`mode=${effectiveMode}`);
+    return summary;
+  }
   for (const key of ["filters", "user_location", "image_settings"]) {
     if (params[key]) parts.push(`${key}=${JSON.stringify(params[key])}`);
   }
@@ -539,17 +552,65 @@ function displayRoleColor(
   return "toolOutput";
 }
 
-function renderDisplayLine(line: CodexSearchDisplayLine, theme: Theme): string {
-  const color = displayRoleColor(line.role);
-  if (!line.expandHint) return theme.fg(color, line.text);
-  const suffix = ` (${line.expandHint})`;
-  const text = line.text.endsWith(suffix)
-    ? line.text.slice(0, -suffix.length)
-    : line.text;
-  return theme.fg(color, text)
-    + theme.fg("dim", " (")
-    + line.expandHint
-    + theme.fg("dim", ")");
+function clipSearchRow(row: string, width: number): string {
+  if (width <= 0) return "";
+  if (visibleWidth(row) <= width) return row;
+  // truncateToWidth inserts SGR 0 around the ellipsis, clearing Pi's outer
+  // Box background. Close only the bold/dim and foreground styles we use.
+  return sliceByColumn(row, 0, width - 1, true) + "…\x1b[22;39m";
+}
+
+// Text wraps after formatting. Clip each preview row at the width Pi actually
+// supplies instead, so a long CJK title cannot consume another item's slot.
+class SearchPreview implements Component {
+  private cache?: { width: number; lines: string[] };
+  private rows: string[] = [];
+  private footer?: (width: number, clipped: boolean) => string;
+
+  static update(previous: Component | undefined, rows: string[], footer?: SearchPreview["footer"]): SearchPreview {
+    const preview = previous instanceof SearchPreview ? previous : new SearchPreview();
+    preview.rows = rows;
+    preview.footer = footer;
+    preview.invalidate();
+    return preview;
+  }
+
+  invalidate(): void {
+    this.cache = undefined;
+  }
+
+  render(width: number): readonly string[] {
+    if (this.cache?.width === width) return this.cache.lines;
+    const lines = this.rows.map((row) => clipSearchRow(row, width));
+    const footer = this.footer?.(width, lines.some((line, i) => line !== this.rows[i]));
+    if (footer) lines.push(clipSearchRow(footer, width));
+    this.cache = { width, lines };
+    return lines;
+  }
+}
+
+function resultPreview(
+  display: CodexSearchDisplay,
+  theme: Theme,
+  context: KeybindingHints & { lastComponent?: Component; isError: boolean },
+  hints?: string[],
+): Component {
+  const lines = formatCodexSearchDisplay(display, false, undefined, hints);
+  const summary = lines.at(-1)?.hiddenSummary;
+  if (summary) lines.pop();
+  const rows = lines.map((line) => theme.fg(context.isError ? "error" : displayRoleColor(line.role),
+    replaceControlCharacters(line.text)));
+  const hint = toolExpansionHint(context);
+  const key = context.keyText("app.tools.expand");
+  return SearchPreview.update(context.lastComponent, rows, (width, clipped) => {
+    if (!summary && !clipped) return "";
+    const label = theme.fg("muted", summary ?? "… more details");
+    if (!hint) return label;
+    const full = label + theme.fg("dim", " (") + hint + theme.fg("dim", ")");
+    if (visibleWidth(full) <= width) return full;
+    const short = label + theme.fg("dim", ` (${key})`);
+    return visibleWidth(short) <= width ? short : label;
+  });
 }
 
 export function registerCodexSearchTool(
@@ -671,18 +732,14 @@ export function registerCodexSearchTool(
       };
     },
     renderCall(args, theme, context) {
-      const text = reusableText(context);
       const effectiveMode = resolveSearchModeForCommands(
         getConfig().searchMode,
         args.search_mode,
         args as Record<string, unknown>,
       );
-      const parameterParts = formatSearchArgumentParts(
-        args as Record<string, any>,
-        effectiveMode,
-      );
-      const parameters = parameterParts.join(" ");
-      const styledParameters = parameterParts.map((part) => {
+      const parameterParts = formatSearchArgumentParts(args, effectiveMode, !context.expanded);
+      const styledParameters = parameterParts.map((value) => {
+        const part = context.expanded ? value : replaceControlCharacters(value);
         const match = /^(\S+)(?:\s+(.*))?$/.exec(part);
         if (!match || !SEARCH_OPERATIONS.has(match[1])) return theme.fg("dim", part);
         const content = match[2] ?? "";
@@ -693,30 +750,28 @@ export function registerCodexSearchTool(
           + (primary ? ` ${theme.fg("muted", primary)}` : "")
           + (options ? ` ${theme.fg("dim", options)}` : "");
       }).join(theme.fg("dim", " "));
-      text.setText(
-        theme.fg("toolTitle", theme.bold("codex_search"))
-          + (parameters ? ` ${styledParameters}` : "")
-          + streamingSuffix(
-              theme,
-              context.argsComplete || context.executionStarted || !context.isPartial,
-            ),
-      );
+      const header = theme.fg("toolTitle", theme.bold("codex_search"))
+        + (styledParameters ? ` ${styledParameters}` : "")
+        + streamingSuffix(theme, context.argsComplete || context.executionStarted || !context.isPartial);
+      if (!context.expanded) return SearchPreview.update(context.lastComponent, [header]);
+      const text = reusableText(context);
+      text.setText(header);
       return text;
     },
     renderResult(result, { expanded, isPartial }, theme, context) {
       const details = result.details as CodexSearchDetails | undefined;
       const output = textOutput(result.content);
       if (isPartial) {
-        const text = reusableText(context);
-        text.setText(theme.fg("warning", searchPhaseLabel(details?.phase ?? "searching")));
-        return text;
+        const status = theme.fg("warning", searchPhaseLabel(details?.phase ?? "searching"));
+        return SearchPreview.update(context.lastComponent, [status]);
       }
       if (context.isError || !details) {
+        const message = output || "Codex search failed";
+        if (!expanded) return resultPreview({ kind: "data", body: message }, theme, context);
         const text = reusableText(context);
-        text.setText(output ? theme.fg("error", output) : theme.fg("error", "Codex search failed"));
+        text.setText(theme.fg("error", message));
         return text;
       }
-      const text = reusableText(context);
       // execute appends one known hint block for the model. Remove that exact
       // suffix before parsing/truncation, then render structured hints separately.
       // Older saved results without an appended block retain their full body.
@@ -738,13 +793,11 @@ export function registerCodexSearchTool(
         display = { ...display, documents: parsed?.kind === "mixed" || parsed?.kind === "document"
           ? parsed.documents : undefined };
       }
-      const expandHint = expanded ? undefined : toolExpansionHint(context);
-      const displayLines = formatCodexSearchDisplay(display, expanded, expandHint);
-      displayLines.push(...[...new Set(hints)]
-        .map((hint) => ({ role: "warning" as const, text: hint })));
-      const rendered = displayLines
-        .map((line) => renderDisplayLine(line, theme))
+      if (!expanded) return resultPreview(display, theme, context, hints);
+      const rendered = formatCodexSearchDisplay(display, true, undefined, hints)
+        .map((line) => theme.fg(displayRoleColor(line.role), line.text))
         .join("\n");
+      const text = reusableText(context);
       text.setText(rendered ? `\n${rendered}` : "");
       return text;
     },

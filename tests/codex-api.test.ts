@@ -15,13 +15,15 @@ import { stripVTControlCharacters } from "node:util";
 import {
   initTheme,
   getMarkdownTheme,
+  ToolExecutionComponent,
   VERSION,
   type ExtensionAPI,
   type ExtensionContext,
   type Theme,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
-import { Markdown, type Component } from "@earendil-works/pi-tui";
+import { Markdown, visibleWidth, type Component, type TUI } from "@earendil-works/pi-tui";
+import xterm from "@xterm/headless";
 import {
   collectWorkspaceFile,
   WORKSPACE_FILES_REQUEST_CHANNEL,
@@ -1422,7 +1424,7 @@ test("codex_search sends official commands and subscription search settings", as
     const multiOpenCall = render(tool.renderCall!(
       multiOpenArgs,
       taggedTheme,
-      renderContext(false, { args: multiOpenArgs }),
+      renderContext(true, { args: multiOpenArgs }),
     ));
     assert.match(
       multiOpenCall,
@@ -1437,7 +1439,7 @@ test("codex_search sends official commands and subscription search settings", as
     const multiSearchCall = render(tool.renderCall!(
       multiSearchArgs,
       taggedTheme,
-      renderContext(false, { args: multiSearchArgs }),
+      renderContext(true, { args: multiSearchArgs }),
     ));
     assert.match(
       multiSearchCall,
@@ -1451,7 +1453,7 @@ test("codex_search sends official commands and subscription search settings", as
     )));
     assert.match(collapsedResult, /1\. Source 1/);
     assert.match(collapsedResult, /source1\.example/);
-    assert.match(collapsedResult, /Clean first snippet/);
+    assert.doesNotMatch(collapsedResult, /Clean first snippet/, "batched sources preview titles and domains, not abstracts");
     assert.match(collapsedResult, /3\. Source 3/);
     assert.match(collapsedResult, /2 more results \(configured-key to expand\)/);
     const unbound = render(tool.renderResult!(
@@ -1461,7 +1463,8 @@ test("codex_search sends official commands and subscription search settings", as
     assert.match(unbound, /2 more results/);
     assert.doesNotMatch(unbound, /to expand|\(\)/);
     assert.doesNotMatch(collapsedResult, /4\. Source 4|wordlim|Completed/);
-    assert.match(collapsedResult, /Search result line 10 \[turn0search0\]/, "unrecognized raw text is preserved alongside metadata cards");
+    assert.match(collapsedResult, /Search result line 1\b/, "retain a preview of unrecognized text");
+    assert.doesNotMatch(collapsedResult, /Search result line 10/);
     const hintGuardTheme = {
       ...plainTheme,
       fg: (_color: string, text: string) => {
@@ -1487,6 +1490,7 @@ test("codex_search sends official commands and subscription search settings", as
       renderContext(true, { args }),
     ));
     assert.match(expandedResult, /1\. Source 1/);
+    assert.match(expandedResult, /Clean first snippet/);
     assert.match(expandedResult, /https:\/\/source1\.example\/article/);
     assert.match(expandedResult, /5\. Source 5/);
     assert.match(expandedResult, /https:\/\/source5\.example\/article/);
@@ -1617,7 +1621,117 @@ test("codex_search validates mode routing and reports cached weather / live spor
   }
 });
 
-test("codex_search renders structured hints once outside truncated bodies and terminal wrapping", () => {
+test("codex_search caps collapsed calls and results in terminal cells, not characters or logical lines", () => {
+  const tool = toolRegistry((pi) => registerCodexSearchTool(pi, () => DEFAULT_CODEX_API_CONFIG));
+  const long = "中文摘要👩‍💻e\u0301".repeat(80);
+  const args = { literature_search_query: Array.from({ length: 4 }, (_, i) => ({ q: `query${i} ${long}` })) };
+  const results = Array.from({ length: 12 }, (_, i) => ({
+    ref_id: `turn3academia${i}`, title: `Paper ${i} ${long}`, url: `https://example.org/${i}`, abstract: `Abstract ${i} ${long}`,
+  }));
+  const result = { content: [{ type: "text" as const, text: "" }], details: { phase: "completed", mode: "indexed", results } };
+  const before = JSON.stringify({ args, result });
+  const theme = { ...plainTheme, fg: (_color: string, text: string) => `\x1b[36m${text}\x1b[39m` } as Theme;
+  const ctx = renderContext(false, { args, keyHint: () => "\x1b[1mctrl+k\x1b[22m to expand", keyText: () => "ctrl+k" });
+  const call = tool.renderCall!(args, theme, ctx);
+  const preview = tool.renderResult!(result, { expanded: false, isPartial: false }, theme, ctx);
+  for (const width of [80, 32, 12, 1, 240, 80]) {
+    const header = call.render(width);
+    const rows = preview.render(width);
+    assert.equal(header.length, 1);
+    assert.equal(rows.length, 4, "three papers plus a single footer");
+    for (const row of [...header, ...rows]) {
+      assert.ok(visibleWidth(row) <= width, `overflow at ${width} columns`);
+      assert.doesNotMatch(row, /[\r\n]/);
+      assert.ok(row.isWellFormed());
+    }
+    const text = stripVTControlCharacters(rows.join("\n"));
+    if (width >= 32) {
+      assert.match(stripVTControlCharacters(header[0]), /literature ×4/);
+      assert.match(text, /Paper 0.*Paper 1.*Paper 2/s);
+      assert.doesNotMatch(text, /Paper 3|Abstract/);
+      assert.match(text, /9 more results/);
+      assert.equal(text.split("ctrl+k").length - 1, 1);
+    }
+    assert.equal(preview.render(width), rows, "no repeat layout on an unchanged frame");
+  }
+  const expanded = renderContext(true, { args, lastComponent: preview });
+  assert.match(render(tool.renderCall!(args, theme, { ...expanded, lastComponent: call })), /query3/);
+  const full = render(tool.renderResult!(result, { expanded: true, isPartial: false }, theme, expanded));
+  assert.match(full, /Paper 11/);
+  assert.match(full, /Abstract 11/);
+  assert.doesNotMatch(full, /to expand|more results/);
+  assert.equal(JSON.stringify({ args, result }), before, "previewing cannot mutate model output or history");
+});
+
+test("codex_search ellipses and right padding retain Pi's pending, success and error backgrounds", async (t) => {
+  const tool = toolRegistry((pi) => registerCodexSearchTool(pi, () => DEFAULT_CODEX_API_CONFIG));
+  const terminal = new xterm.Terminal({ cols: 80, rows: 12, allowProposedApi: true });
+  t.after(() => { terminal.dispose(); initTheme("dark", false); });
+  const long = "中文长标题".repeat(20);
+  const args = { search_query: [{ q: long }] };
+  const results = Array.from({ length: 8 }, (_, i) => ({ title: long, url: `https://example.org/${i}` }));
+  for (const palette of ["dark", "light"]) {
+    initTheme(palette, false);
+    const row = new ToolExecutionComponent("codex_search", "preview", args, {}, tool,
+      { requestRender() {} } as TUI, "/local/workspace");
+    row.setArgsComplete();
+    row.markExecutionStarted();
+    for (const phase of ["searching", "completed", "error"]) {
+      row.updateResult({
+        isError: phase === "error", content: [{ type: "text", text: long }], details: { phase, results },
+      }, phase === "searching");
+      for (const width of [3, 13, 31, 56]) {
+        const lines = row.render(width);
+        assert.ok(lines.some((line) => line.includes("…")));
+        await new Promise<void>((done) => terminal.write("\x1b[2J\x1b[H" + lines.join("\r\n"), done));
+        for (const [y, line] of lines.entries()) {
+          if (!line.includes("…")) continue;
+          const cells = terminal.buffer.active.getLine(y)!;
+          const margin = cells.getCell(0)!;
+          assert.ok(!margin.isBgDefault());
+          for (let x = 1; x < width; x++) {
+            const cell = cells.getCell(x)!;
+            assert.equal(cell.getBgColor(), margin.getBgColor(), `${palette} ${phase} ${width} cols: ${x},${y}`);
+          }
+          assert.ok(cells.getCell(width - 1)!.isFgDefault(), "the right margin must not inherit text color");
+        }
+      }
+    }
+  }
+});
+
+test("codex_search keeps single long lines, errors and many lookup cards bounded on resize and replay", () => {
+  const tool = toolRegistry((pi) => registerCodexSearchTool(pi, () => DEFAULT_CODEX_API_CONFIG));
+  const long = "长文".repeat(300);
+  const lookups = Array.from({ length: 18 }, (_, i) => ({ type: "time", title: `Clock ${i}`, summary: `time ${i}`, sections: [] }));
+  for (const [args, result, isError, expected] of [
+    [{ open: [{ ref_id: "turn1search0" }] }, { content: [{ type: "text", text: `L1: ${long} end` }], details: {} }, false, /长文/],
+    [{}, { content: [{ type: "text", text: `Failed: ${long}\n${"more\n".repeat(30)}end` }] }, true, /Failed/],
+    [{ time: [{ utc_offset: "+00:00" }] }, { content: [], details: { display: { kind: "lookups", lookups } } }, false, /15 more results/],
+  ] as const) {
+    const saved = JSON.parse(JSON.stringify(result));
+    const ctx = renderContext(false, { args, isError });
+    const component = tool.renderResult!(saved, { expanded: false, isPartial: false }, plainTheme, ctx);
+    for (const width of [80, 20, 120]) {
+      const lines = component.render(width);
+      assert.ok(lines.length <= 5);
+      assert.ok(lines.every((line) => visibleWidth(line) <= width));
+      const text = stripVTControlCharacters(lines.join("\n"));
+      assert.match(text, expected);
+      assert.doesNotMatch(text, /Clock 3|end/);
+      if (width >= 80) assert.equal(text.split("configured-key to expand").length - 1, 1);
+    }
+    const full = render(tool.renderResult!(saved, { expanded: true, isPartial: false }, plainTheme, renderContext(true, { args, isError })));
+    assert.match(full, /Clock 17|end/);
+  }
+  const short = { content: [{ type: "text" as const, text: "short result" }], details: {} };
+  const component = tool.renderResult!(short, { expanded: false, isPartial: false }, plainTheme, renderContext(false));
+  assert.equal(render(component), "short result");
+  assert.ok(component.render(8).length > 1, "a width-only cut must still signal hidden content");
+  assert.equal(render(component), "short result", "widening removes the hint");
+});
+
+test("codex_search renders structured hints once inside the collapsed row budget", () => {
   const tool = toolRegistry((pi) => registerCodexSearchTool(pi, () => DEFAULT_CODEX_API_CONFIG));
   const hint = "Search mode changed from cached to indexed because the requested lookup commands do not all support cached.";
   const extraHint = "Tip: Retry the lookup once if data is unavailable.";
@@ -1641,9 +1755,13 @@ test("codex_search renders structured hints once outside truncated bodies and te
       for (const width of [32, 120]) {
         const output = stripVTControlCharacters(component.render(width).join("\n"));
         const flat = output.replace(/\s/g, "");
-        for (const expected of hints) assert.equal(flat.split(expected.replace(/\s/g, "")).length - 1, 1);
+        for (const expected of hints) {
+          const shown = !expanded && width === 32 ? expected.slice(0, 25) : expected;
+          assert.equal(flat.split(shown.replace(/\s/g, "")).length - 1, 1);
+        }
         if (!expanded) {
-          assert.match(output, /2 more lines/, "only body lines count towards the collapsed preview");
+          assert.ok(component.render(width).length <= 5);
+          assert.match(output, /10 more lines/);
           assert.doesNotMatch(output, /Body line 12/);
         } else {
           assert.match(output, /Body line 12/);
@@ -1968,9 +2086,8 @@ test("pure search compacts framing without dropping paragraphs, dates or duplica
         for (const expanded of [false, true]) {
           const output = render(tool.renderResult!(saved, { expanded, isPartial: false }, plainTheme, renderContext(expanded, { args })));
           assert.match(output, /1\. Result 1/);
-          assert.match(output, /Short excerpt/);
           if (note) assert.ok(output.includes(note));
-          if (expanded) assert.match(output, /4\. Result 4/);
+          if (expanded) assert.match(output, /Short excerpt.*4\. Result 4/s);
           else assert.equal(output.split("configured-key to expand").length - 1, 1);
         }
       }
@@ -2086,7 +2203,7 @@ test("Codex search display normalizes raw sources and document views", () => {
   assert.match(collapsedDocument, /^Opened page\n   docs\.example/);
   assert.match(collapsedDocument, /   Document line 1/);
   assert.doesNotMatch(collapsedDocument, /https:\/\/docs\.example\/page/);
-  assert.match(collapsedDocument, /2 more lines \(ctrl\+o to expand\)/);
+  assert.match(collapsedDocument, /10 more lines \(ctrl\+o to expand\)/);
   assert.doesNotMatch(collapsedDocument, /cite|wordlim|Image:|Button:|L\d+:|-{20}/);
   const expandedDocument = formatCodexSearchDisplay(documentDisplay, true)
     .map((line) => line.text)
@@ -2146,11 +2263,11 @@ test("Codex search display normalizes raw sources and document views", () => {
     "ctrl+o to expand",
   );
   const collapsedMultiDocument = multiDocumentLines.map((line) => line.text).join("\n");
-  assert.match(collapsedMultiDocument, /^1\. First page\n   one\.example/);
-  assert.match(collapsedMultiDocument, /\n2\. Second page\n   two\.example/);
-  assert.match(collapsedMultiDocument, /\n3\. Unable to open page\n   Unable to resolve open call/);
-  assert.doesNotMatch(collapsedMultiDocument, /\n\n/);
-  assert.match(collapsedMultiDocument, /4 more lines across 3 results \(ctrl\+o to expand\)$/);
+  assert.match(collapsedMultiDocument, /^1\. First page · one\.example/);
+  assert.match(collapsedMultiDocument, /\n2\. Second page · two\.example/);
+  assert.match(collapsedMultiDocument, /\n3\. Unable to open page · Unable to resolve open call/);
+  assert.doesNotMatch(collapsedMultiDocument, /\n\n|First line 1|Second line 1/);
+  assert.match(collapsedMultiDocument, /more details \(ctrl\+o to expand\)$/);
   assert.equal(multiDocumentLines.filter((line) => line.expandHint).length, 1);
   assert.equal(multiDocumentLines.find((line) => line.text.includes("Unable to open page"))?.role, "error");
   assert.doesNotMatch(
@@ -2182,7 +2299,7 @@ test("Codex search display normalizes raw sources and document views", () => {
   assert.match(collapsedManyDocuments, /1\. Page 1/);
   assert.match(collapsedManyDocuments, /3\. Page 3/);
   assert.doesNotMatch(collapsedManyDocuments, /4\. Page 4|5\. Page 5/);
-  assert.match(collapsedManyDocuments, /2 more results and 2 more lines \(expand\)/);
+  assert.match(collapsedManyDocuments, /2 more results \(expand\)/);
   const expandedManyDocuments = formatCodexSearchDisplay(manyDocumentDisplay, true)
     .map((line) => line.text)
     .join("\n");
@@ -2247,11 +2364,13 @@ test("mixed search with cached time or indexed weather retains both card familie
           for (const expanded of [false, true]) {
             const output = render(tool.renderResult!(saved, { expanded, isPartial: false }, plainTheme, renderContext(expanded, { args })));
             assert.match(output, /1\. Source 1/);
-            assert.match(output, /3\. Source 3/);
             assert.ok(output.includes(sample.expected));
             assert.doesNotMatch(output, /cite|turn15|The time in UTC|Weather for London/);
-            if (expanded) assert.match(output, /4\. Source 4/);
-            else assert.match(output, /1 more results/);
+            if (expanded) assert.match(output, /3\. Source 3.*4\. Source 4/s);
+            else {
+              assert.doesNotMatch(output, /3\. Source 3/);
+              assert.match(output, /2 more results/);
+            }
           }
         }
       }
@@ -2314,7 +2433,7 @@ test("mixed search with open/click/find/screenshot preserves document bodies and
         const collapsed = formatCodexSearchDisplay(display, false, "ctrl+o to expand");
         assert.equal(collapsed.filter((line) => line.hiddenSummary).length, 1);
         assert.equal(collapsed.filter((line) => line.expandHint).length, 1);
-        assert.match(collapsed.at(-1)!.text, /Search: 1 more results; Pages: 5 more lines/);
+        assert.match(collapsed.at(-1)!.text, /2 more results/);
         const checked = validateToolArguments(tool, { id: "mixed-documents", name: tool.name, arguments: args });
         const result = await tool.execute("mixed-documents", checked, undefined, undefined, context("/local/workspace"));
         const modelText = result.content.filter((item) => item.type === "text").map((item) => item.text).join("\n");
@@ -2329,9 +2448,9 @@ test("mixed search with open/click/find/screenshot preserves document bodies and
           for (const expanded of [false, true]) {
             const output = render(tool.renderResult!(saved, { expanded, isPartial: false }, plainTheme, renderContext(expanded, { args })));
             assert.match(output, /1\. Search 1/);
-            assert.match(output, /Document line 14/);
+            assert.match(output, /Opened documentation|PDF screenshot · page 3/);
             if (expanded) {
-              assert.match(output, /Document line 28/);
+              assert.match(output, /Document line 14.*Document line 28/s);
               assert.match(output, /4\. Search 4/);
               assert.doesNotMatch(output, /to expand|more lines|more results/);
             } else {
@@ -2410,11 +2529,11 @@ test("mixed documents compact other families independently and replay without du
           for (const expanded of [false, true]) {
             const output = render(tool.renderResult!(saved, { expanded, isPartial: false }, plainTheme, renderContext(expanded, { args })));
             assert.ok(output.includes(title));
-            assert.match(output, /Next page/);
+            assert.match(output, /Navigation page|PDF screenshot · page 2/);
             assert.match(output, /Unfamiliar provider note/);
             if (withSearch) assert.match(output, /Example search/);
             assert.equal(output.split("configured-key to expand").length - 1, expanded ? 0 : 1);
-            if (expanded) assert.match(output, /Retained document line 29/);
+            if (expanded) assert.match(output, /Next page.*Retained document line 29/s);
             else assert.doesNotMatch(output, /Retained document line 29/);
           }
         }
@@ -2439,7 +2558,10 @@ test("mixed sources, documents, lookups and fallback text share one omission sum
   for (const keyHint of [undefined, "ctrl+o to expand"]) {
     const collapsed = formatCodexSearchDisplay(display, false, keyHint);
     assert.equal(collapsed.filter((line) => line.hiddenSummary).length, 1);
-    assert.match(collapsed.at(-1)!.text, /Search:.*Pages:.*Lookups:.*Other:/);
+    assert.equal(collapsed.length, 5);
+    const preview = collapsed.map((line) => line.text).join("\n");
+    assert.match(preview, /Source 0.*Document 0.*Weather.*Extra 0.*6 more results/s);
+    assert.doesNotMatch(preview, /Source 1|Document 1|Extra 1/);
     const expanded = formatCodexSearchDisplay(display, true, keyHint);
     assert.equal(expanded.filter((line) => line.hiddenSummary).length, 0);
     const text = expanded.map((line) => line.text).join("\n");
@@ -2473,7 +2595,7 @@ test("short glued separators split weather and search without corrupting ordinar
   for (const expanded of [false, true]) {
     const rendered = formatCodexSearchDisplay(display, expanded).map((line) => line.text).join("\n");
     assert.match(rendered, /^1\. Bun v1\.4\.4/);
-    assert.match(rendered, /Weather · London, UK\n   Clear, 34°F \(1°C\)/);
+    assert.match(rendered, /Weather · London, UK(?:\n   | · )Clear, 34°F \(1°C\)/);
     assert.doesNotMatch(rendered, /1°C\)-+Bun/);
   }
 });
@@ -2560,7 +2682,8 @@ test("Codex search display formats weather, finance, sports, and time lookups", 
   assert.match(collapsedWeather, /Light rain, 92°F \(33°C\)/);
   assert.match(collapsedWeather, /Sunday, August 02 · Partly sunny and hot · H 100°F \(38°C\) · L 82°F \(28°C\)/);
   assert.match(collapsedWeather, /Thunderstorm Warning in effect\. Source: CMA/);
-  assert.match(collapsedWeather, /1 more line \(expand\)$/);
+  assert.ok(collapsedWeatherLines.length <= 5);
+  assert.match(collapsedWeather, /more lines \(expand\)$/);
   assert.doesNotMatch(collapsedWeather, /Wednesday, August 05|Very long|alert instructions/);
   assert.equal(
     collapsedWeatherLines.find((line) => line.text.includes("Thunderstorm Warning"))?.role,

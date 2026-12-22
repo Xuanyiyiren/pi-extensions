@@ -54,14 +54,12 @@ export interface CodexSearchDisplayLine {
   text: string;
   /** Styled keyHint kept separate so renderers do not recolor it. */
   expandHint?: string;
-  /** Unformatted omission summary, for combining mixed-result expand prompts. */
+  /** Plain summary so the renderer can fit the key binding independently. */
   hiddenSummary?: string;
 }
 
-const SOURCE_PREVIEW_COUNT = 3;
-const DOCUMENT_PREVIEW_LINES = 10;
-const MULTI_DOCUMENT_PREVIEW_COUNT = 3;
-const MULTI_DOCUMENT_PREVIEW_LINES = 5;
+const PREVIEW_ITEMS = 3;
+const PREVIEW_ROWS = 5; // Includes warnings and the optional expand hint.
 // Short backend separators may be glued to prose. Require a recognizable
 // result header after them so ordinary dashed text and URL paths stay intact.
 const RESULT_SEPARATOR = /\s*-{40,}\s*|\s*-{3,}\s*(?=(?:[^\r\n]+\(https?:\/\/[^\r\n]+\)[ \t]*\r?\n[ \t]*cite|cite(?:turn\d+)?(?:forecast|weather|finance|sports|time)\d+|cite[ \t]*The time in UTC))/;
@@ -737,192 +735,112 @@ export function createCodexSearchDisplay(
   return { kind: "data", body: cleanCodexSearchOutput(output) };
 }
 
-function sourceLines(source: CodexSearchSource, index: number, expanded: boolean): CodexSearchDisplayLine[] {
-  const location = expanded ? source.url ?? source.domain : source.domain ?? source.url;
-  const lines: CodexSearchDisplayLine[] = [{ role: "title", text: `${index + 1}. ${source.title}` }];
-  if (location) lines.push({ role: "url", text: `   ${location}` });
-  if (source.snippet) {
-    const text = expanded ? source.snippet : source.snippet.replace(/\s+/g, " ");
-    const snippet = !expanded && text.length > 110
-      ? `${text.slice(0, 109).trimEnd()}…`
-      : text;
-    lines.push({ role: "body", text: `   ${snippet}` });
-  }
-  return lines;
-}
-
-function expandHintLine(text: string, expandHint?: string): CodexSearchDisplayLine {
-  return {
-    role: "hint",
-    hiddenSummary: text,
-    text: expandHint ? `${text} (${expandHint})` : text,
-    ...(expandHint ? { expandHint } : {}),
-  };
-}
-
-function excerptLines(body: string, expanded: boolean, expandHint?: string): CodexSearchDisplayLine[] {
-  const all = body.split("\n").filter(Boolean);
-  const shown = expanded ? all : all.slice(0, DOCUMENT_PREVIEW_LINES);
-  const lines: CodexSearchDisplayLine[] = shown.map((text) => ({
+function excerptLines(body: string, indent = ""): CodexSearchDisplayLine[] {
+  return body.split("\n").filter(Boolean).map((text) => ({
     role: /^Tip:/i.test(text) ? "warning" : "body",
-    text,
+    text: indent + text,
   }));
-  if (!expanded && shown.length < all.length) {
-    lines.push(expandHintLine(`… ${all.length - shown.length} more lines`, expandHint));
-  }
-  return lines;
 }
 
-function documentLines(
+// Reserve a slot for each later family so a full page of sources cannot
+// bury a document or structured lookup in a mixed call.
+function previewCards(
+  sources: CodexSearchSource[],
   documents: CodexSearchDocument[],
-  expanded: boolean,
-  expandHint?: string,
-): CodexSearchDisplayLine[] {
-  const multiple = documents.length > 1;
-  const previewLines = multiple ? MULTI_DOCUMENT_PREVIEW_LINES : DOCUMENT_PREVIEW_LINES;
-  const shownDocuments = expanded
-    ? documents
-    : documents.slice(0, multiple ? MULTI_DOCUMENT_PREVIEW_COUNT : 1);
-  const lines: CodexSearchDisplayLine[] = [];
-  let hiddenLineCount = 0;
-
-  shownDocuments.forEach((document, index) => {
-    if (document.source) {
-      const title = multiple ? `${index + 1}. ${document.source.title}` : document.source.title;
-      lines.push({
-        role: document.source.type === "error" ? "error" : "title",
-        text: title,
-      });
-      const location = expanded
-        ? document.source.url ?? document.source.domain
-        : document.source.domain ?? document.source.url;
-      if (location) lines.push({ role: "url", text: `   ${location}` });
-    }
-
-    const allBodyLines = document.body.split("\n").filter(Boolean);
-    const shownBodyLines = expanded ? allBodyLines : allBodyLines.slice(0, previewLines);
-    lines.push(...shownBodyLines.map((text) => ({
-      role: /^Tip:/i.test(text) ? "warning" as const : "body" as const,
-      text: `   ${text}`,
-    })));
-    hiddenLineCount += allBodyLines.length - shownBodyLines.length;
-  });
-
-  const hiddenDocumentCount = documents.length - shownDocuments.length;
-  for (const document of documents.slice(shownDocuments.length)) {
-    hiddenLineCount += document.body.split("\n").filter(Boolean).length;
-  }
-  if (!expanded && (hiddenLineCount > 0 || hiddenDocumentCount > 0)) {
-    const hiddenDocuments = hiddenDocumentCount > 0
-      ? `${hiddenDocumentCount} more result${hiddenDocumentCount === 1 ? "" : "s"}`
-      : "";
-    const hiddenLines = hiddenLineCount > 0
-      ? `${hiddenLineCount} more line${hiddenLineCount === 1 ? "" : "s"}`
-      : "";
-    const summary = hiddenDocuments && hiddenLines
-      ? `${hiddenDocuments} and ${hiddenLines}`
-      : hiddenDocuments || `${hiddenLines}${multiple ? ` across ${documents.length} results` : ""}`;
-    lines.push(expandHintLine(`… ${summary}`, expandHint));
-  }
-  return lines;
-}
-
-function lookupPreviewCount(
-  lookup: CodexSearchLookup,
-  section: CodexSearchLookupSection,
-  multiple: boolean,
-): number {
-  if (lookup.type === "weather") return section.title === "Alerts" ? 1 : multiple ? 2 : 3;
-  if (lookup.type === "sports") return multiple ? 3 : 5;
-  if (lookup.type === "finance") return multiple ? 1 : 2;
-  return multiple ? 3 : 5;
-}
-
-function lookupLines(
   lookups: CodexSearchLookup[],
-  expanded: boolean,
-  expandHint?: string,
 ): CodexSearchDisplayLine[] {
-  const multiple = lookups.length > 1;
-  const lines: CodexSearchDisplayLine[] = [];
-  let hiddenLineCount = 0;
-  lookups.forEach((lookup, index) => {
-    lines.push({
-      role: "title",
-      text: multiple ? `${index + 1}. ${lookup.title}` : lookup.title,
-    });
-    if (lookup.summary) lines.push({ role: "body", text: `   ${lookup.summary}` });
-    for (const section of lookup.sections) {
-      const warning = section.title === "Alerts";
-      if (section.title) {
-        lines.push({
-          role: warning ? "warning" : "hint",
-          text: `   ${section.title}`,
-        });
-      }
-      const limit = lookupPreviewCount(lookup, section, multiple);
-      const shown = expanded ? section.lines : section.lines.slice(0, limit);
-      lines.push(...shown.map((text) => ({
-        role: warning ? "warning" as const : "body" as const,
-        text: `   ${text}`,
-      })));
-      hiddenLineCount += section.lines.length - shown.length;
-    }
-  });
-  if (!expanded && hiddenLineCount > 0) {
-    const scope = multiple ? ` across ${lookups.length} results` : "";
-    lines.push(expandHintLine(
-      `… ${hiddenLineCount} more line${hiddenLineCount === 1 ? "" : "s"}${scope}`,
-      expandHint,
-    ));
+  const rows: CodexSearchDisplayLine[] = [];
+  const add = (title: string, detail?: string, role: CodexSearchDisplayLineRole = "title") => {
+    const suffix = detail && detail !== title ? ` · ${detail}` : "";
+    rows.push({ role, text: `${rows.length + 1}. ${title}${suffix}` });
+  };
+  const lookupSlots = lookups.length ? 1 : 0;
+  const pageSlots = documents.length ? 1 : 0;
+  for (const source of sources.slice(0, PREVIEW_ITEMS - pageSlots - lookupSlots)) {
+    add(source.title, source.domain ?? source.url, source.type === "error" ? "error" : "title");
   }
-  return lines;
+  for (const { source, body } of documents.slice(0, PREVIEW_ITEMS - rows.length - lookupSlots)) {
+    const first = body.split("\n", 1)[0];
+    add(source?.title || first || "Page", source?.domain ?? source?.url ?? first,
+      source?.type === "error" ? "error" : "title");
+  }
+  for (const lookup of lookups.slice(0, PREVIEW_ITEMS - rows.length)) {
+    const alert = lookup.sections.find((section) => section.title === "Alerts")?.lines[0];
+    add(lookup.title, alert ?? lookup.summary ?? lookup.sections[0]?.lines[0], alert ? "warning" : "title");
+  }
+  return rows;
 }
 
 export function formatCodexSearchDisplay(
   display: CodexSearchDisplay,
   expanded: boolean,
   expandHint?: string,
+  hints: readonly string[] = [],
 ): CodexSearchDisplayLine[] {
-  if (display.kind === "mixed") {
-    const groups = [
-      { label: "Search", lines: formatCodexSearchDisplay({ kind: "sources", sources: display.sources }, expanded) },
-      { label: "Pages", lines: documentLines(display.documents ?? [], expanded) },
-      { label: "Lookups", lines: lookupLines(display.lookups, expanded) },
-      { label: "Other", lines: display.body ? excerptLines(display.body, expanded) : [] },
-    ];
-    const lines: CodexSearchDisplayLine[] = [];
-    const summaries: string[] = [];
-    for (const group of groups) {
-      for (const line of group.lines) {
-        if (line.hiddenSummary) summaries.push(`${group.label}: ${line.hiddenSummary.replace(/^…\s*/, "")}`);
-        else lines.push(line);
+  const sources = "sources" in display ? display.sources : [];
+  const documents = display.kind === "document"
+    ? display.documents ?? [{ source: display.source, body: display.body }]
+    : display.kind === "mixed" ? display.documents ?? [] : [];
+  const lookups = "lookups" in display ? display.lookups : [];
+  const body = display.kind === "data" || display.kind === "mixed" ? display.body : undefined;
+  const total = sources.length + documents.length + lookups.length;
+  const lines: CodexSearchDisplayLine[] = [];
+  const warnings: CodexSearchDisplayLine[] = [...new Set(hints)].map((text) => ({ role: "warning", text }));
+  const compact = !expanded && total > 1;
+  if (compact) {
+    lines.push(...previewCards(sources, documents, lookups));
+  } else {
+    // Expanded lookup text is also used for the model. Only previews reorder
+    // alerts or substitute domains for full URLs.
+    function heading(source: CodexSearchSource, index?: number) {
+      const title = index === undefined ? source.title : `${index + 1}. ${source.title}`;
+      lines.push({ role: source.type === "error" ? "error" : "title", text: title });
+      const location = expanded ? source.url ?? source.domain : source.domain ?? source.url;
+      if (location) lines.push({ role: "url", text: `   ${location}` });
+    }
+    sources.forEach((source, i) => {
+      heading(source, i);
+      if (source.snippet) lines.push({ role: "body", text: `   ${source.snippet}` });
+    });
+    documents.forEach((document, i) => {
+      if (document.source) heading(document.source, documents.length > 1 ? i : undefined);
+      lines.push(...excerptLines(document.body, "   "));
+    });
+    lookups.forEach((lookup, i) => {
+      lines.push({ role: "title", text: lookups.length > 1 ? `${i + 1}. ${lookup.title}` : lookup.title });
+      if (lookup.summary) lines.push({ role: "body", text: `   ${lookup.summary}` });
+      for (const section of lookup.sections) {
+        const warning = section.title === "Alerts";
+        if (expanded && section.title) lines.push({ role: warning ? "warning" : "hint", text: `   ${section.title}` });
+        section.lines.forEach((text, index) => {
+          const label = !expanded && section.title && index === 0 ? `${section.title} · ` : "";
+          const target = warning && !expanded ? warnings : lines;
+          target.push({ role: warning ? "warning" : "body", text: `   ${label}${text}` });
+        });
       }
-    }
-    if (summaries.length > 0) lines.push(expandHintLine(`… ${summaries.join("; ")}`, expandHint));
-    return lines;
+    });
   }
-  if (display.kind === "sources") {
-    const shown = expanded ? display.sources : display.sources.slice(0, SOURCE_PREVIEW_COUNT);
-    const lines: CodexSearchDisplayLine[] = [];
-    shown.forEach((source, index) => lines.push(...sourceLines(source, index, expanded)));
-    if (!expanded && shown.length < display.sources.length) {
-      lines.push(expandHintLine(`… ${display.sources.length - shown.length} more results`, expandHint));
-    }
-    return lines;
-  }
+  if (body) for (const line of excerptLines(body)) lines.push(line);
+  if (expanded) return [...lines, ...warnings];
 
-  if (display.kind === "document") {
-    return documentLines(
-      display.documents ?? [{ source: display.source, body: display.body }],
-      expanded,
-      expandHint,
-    );
+  // Reserve the last row for omissions, including width-only clipping at render time.
+  const capacity = PREVIEW_ROWS - 1;
+  const keep = Math.min(lines.length, Math.max(1, total), PREVIEW_ITEMS);
+  const warningCount = Math.min(warnings.length, capacity - keep);
+  const shown = lines.slice(0, capacity - warningCount).concat(warnings.slice(0, warningCount));
+  const hiddenItems = Math.max(0, total - PREVIEW_ITEMS);
+  const hiddenLines = lines.length + warnings.length - shown.length;
+  let summary = "";
+  if (hiddenItems) summary = `… ${hiddenItems} more result${hiddenItems === 1 ? "" : "s"}`;
+  else if (hiddenLines) summary = `… ${hiddenLines} more line${hiddenLines === 1 ? "" : "s"}`;
+  else if (compact && (sources.some((s) => s.snippet || s.url)
+    || documents.some((d) => d.body || d.source?.url) || lookups.some((l) => l.sections.length))) {
+    summary = "… more details";
   }
-
-  if (display.kind === "lookups") {
-    return lookupLines(display.lookups, expanded, expandHint);
-  }
-
-  return excerptLines(display.body, expanded, expandHint);
+  if (summary) shown.push({
+    role: "hint", hiddenSummary: summary,
+    text: expandHint ? `${summary} (${expandHint})` : summary,
+    ...(expandHint ? { expandHint } : {}),
+  });
+  return shown;
 }
