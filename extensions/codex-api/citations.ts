@@ -116,21 +116,7 @@ export function formatCodexCitations(
   }).join("");
 }
 
-interface MarkdownTransformContext {
-  messageType: "user" | "assistant" | "assistant-thinking";
-  isStreaming: boolean;
-}
-
-type CitationExtensionAPI = ExtensionAPI & {
-  registerMarkdownTransformer?: (
-    transformer: (markdown: string, context: MarkdownTransformContext) => string,
-  ) => void;
-};
-
 export function registerCodexCitationRendering(pi: ExtensionAPI): void {
-  // Older Pi versions still support the tools; do not patch private prototypes.
-  const api = pi as CitationExtensionAPI;
-  if (typeof api.registerMarkdownTransformer !== "function") return;
   const sources: CodexCitationSources = new Map();
   const rebuild = (_event: unknown, ctx: ExtensionContext) => {
     sources.clear();
@@ -140,9 +126,10 @@ export function registerCodexCitationRendering(pi: ExtensionAPI): void {
       }
     }
   };
-  api.registerMarkdownTransformer((markdown, context) => context.messageType === "user"
-    ? markdown
-    : formatCodexCitations(markdown, sources, context.isStreaming));
+  pi.registerMarkdownTransformer(
+    (markdown, context) => formatCodexCitations(markdown, sources, context.isStreaming),
+    { messageTypes: ["assistant", "assistant-thinking"] },
+  );
   pi.on("session_start", rebuild);
   pi.on("session_tree", rebuild);
   pi.on("before_agent_start", rebuild);

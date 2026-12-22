@@ -23,7 +23,6 @@ import {
   registerCodexSearchTool,
   registerCodexUsageAndFast,
   resolveCodexAskModel,
-  resolveOfficialCodexAskModel,
   type CodexTextModel,
 } from "../extensions/codex-api/index.ts";
 
@@ -62,7 +61,11 @@ function fixture(options: {
     cwd: "/local/workspace",
     model: active,
     modelRegistry: {
-      getAll: () => models,
+      getModelsOfType: (type: string, provider?: string) => {
+        assert.equal(type, "chat");
+        return models.filter((model) => !provider || model.provider === provider);
+      },
+      getProvider: () => ({}),
       isUsingOAuth: (model: Model<Api>) => oauth.has(model.provider),
       getApiKeyAndHeaders: async (model: Model<Api>) => ({
         ok: true,
@@ -143,44 +146,45 @@ test("codex_ask selects OAuth models by provider and never treats an OpenAI API 
   assert.throws(() => resolveCodexAskModel(legacyOnly, true, "openai/gpt-test"), /unavailable or not logged in/);
 });
 
-test("modern OAuth default selection uses the active or saved model without calling the legacy catalog", async () => {
+test("codex_ask uses Pi's active or provider-qualified saved subscription, never catalog order", async (t) => {
   const native = subscriptionModel();
   const saved = subscriptionModel("openai", "gpt-saved-test");
   const legacy = subscriptionModel("openai-codex");
   const ctx = fixture({ active: native, models: [legacy, native, saved] });
-  const noCatalog = async () => { throw new Error("Must not request the legacy catalog for modern OAuth"); };
-  assert.equal(await resolveOfficialCodexAskModel(ctx, false, undefined, undefined, noCatalog), native);
-  // Active OAuth models may not yet appear in the registry snapshot.
-  ctx.modelRegistry.getAll = () => [saved];
-  assert.equal(resolveCodexAskModel(ctx, false), native);
-
+  const network = t.mock.method(globalThis, "fetch", async () => { throw new Error("Unexpected model lookup"); });
+  const defaults = { defaultProvider: saved.provider, defaultModel: saved.id };
+  assert.equal(resolveCodexAskModel(ctx, false, undefined, defaults), native);
+  // Active models may not yet appear in the registry snapshot.
+  ctx.modelRegistry.getModelsOfType = () => [saved];
+  ctx.model = legacy;
+  assert.equal(resolveCodexAskModel(ctx, false, undefined, defaults), legacy);
+  assert.equal(resolveCodexAskModel(ctx, false, legacy.id), legacy);
   ctx.model = { ...native, provider: "anthropic", api: "anthropic-messages" };
-  ctx.modelRegistry.getAll = () => [legacy, native, saved];
+  ctx.modelRegistry.getModelsOfType = () => [legacy, native, saved];
   assert.throws(() => resolveCodexAskModel(ctx, false, saved.id), /Other providers/);
-  assert.equal(
-    await resolveOfficialCodexAskModel(ctx, true, undefined, undefined, noCatalog, saved.id),
-    saved,
-  );
-  assert.equal(await resolveOfficialCodexAskModel(ctx, true, "openai/gpt-test", undefined, noCatalog), native);
-  assert.throws(() => resolveCodexAskModel(ctx, true, undefined, "missing-saved-model"), /default OpenAI model.*unavailable/);
-  assert.equal(await resolveOfficialCodexAskModel(ctx, true, undefined, undefined, async () => Response.json({
-    models: [{ slug: legacy.id, priority: 1, visibility: "list" }],
-  })), legacy, "legacy catalog defaults stay provider-qualified even when modern models have the same ID");
-
-  ctx.modelRegistry.getAll = () => [native, saved];
+  assert.equal(resolveCodexAskModel(ctx, true, undefined, defaults), saved);
+  assert.equal(resolveCodexAskModel(ctx, true, undefined, {
+    defaultProvider: legacy.provider, defaultModel: legacy.id,
+  }), legacy);
+  assert.equal(resolveCodexAskModel(ctx, true, "openai/gpt-test", defaults), native);
+  assert.equal(resolveCodexAskModel(ctx, true, "gpt-test"), native);
+  assert.throws(() => resolveCodexAskModel(ctx, true, undefined, {
+    ...defaults, defaultModel: "missing",
+  }), /default openai\/missing is unavailable/);
+  assert.throws(() => resolveCodexAskModel(ctx, true), /Multiple.*specify model/);
+  ctx.modelRegistry.getProvider = () => ({ getDefaultModelId: () => native.id });
+  assert.throws(() => resolveCodexAskModel(ctx, true), /Multiple.*specify model/);
+  const tool = captureTool((pi) => registerCodexAskTool(pi, () => ({
+    ...DEFAULT_CODEX_API_CONFIG, askEnabled: true, allowOtherProviders: true,
+  })), defaults);
   await assert.rejects(
-    () => resolveOfficialCodexAskModel(ctx, true, undefined, undefined, noCatalog),
-    /no default OpenAI model.*specify model/,
-  );
-  const abort = new AbortController();
-  abort.abort();
-  await assert.rejects(
-    () => resolveOfficialCodexAskModel(ctx, true, "openai/gpt-test", abort.signal, noCatalog),
+    () => tool.execute("cancelled", { prompt: "test" }, AbortSignal.abort(), undefined, ctx),
     { name: "AbortError" },
   );
+  assert.equal(network.mock.callCount(), 0);
 });
 
-test("legacy backend clients use only separate legacy credentials even under an active modern OAuth model", async () => {
+test("Codex backend clients use only openai-codex credentials under an active openai OAuth model", async () => {
   const native = subscriptionModel();
   const legacy = subscriptionModel("openai-codex");
   const ctx = fixture({ active: native, models: [native, legacy] });
@@ -190,21 +194,21 @@ test("legacy backend clients use only separate legacy credentials even under an 
     assert.equal(model.provider, "openai-codex");
     return { ok: true, apiKey: legacyToken(), baseUrl: "https://chatgpt.com/backend-api/codex/responses" };
   };
-  const client = await createCodexApiClient(ctx, {}, async (input, init) => {
+  const client = await createCodexApiClient(ctx, { fetch: async (input, init) => {
     const request = new Request(input, init);
     assert.equal(request.url, "https://chatgpt.com/backend-api/wham/usage");
     assert.equal(request.headers.get("authorization"), `Bearer ${legacyToken()}`);
     assert.equal(request.headers.get("chatgpt-account-id"), "acct-legacy-test");
     return Response.json({ rate_limit: {} });
-  });
+  } });
   assert.equal(client.rootUrl, "https://chatgpt.com/backend-api/codex");
   await client.get("../wham/usage");
   assert.deepEqual(resolvedProviders, ["openai-codex"]);
 
-  ctx.modelRegistry.getAll = () => [native];
+  ctx.modelRegistry.getModelsOfType = () => [native];
   await assert.rejects(() => createCodexApiClient(ctx), (error: unknown) => {
     assert.ok(error instanceof CodexOAuthError);
-    assert.match(error.message, /\/login openai-codex.*separate legacy login.*\/login openai supports codex_ask/);
+    assert.match(error.message, /\/login openai-codex \(OpenAI Codex\).*separate Codex login.*\/login openai supports codex_ask/);
     return true;
   });
   assert.deepEqual(resolvedProviders, ["openai-codex"], "never resolve the newer OpenAI token for a legacy endpoint");
@@ -220,11 +224,11 @@ test("search and images report missing legacy OAuth before making any backend re
   const image = captureTool((pi) => registerCodexImageTool(pi, () => DEFAULT_CODEX_API_CONFIG));
   await assert.rejects(
     () => search.execute("search-test", { search_query: [{ q: "test query" }] }, undefined, undefined, ctx),
-    /separate legacy login/,
+    /separate Codex login/,
   );
   await assert.rejects(
     () => image.execute("image-test", { prompt: "test", output_path: join(temporary, "unused.png") }, undefined, undefined, ctx),
-    /separate legacy login/,
+    /separate Codex login/,
   );
   assert.equal(requests.mock.callCount(), 0);
 });
@@ -245,7 +249,7 @@ test("nullable provider headers delete defaults case-insensitively while retaini
       "ChatGPT-Account-ID": null,
     },
   });
-  const client = await createCodexApiClient(ctx, async (input, init) => {
+  const client = await createCodexApiClient(ctx, { fetch: async (input, init) => {
     const request = new Request(input, init);
     for (const name of ["originator", "accept", "x-removed"]) assert.equal(request.headers.has(name), false);
     // Fetch supplies its own text/plain default for a string body; our supplied
@@ -257,7 +261,7 @@ test("nullable provider headers delete defaults case-insensitively while retaini
     assert.ok([...request.headers.values()].every((value) => value !== "null"));
     assert.equal(init?.redirect, "error");
     return Response.json({ ok: true });
-  });
+  } });
   assert.deepEqual(await client.post("responses", { model: "gpt-test" }), { ok: true });
   assert.equal(client.accountId, "acct-legacy-test");
 });
@@ -277,7 +281,7 @@ test("resolved auth base URLs and direct clients reject insecure origins and URL
     userinfo.toString(),
   ]) {
     ctx.modelRegistry.getApiKeyAndHeaders = async () => ({ ok: true, apiKey: legacyToken(), baseUrl });
-    await assert.rejects(() => createCodexApiClient(ctx, noNetwork), /Refusing to send Codex OAuth credentials/);
+    await assert.rejects(() => createCodexApiClient(ctx, { fetch: noNetwork }), /Refusing to send Codex OAuth credentials/);
     const direct = new CodexApiClient({ accessToken: legacyToken(), accountId: "test", baseUrl, fetch: noNetwork });
     await assert.rejects(() => direct.get("models"), /Refusing to send Codex OAuth credentials/);
   }
@@ -384,14 +388,13 @@ test("modern codex_ask uses Pi's saved OpenAI default, attaches vision input, an
   const ctx = fixture({ active: { ...native, provider: "anthropic" }, models: [native], oauthProviders: ["openai"] });
   ctx.cwd = temporary;
   let completion: any;
-  let usageRefreshes = 0;
   ctx.modelRegistry.complete = async (model: CodexTextModel, context: unknown, options: unknown) => {
     completion = { model, context, options };
     return answer(model);
   };
   const config = { ...DEFAULT_CODEX_API_CONFIG, askEnabled: true, allowOtherProviders: true, fastMode: true, responseVerbosity: "medium" as const };
   const tool = captureTool(
-    (pi) => registerCodexAskTool(pi, () => config, () => { usageRefreshes += 1; }),
+    (pi) => registerCodexAskTool(pi, () => config, () => assert.fail("openai replies must not update Codex quota")),
     { defaultProvider: "openai", defaultModel: native.id },
   );
   const updates: any[] = [];
@@ -415,7 +418,7 @@ test("modern codex_ask uses Pi's saved OpenAI default, attaches vision input, an
   assert.equal((result.details as any).provider, "openai");
   assert.equal((result.details as any).imageCount, 1);
   assert.equal(result.usage?.totalTokens, 15);
-  assert.equal(usageRefreshes, 0);
+  assert.equal(completion.options.onProviderStreamEvent, undefined);
   assert.doesNotMatch(JSON.stringify(result), /test-openai-oauth-access|test-signature|Review only this test image/);
 });
 
@@ -429,15 +432,16 @@ test("modern codex_ask rejects unsupported reasoning, text-only vision, and abor
     /does not support xhigh reasoning/,
   );
   ctx.model = { ...ctx.model, thinkingLevelMap: { off: null } };
-  ctx.modelRegistry.getAll = () => [ctx.model];
-  await assert.rejects(
-    () => tool.execute("unsupported-off", { prompt: "test", reasoning: "off" }, undefined, undefined, ctx),
-    /does not support off reasoning/,
-  );
+  for (const reasoning of ["off", "xhigh", "max"]) {
+    await assert.rejects(
+      () => tool.execute("unsupported-level", { prompt: "test", reasoning }, undefined, undefined, ctx),
+      new RegExp(`does not support ${reasoning} reasoning`),
+    );
+  }
   ctx.model = { ...ctx.model, reasoning: false, input: ["text"] };
   await assert.rejects(
     () => tool.execute("unsupported-reasoning", { prompt: "test", reasoning: "high" }, undefined, undefined, ctx),
-    /does not support reasoning controls/,
+    /does not support high reasoning/,
   );
   ctx.sessionManager.buildContextEntries = () => [{ type: "message", message: {
     role: "user", content: [{ type: "image", mimeType: "image/png", data: "dGVzdA==" }],
@@ -526,10 +530,10 @@ test("modern-only OAuth keeps legacy commands/status hidden; adding legacy auth 
   assert.equal(commands.size, 0);
   assert.ok(statuses.every((value) => value === undefined));
   assert.equal(requests.length, 0);
-  await assert.rejects(() => handle.refreshUsage(ctx, true), /separate legacy login/);
+  await assert.rejects(() => handle.refreshUsage(ctx, true), /separate Codex login/);
 
   const legacy = subscriptionModel("openai-codex");
-  ctx.modelRegistry.getAll = () => [ctx.model, legacy];
+  ctx.modelRegistry.getModelsOfType = () => [ctx.model, legacy];
   ctx.modelRegistry.isUsingOAuth = () => true;
   await handlers.get("model_select")?.({}, ctx);
   assert.equal(commands.has("codex-usage"), true);
@@ -538,21 +542,22 @@ test("modern-only OAuth keeps legacy commands/status hidden; adding legacy auth 
   assert.ok(requests.length > 0);
   assert.ok(requests.every((url) => url === "https://chatgpt.com/backend-api/wham/usage"));
 
-  ctx.modelRegistry.getAll = () => [ctx.model];
+  ctx.modelRegistry.getModelsOfType = () => [ctx.model];
   ctx.modelRegistry.isUsingOAuth = (model: Model<Api>) => model.provider === "openai";
   await handlers.get("model_select")?.({}, ctx);
   await commands.get("codex-usage").handler("", ctx);
-  assert.match(notices.at(-1) ?? "", /separate legacy login/);
+  assert.match(notices.at(-1) ?? "", /separate Codex login/);
   assert.equal(statuses.at(-1), undefined);
 });
 
-function responsesStream(model: string): Response {
+function responsesStream(model: string, extraEvents: object[] = []): Response {
   const item = {
     type: "message", id: "msg-test", role: "assistant", status: "completed",
     content: [{ type: "output_text", text: "A native SDK test answer.", annotations: [] }],
   };
   const events = [
     { type: "response.created", response: { id: "resp-test", model, status: "in_progress", output: [] } },
+    ...extraEvents,
     { type: "response.output_item.added", output_index: 0, item: { ...item, status: "in_progress", content: [] } },
     { type: "response.content_part.added", output_index: 0, content_index: 0, item_id: item.id, part: { type: "output_text", text: "", annotations: [] } },
     { type: "response.output_text.delta", output_index: 0, content_index: 0, item_id: item.id, delta: "A native SDK test answer." },
@@ -567,7 +572,61 @@ function responsesStream(model: string): Response {
   });
 }
 
-test("Pi 1.5 real registry and Responses adapter send modern OAuth only to the public API (mock HTTP)", async (t) => {
+test("Pi 1.11 Codex adapter forwards live SSE limits to the standalone request observer (mock HTTP)", async (t) => {
+  const credentials = new InMemoryCredentialStore();
+  await credentials.modify("openai-codex", async () => ({
+    type: "oauth", access: legacyToken(), refresh: "test-unused-refresh", expires: Date.now() + 3600000,
+    accountId: "acct-legacy-test",
+  }));
+  const network = t.mock.method(globalThis, "fetch", async (input, init) => {
+    const request = new Request(input, init);
+    assert.equal(request.headers.get("authorization"), `Bearer ${legacyToken()}`);
+    assert.equal(request.headers.get("chatgpt-account-id"), "acct-legacy-test");
+    assert.equal(request.url, "https://chatgpt.com/backend-api/wham/usage");
+    return Response.json({ rate_limit: { primary_window: { used_percent: 10, limit_window_seconds: 18000 } } });
+  });
+  const registry = new ModelRegistry(await ModelRuntime.create({ credentials, modelsPath: null, allowModelNetwork: false }));
+  const model = registry.getModelsOfType("chat", "openai-codex").find((item) => item.api === "openai-codex-responses");
+  assert.ok(model && registry.isUsingOAuth(model));
+  const ctx = fixture({ active: model });
+  ctx.modelRegistry = registry;
+  ctx.ui = { setStatus() {} };
+  const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => void>();
+  const monitor = registerCodexUsageAndFast({
+    registerCommand() {},
+    on: (name: string, fn: (event: unknown, ctx: ExtensionContext) => void) => handlers.set(name, fn),
+  } as unknown as ExtensionAPI, {
+    getConfig: () => ({ ...DEFAULT_CODEX_API_CONFIG, usagePollInterval: 0 }), updateConfig() {},
+  });
+  t.after(() => handlers.get("session_shutdown")!({}, ctx));
+  await monitor.refreshUsage(ctx, true);
+  const observer = monitor.observeRequest(ctx);
+  assert.ok(observer);
+  let calls = 0;
+  const result = await completeCodexAsk(ctx, model as CodexTextModel, standaloneContext, {
+    ...observer, transport: "sse", maxRetries: 0, maxTokens: 16,
+    onPayload: (payload: any) => { assert.equal(payload.max_output_tokens, 16); },
+    fetch: async (input, init) => {
+      calls++;
+      assert.equal(String(input), "https://chatgpt.com/backend-api/codex/responses");
+      assert.equal(new Headers(init?.headers).get("authorization"), `Bearer ${legacyToken()}`);
+      const stream = responsesStream(model.id, [{
+        type: "codex.rate_limits", rate_limits: { primary: { used_percent: 27, window_minutes: 300 } },
+      }]);
+      stream.headers.set("x-codex-primary-used-percent", "20");
+      stream.headers.set("x-codex-secondary-used-percent", "38");
+      return stream;
+    },
+  });
+  assert.equal(result.stopReason, "stop", result.errorMessage);
+  assert.equal(calls, 1);
+  assert.equal(network.mock.callCount(), 1, "only the initial WHAM snapshot is fetched");
+  const [snapshot] = monitor.getSnapshots();
+  assert.equal(snapshot.primary?.usedPercent, 27);
+  assert.equal(snapshot.secondary?.usedPercent, 38);
+});
+
+test("Pi 1.11 real registry and Responses adapter send openai OAuth only to the public API (mock HTTP)", async (t) => {
   const credentials = new InMemoryCredentialStore();
   await credentials.modify("openai", async () => ({
     type: "oauth", access: "test-direct-oauth-access", refresh: "test-unused-refresh",
@@ -583,8 +642,8 @@ test("Pi 1.5 real registry and Responses adapter send modern OAuth only to the p
   });
   const runtime = await ModelRuntime.create({ credentials, modelsPath: null, allowModelNetwork: false });
   const registry = new ModelRegistry(runtime);
-  const model = registry.getAll().find((candidate) => candidate.provider === "openai"
-    && candidate.api === "openai-responses" && candidate.reasoning
+  const model = registry.getModelsOfType("chat", "openai").find((candidate) =>
+    candidate.api === "openai-responses" && candidate.reasoning
     && candidate.thinkingLevelMap?.high !== null && candidate.thinkingLevelMap?.off !== null
     && candidate.input.includes("image"));
   assert.ok(model);

@@ -188,14 +188,14 @@ export function registerCodexImageTool(
     name: "codex_image",
     label: "Codex Image",
     description:
-      "Generate or edit a PNG with up to five reference images. Requires a separate legacy openai-codex OAuth login; openai ChatGPT sign-in alone is insufficient. Uses the /99settings image model (default gpt-image-2.5-flare), never API-key billing.",
+      "Generate or edit a PNG with up to five reference images. Requires a separate openai-codex OAuth login; openai ChatGPT sign-in alone is insufficient. Uses the /99settings image model (default gpt-image-2.5-flare), never API-key billing.",
     promptSnippet: "Generate or edit raster images through the active Codex subscription",
     promptGuidelines: [
-      "Use codex_image for requested raster images or edits with legacy openai-codex OAuth. Other active providers need Other providers enabled unless using openai ChatGPT OAuth; its token is not used for images.",
+      "Use codex_image for requested raster images or edits with openai-codex OAuth. Other active providers need Other providers enabled unless using openai ChatGPT OAuth; its token is not used for images.",
       "Load the gpt-image-prompts skill before generating or editing an image; it covers prompt structure, composition, aspect-ratio control, exact text, and edit patterns.",
-      "For a new image, omit both reference fields. For an edit, use referenced_paths for workspace files or num_last_images_to_include for recent attached/generated conversation images; never provide both.",
-      "Omit size and quality unless the user explicitly requests a draft or quality level; the size and aspect_ratio parameters may be ignored by the backend — control the aspect ratio with composition words in the prompt (see the skill).",
-      "Use a new output_path and do not overwrite an existing asset; report the saved path after generation.",
+      "For a new image, omit both reference fields. For an edit, use referenced_paths for files or num_last_images_to_include for recent attached/generated conversation images; never provide both.",
+      "Omit size and quality unless explicitly requested; the backend may ignore size, so describe the aspect ratio in the prompt (see the skill).",
+      "Keep codex_image paths inside the local workspace. With SSH Remote active, use remote paths, including absolute paths and parent directories. Never overwrite an existing asset; report the saved path.",
     ],
     parameters: Type.Object({
       prompt: Type.String({
@@ -204,7 +204,7 @@ export function registerCodexImageTool(
       }),
       referenced_paths: Type.Optional(Type.Array(Type.String({ minLength: 1 }), {
         maxItems: MAX_REFERENCE_IMAGES,
-        description: "Workspace PNG, JPEG, WebP, or GIF paths used for an edit",
+        description: "PNG, JPEG, WebP, or GIF paths on the active host for an edit",
       })),
       num_last_images_to_include: Type.Optional(Type.Integer({
         minimum: 1,
@@ -219,21 +219,9 @@ export function registerCodexImageTool(
       quality: Type.Optional(ImageQualitySchema),
       output_path: Type.Optional(Type.String({
         minLength: 1,
-        description: "Destination PNG path; defaults under output/codex-images",
+        description: "New PNG path on the active host; defaults under output/codex-images",
       })),
     }, { additionalProperties: false }),
-    prepareArguments(args) {
-      if (!args || typeof args !== "object" || Array.isArray(args)) return args as never;
-      const input = args as Record<string, unknown>;
-      if (Array.isArray(input.referenced_image_paths)) {
-        const { referenced_image_paths, ...rest } = input;
-        return {
-          ...rest,
-          referenced_paths: rest.referenced_paths ?? referenced_image_paths,
-        } as never;
-      }
-      return input as never;
-    },
     async execute(toolCallId, params, signal, onUpdate, ctx) {
       const config = getConfig();
       if (config.imageEnabled === false) {

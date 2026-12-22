@@ -24,7 +24,6 @@ export function disableUnavailableCodexTools<Config>(
   config: Config,
   features: readonly CodexToolFeature<Config>[],
 ): void {
-  if (typeof pi.getActiveTools !== "function" || typeof pi.setActiveTools !== "function") return;
   const disabled = new Set(
     features
       .filter((feature) => !feature.isEnabled(config))
@@ -46,7 +45,6 @@ export function applyCodexToolFeatureChanges<Config>(
   next: Config,
   features: readonly CodexToolFeature<Config>[],
 ): void {
-  if (typeof pi.getActiveTools !== "function" || typeof pi.setActiveTools !== "function") return;
   const changed = features.filter((feature) =>
     feature.isEnabled(previous) !== feature.isEnabled(next)
   );

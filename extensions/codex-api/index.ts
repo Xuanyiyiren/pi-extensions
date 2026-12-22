@@ -73,7 +73,7 @@ export default function (pi: ExtensionAPI) {
     if (!config.usageStatus) return;
     void usageHandle?.refreshUsage(ctx).catch(() => {});
   };
-  registerCodexAskTool(pi, () => config, refreshUsageInBackground);
+  registerCodexAskTool(pi, () => config, usageHandle.observeRequest);
   registerCodexImageTool(pi, () => config);
   registerCodexSearchTool(pi, () => config, refreshUsageInBackground);
   registerCodexApiSettings(pi, controller);
@@ -94,7 +94,6 @@ export {
   completeCodexAsk,
   registerCodexAskTool,
   resolveCodexAskModel,
-  resolveOfficialCodexAskModel,
   type CodexAskDetails,
   type CodexAskPhase,
   type CodexAskReasoning,
@@ -162,6 +161,7 @@ export {
   formatCodexRedeemCredits,
   maskCodexEmail,
   parseCodexAccountInfo,
+  parseCodexRateLimitEvent,
   parseCodexRateLimits,
   parseCodexRedeemCredits,
   parseCodexUsagePayload,

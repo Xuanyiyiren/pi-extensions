@@ -48,6 +48,7 @@ import {
   loadCodexApiConfig,
   normalizeCodexApiConfig,
   normalizeCodexImageSize,
+  parseCodexRateLimitEvent,
   parseCodexRateLimits,
   parseCodexUsagePayload,
   maskCodexEmail,
@@ -59,7 +60,6 @@ import {
   registerCodexUsageAndFast,
   resolveCodexApiRoot,
   resolveCodexAskModel,
-  resolveOfficialCodexAskModel,
   resolveSearchMode,
   RESPONSE_VERBOSITY_LABELS,
   saveCodexApiConfig,
@@ -95,6 +95,7 @@ function toolRegistry(
   configureEvents?.(events);
   register({
     registerTool: (value) => { tool = value; },
+    getSettings: () => ({}),
     on: () => {},
     events: {
       on: (name: string, handler: (data: unknown) => void) => {
@@ -148,12 +149,14 @@ function context(cwd: string): ExtensionContext {
   const model = {
     id: "gpt-5.6",
     provider: "openai-codex",
+    api: "openai-codex-responses",
     baseUrl: "https://chatgpt.com/backend-api",
   };
   return {
     cwd,
     model,
     modelRegistry: {
+      getModelsOfType: () => [model],
       isUsingOAuth: () => true,
       getApiKeyAndHeaders: async () => ({ ok: true, apiKey: jwt() }),
     },
@@ -175,7 +178,7 @@ function otherProviderContext(cwd: string): ExtensionContext {
     model: { id: "claude-test", provider: "anthropic" },
     modelRegistry: {
       isUsingOAuth: (model: { provider?: string }) => model.provider === "openai-codex",
-      getAll: () => [codexModel],
+      getModelsOfType: () => [codexModel],
       getApiKeyAndHeaders: async () => ({ ok: true, apiKey: jwt() }),
     },
   } as unknown as ExtensionContext;
@@ -248,12 +251,14 @@ test("Codex citations render through Pi Markdown at narrow and wide widths", () 
   }
 });
 
-test("Codex citation renderer rebuilds branch sources and degrades safely on older Pi", () => {
-  assert.doesNotThrow(() => registerCodexCitationRendering({} as ExtensionAPI));
+test("Codex citations register only for assistant markdown and rebuild branch sources", () => {
   const handlers = new Map<string, (event: any, ctx: any) => void>();
   let transform!: (text: string, context: any) => string;
   registerCodexCitationRendering({
-    registerMarkdownTransformer: (fn: typeof transform) => { transform = fn; },
+    registerMarkdownTransformer: (fn: typeof transform, options: unknown) => {
+      assert.deepEqual(options, { messageTypes: ["assistant", "assistant-thinking"] });
+      transform = fn;
+    },
     on: (name: string, fn: (event: any, ctx: any) => void) => { handlers.set(name, fn); },
   } as unknown as ExtensionAPI);
   const marker = "citeturn1view0";
@@ -264,7 +269,6 @@ test("Codex citation renderer rebuilds branch sources and degrades safely on old
   const assistant = { messageType: "assistant", isStreaming: false };
   handlers.get("session_start")!({}, ctx);
   assert.match(transform(marker, assistant), /https:\/\/example.com\/page/);
-  assert.equal(transform(marker, { messageType: "user" }), marker);
   assert.match(transform(marker, { messageType: "assistant-thinking" }), /example.com/);
   branch = [];
   handlers.get("session_tree")!({}, ctx);
@@ -363,7 +367,7 @@ test("Codex client resolves OAuth account, roots, headers, and API errors", asyn
   assert.equal(crossProviderClient.modelId, "gpt-5.6-codex");
 
   const noCodexLogin = otherProviderContext(process.cwd()) as any;
-  noCodexLogin.modelRegistry.getAll = () => [];
+  noCodexLogin.modelRegistry.getModelsOfType = () => [];
   await assert.rejects(
     () => createCodexApiClient(noCodexLogin, { allowOtherProviders: true }),
     /Codex subscription OAuth is unavailable.*Run \/login/,
@@ -440,11 +444,20 @@ test("codex_ask resolves models from Pi's existing model registry", () => {
   const ctx = context(process.cwd()) as any;
   ctx.model = { id: "other-model", provider: "anthropic" };
   ctx.modelRegistry = {
-    getAll: () => [first, second],
+    getModelsOfType: (type: string) => {
+      assert.equal(type, "chat");
+      return [first, second];
+    },
+    getProvider: () => ({}),
     isUsingOAuth: () => true,
   };
 
-  assert.equal(resolveCodexAskModel(ctx, true).id, "gpt-codex-first");
+  assert.throws(() => resolveCodexAskModel(ctx, true), /Multiple ChatGPT subscription models/);
+  ctx.modelRegistry.getProvider = () => ({ getDefaultModelId: () => second.id });
+  assert.equal(resolveCodexAskModel(ctx, true), second);
+  assert.equal(resolveCodexAskModel(ctx, true, undefined, {
+    defaultProvider: first.provider, defaultModel: first.id,
+  }), first);
   assert.equal(resolveCodexAskModel(ctx, true, "gpt-codex-second").id, "gpt-codex-second");
   assert.throws(
     () => resolveCodexAskModel(ctx, true, "missing-model"),
@@ -459,76 +472,13 @@ test("codex_ask resolves models from Pi's existing model registry", () => {
   assert.equal(resolveCodexAskModel(ctx, false).id, "gpt-codex-second");
 });
 
-test("codex_ask follows ChatGPT's official default model priority", async () => {
-  const officialDefault = {
-    id: "gpt-official-default",
-    name: "Official Default",
-    api: "openai-codex-responses",
-    provider: "openai-codex",
-    baseUrl: "https://chatgpt.com/backend-api",
-    reasoning: true,
-    input: ["text", "image"],
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: 128000,
-    maxTokens: 8192,
-  };
-  const oldest = { ...officialDefault, id: "gpt-oldest" };
-  const ctx = context(process.cwd()) as any;
-  ctx.model = { id: "other-model", provider: "anthropic" };
-  ctx.modelRegistry = {
-    getAll: () => [oldest, officialDefault],
-    isUsingOAuth: (model: { provider?: string }) => model.provider === "openai-codex",
-    getApiKeyAndHeaders: async () => ({ ok: true, apiKey: jwt() }),
-  };
-  const fetchCatalog = async (input: string | URL | Request, init?: RequestInit) => {
-    const request = new Request(input, init);
-    assert.equal(new URL(request.url).pathname, "/backend-api/codex/models");
-    assert.equal(new URL(request.url).searchParams.get("client_version"), "0.0.0");
-    return new Response(JSON.stringify({
-      models: [
-        { slug: "gpt-hidden", priority: 0, visibility: "hide" },
-        { slug: "gpt-oldest", priority: 20, visibility: "list" },
-        { slug: "gpt-official-default", priority: 1, visibility: "list" },
-      ],
-    }), { status: 200 });
-  };
-  const unexpectedCatalogFetch = async () => {
-    throw new Error("explicit model selection must not fetch the official catalog");
-  };
-
-  assert.equal(
-    (await resolveOfficialCodexAskModel(
-      ctx,
-      true,
-      undefined,
-      undefined,
-      fetchCatalog as typeof fetch,
-    )).id,
-    "gpt-official-default",
-  );
-  assert.equal(
-    (await resolveOfficialCodexAskModel(
-      ctx,
-      true,
-      "gpt-oldest",
-      undefined,
-      unexpectedCatalogFetch as typeof fetch,
-    )).id,
-    "gpt-oldest",
-    "an explicit model bypasses official-default lookup",
-  );
-
-  ctx.modelRegistry.getAll = () => [oldest];
-  await assert.rejects(
-    () => resolveOfficialCodexAskModel(
-      ctx,
-      true,
-      undefined,
-      undefined,
-      fetchCatalog as typeof fetch,
-    ),
-    /official Codex default model.*unavailable.*Update Pi/,
-  );
+test("codex_ask validates the provider's minimum output cap through Pi", () => {
+  const tool = toolRegistry(registerCodexAskTool);
+  const validate = (max_output_tokens: number) => validateToolArguments(tool, {
+    id: "ask-limit", name: tool.name, arguments: { prompt: "Test", max_output_tokens },
+  });
+  assert.throws(() => validate(15), /max_output_tokens/);
+  assert.equal(validate(16).max_output_tokens, 16);
 });
 
 test("Codex tool manager toggles tools and blocks disabled calls", async () => {
@@ -654,7 +604,7 @@ test("codex_ask delegates standalone text and vision requests with explicit cont
   const inputPath = join(temporary, "diagram.png");
   await writeFile(inputPath, Buffer.from("image bytes"));
   let completion: { model: any; context: any; options: any } | undefined;
-  let usageRefreshes = 0;
+  const observer = { onResponse() {}, onProviderStreamEvent() {} };
   const tool = toolRegistry((pi) => registerCodexAskTool(
     pi,
     () => ({
@@ -664,7 +614,7 @@ test("codex_ask delegates standalone text and vision requests with explicit cont
       fastMode: true,
       responseVerbosity: "medium",
     }),
-    () => { usageRefreshes += 1; },
+    () => observer,
   ));
   try {
     const codexModel = {
@@ -674,6 +624,7 @@ test("codex_ask delegates standalone text and vision requests with explicit cont
       provider: "openai-codex",
       baseUrl: "https://chatgpt.com/backend-api",
       reasoning: true,
+      thinkingLevelMap: { xhigh: "xhigh" },
       input: ["text", "image"],
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       contextWindow: 272000,
@@ -681,7 +632,7 @@ test("codex_ask delegates standalone text and vision requests with explicit cont
     };
     const ctx = otherProviderContext(temporary) as any;
     ctx.modelRegistry = {
-      getAll: () => [codexModel],
+      getModelsOfType: () => [codexModel],
       isUsingOAuth: (model: { provider?: string }) => model.provider === "openai-codex",
       getApiKeyAndHeaders: async () => ({ ok: true, apiKey: jwt() }),
       complete: async (model: any, requestContext: any, options: any) => {
@@ -735,7 +686,8 @@ test("codex_ask delegates standalone text and vision requests with explicit cont
     assert.equal((result.details as any).imageCount, 1);
     assert.equal("prompt" in (result.details as any), false);
     assert.equal(result.usage?.totalTokens, 140);
-    assert.equal(usageRefreshes, 1);
+    assert.equal(completion?.options.onResponse, observer.onResponse);
+    assert.equal(completion?.options.onProviderStreamEvent, observer.onProviderStreamEvent);
     assert.deepEqual(
       updates.map((update) => update.details.phase),
       ["selecting-model", "reading-images", "asking"],
@@ -767,13 +719,6 @@ test("codex_ask delegates standalone text and vision requests with explicit cont
     assert.match(longCollapsed, /…\nCodex answered with gpt-5\.6-sol · 488 chars/);
     assert.match(longCollapsed, /configured-key to expand/);
     assert.ok(Array.from(longCollapsed.split("\n")[0]).length <= 320);
-    const olderPiCollapsed = render(tool.renderResult!(
-      longResult,
-      { expanded: false, isPartial: false },
-      plainTheme,
-      renderContext(false, { keyHint: undefined }),
-    ));
-    assert.match(olderPiCollapsed, /expand tools to view/);
     const unbound = render(tool.renderResult!(
       longResult, { expanded: false, isPartial: false }, plainTheme,
       renderContext(false, { keyText: () => "" }),
@@ -831,22 +776,7 @@ test("codex_image generates, edits, saves PNGs, and returns image content", asyn
   assert.equal(imageProperties.background, undefined);
   assert.equal(imageProperties.n, undefined);
   assert.equal(imageProperties.output_format, undefined);
-  assert.equal(imageProperties.referenced_image_paths, undefined);
-  assert.deepEqual(tool.prepareArguments?.({
-    prompt: "legacy edit",
-    referenced_image_paths: ["legacy.png"],
-  }), {
-    prompt: "legacy edit",
-    referenced_paths: ["legacy.png"],
-  });
-  assert.deepEqual(tool.prepareArguments?.({
-    prompt: "mixed edit",
-    referenced_paths: ["current.png"],
-    referenced_image_paths: ["legacy.png"],
-  }), {
-    prompt: "mixed edit",
-    referenced_paths: ["current.png"],
-  });
+  assert.equal(tool.prepareArguments, undefined);
   try {
     const ctx = context(temporary);
     const generatedPath = join(temporary, "generated.png");
@@ -1052,7 +982,7 @@ test("codex_image generates, edits, saves PNGs, and returns image content", asyn
   }
 });
 
-test("codex_image uses a claimed workspace file system for binary output and references", async () => {
+test("codex_image lets the remote provider read and save images outside its cwd", async () => {
   const temporary = await mkdtemp(join(tmpdir(), "pi-codex-remote-files-"));
   const originalFetch = globalThis.fetch;
   const requests: any[] = [];
@@ -1063,19 +993,12 @@ test("codex_image uses a claimed workspace file system for binary output and ref
     }));
   };
 
-  const root = "C:\\Users\\Admin";
+  const cwd = "C:\\Projects\\demo";
   const stored = new Map<string, Buffer>([
-    ["C:\\Users\\Admin\\Desktop\\reference.jpg", Buffer.from("remote reference")],
+    ["C:\\Projects\\assets\\reference.jpg", Buffer.from("remote reference")],
   ]);
   const files: WorkspaceFileSystem = {
-    resolvePath(path) {
-      const absolute = win32.isAbsolute(path) ? win32.normalize(path) : win32.resolve(root, path);
-      const relative = win32.relative(root, absolute);
-      if (relative === ".." || relative.startsWith("..\\") || win32.isAbsolute(relative)) {
-        throw new Error(`outside remote workspace: ${path}`);
-      }
-      return absolute;
-    },
+    resolvePath: (path) => win32.resolve(cwd, path),
     extname: win32.extname,
     dirname: win32.dirname,
     exists: async (path) => stored.has(path),
@@ -1106,19 +1029,19 @@ test("codex_image uses a claimed workspace file system for binary output and ref
       "remote-image",
       {
         prompt: "Use the remote reference",
-        referenced_paths: ["Desktop\\reference.jpg"],
-        output_path: "Desktop\\generated",
+        referenced_paths: ["..\\assets\\reference.jpg"],
+        output_path: "D:\\Exports\\generated",
       },
       undefined,
       undefined,
       context(temporary),
     );
-    const output = "C:\\Users\\Admin\\Desktop\\generated.png";
+    const output = "D:\\Exports\\generated.png";
     assert.equal((result.details as { savedPath: string }).savedPath, output);
     assert.equal(stored.get(output)?.toString("utf8"), "remote png data");
     assert.match(requests[0].images[0].image_url, /^data:image\/jpeg;base64,/);
     assert.equal(requests[0].images[0].image_url.split(",")[1], Buffer.from("remote reference").toString("base64"));
-    assert.match((result.content[0] as { text: string }).text, /C:\\Users\\Admin\\Desktop\\generated\.png/);
+    assert.ok((result.content[0] as { text: string }).text.includes(output));
     await assert.rejects(
       () => tool.execute(
         "remote-overwrite",
@@ -1129,6 +1052,7 @@ test("codex_image uses a claimed workspace file system for binary output and ref
       ),
       /Refusing to overwrite existing image/,
     );
+    assert.equal(requests.length, 1);
   } finally {
     globalThis.fetch = originalFetch;
     await rm(temporary, { recursive: true, force: true });
@@ -1335,13 +1259,6 @@ test("codex_search sends official commands and subscription search settings", as
     assert.match(collapsedResult, /Clean first snippet/);
     assert.match(collapsedResult, /3\. Source 3/);
     assert.match(collapsedResult, /2 more results \(configured-key to expand\)/);
-    const olderPiCollapsed = render(tool.renderResult!(
-      result,
-      { expanded: false, isPartial: false },
-      plainTheme,
-      renderContext(false, { args, keyHint: undefined }),
-    ));
-    assert.match(olderPiCollapsed, /2 more results \(expand tools to view\)/);
     const unbound = render(tool.renderResult!(
       result, { expanded: false, isPartial: false }, plainTheme,
       renderContext(false, { args, keyText: () => "" }),
@@ -2789,7 +2706,7 @@ test("Codex commands stay hidden until OAuth login becomes available", async () 
   const ctx = context(process.cwd()) as any;
   ctx.modelRegistry = {
     isUsingOAuth: () => loggedIn,
-    getAll: () => [ctx.model],
+    getModelsOfType: () => [ctx.model],
     getApiKeyAndHeaders: async () => ({ ok: true, apiKey: jwt() }),
     refresh: async () => {},
   };
@@ -3047,7 +2964,7 @@ test("Codex usage redeem command previews then confirms before consuming", async
       }));
     }
     if (url.endsWith("/consume")) {
-      return new Response(JSON.stringify({ outcome: "reset" }));
+      return Response.json({ code: "reset", windows_reset: 2 });
     }
     return new Response(JSON.stringify(usagePayload));
   };
@@ -3083,7 +3000,7 @@ test("Codex usage redeem command previews then confirms before consuming", async
     assert.equal(body.credit_id, "early-credit");
     const success = notifications.at(-1);
     assert.equal(success?.level, "info");
-    assert.match(success?.message ?? "", /✓ Rate limit reset redeemed — usage reset/);
+    assert.match(success?.message ?? "", /✓ Rate limit reset redeemed — usage reset \(2 windows\)/);
 
     // Third run: a fresh preview with a new redeem_request_id.
     await redeemCommand.handler("", ctx);
@@ -3194,7 +3111,7 @@ test("Codex usage redeem confirms via dialog when UI is available", async () => 
         consumeFails -= 1;
         return new Response("{\"error\":\"boom\"}", { status: 500 });
       }
-      return new Response(JSON.stringify({ outcome: "reset" }));
+      return Response.json({ code: "reset", windows_reset: 1 });
     }
     return new Response(JSON.stringify({
       rate_limit: {
@@ -3269,7 +3186,7 @@ test("Codex usage redeem confirms via dialog when UI is available", async () => 
     assert.ok(consumeRequests[0].redeemRequestId);
     assert.equal(consumeRequests[0].creditId, "late-credit");
     assert.equal(notifications.at(-1)?.level, "info");
-    assert.match(notifications.at(-1)?.message ?? "", /✓ Rate limit reset redeemed — usage reset/);
+    assert.match(notifications.at(-1)?.message ?? "", /✓ Rate limit reset redeemed — usage reset \(1 window\)/);
 
     // A network failure keeps the redeem_request_id; the retry reuses it for the same card.
     consumeFails = 1;
@@ -3288,6 +3205,81 @@ test("Codex usage redeem confirms via dialog when UI is available", async () => 
     assert.equal(notifications.at(-1)?.level, "info");
   } finally {
     globalThis.fetch = originalFetch;
+  }
+});
+
+test("Codex redeem distinguishes duplicate cards and HTTP 200 outcomes, reusing IDs only for uncertain results", async () => {
+  const h = await codexUsageTimerHarness();
+  const { ctx } = h.makeContext();
+  const notices: Array<{ text: string; level: string }> = [];
+  const sent: Array<{ credit_id: string; redeem_request_id: string }> = [];
+  const dialogs: Array<{ title: string; options: string[] }> = [];
+  const expires_at = new Date(h.state.now + 60_000).toISOString();
+  const credits = ["first", "second"].map((id) => ({ id, title: "Full reset", status: "available", expires_at }));
+  let response: unknown;
+  let expireDuringConfirmation = false;
+  Object.assign(ctx, { hasUI: true });
+  ctx.ui.notify = (text, level) => { notices.push({ text, level: level ?? "info" }); };
+  ctx.ui.select = async (title, options) => {
+    dialogs.push({ title, options });
+    if (expireDuringConfirmation && options[1] === "Yes") h.state.now += 60_000;
+    return options[1];
+  };
+  const usageFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    if (String(input).endsWith("/consume")) {
+      sent.push(JSON.parse(String(init?.body)));
+      return Response.json(response);
+    }
+    if (String(input).endsWith("/rate-limit-reset-credits")) return Response.json({
+      available_count: 2,
+      credits: [
+        { ...credits[0], id: "unsupported", is_supported_by_plan: false },
+        { ...credits[0], id: "expired", expires_at: new Date(h.state.now - 1).toISOString() },
+        { ...credits[0], id: "consumed", status: "redeemed" },
+        ...credits,
+      ],
+    });
+    return usageFetch(input, init);
+  };
+  try {
+    await h.handlers.get("session_start")!({}, ctx);
+    const redeem = () => h.commands.get("codex-redeem")!.handler("", ctx as any);
+    for (const [code, message] of [
+      ["nothing_to_reset", /Nothing to reset/],
+      ["no_credit", /No reset credit/],
+      ["already_redeemed", /already redeemed/],
+    ] as const) {
+      response = { code, windows_reset: 0 };
+      await redeem();
+      assert.equal(notices.at(-1)?.level, "warning");
+      assert.match(notices.at(-1)!.text, message);
+      assert.doesNotMatch(notices.at(-1)!.text, /✓|usage reset/);
+    }
+    assert.equal(dialogs[0].options.length, 2);
+    assert.notEqual(dialogs[0].options[0], dialogs[0].options[1]);
+    assert.equal(dialogs[1].title, `Redeem ${dialogs[0].options[1]}?`);
+    assert.equal(new Set(sent.map((request) => request.redeem_request_id)).size, 3);
+    for (response of [{ code: "unexpected" }, {}, null]) {
+      await redeem();
+      assert.equal(notices.at(-1)?.level, "error");
+      assert.match(notices.at(-1)!.text, /Unconfirmed redemption result.*same request ID/);
+      assert.doesNotMatch(notices.at(-1)!.text, /✓|usage reset/);
+    }
+    assert.equal(h.state.usageFetches, 1, "non-reset results do not trigger a success refresh");
+    response = { code: "reset", windows_reset: 2 };
+    await redeem();
+    assert.equal(sent.length, 7);
+    assert.ok(sent.every((request) => request.credit_id === "second"));
+    assert.equal(new Set(sent.slice(3).map((request) => request.redeem_request_id)).size, 1);
+    assert.equal(h.state.usageFetches, 2);
+    assert.match(notices.at(-1)!.text, /usage reset \(2 windows\)/);
+    expireDuringConfirmation = true;
+    await redeem();
+    assert.equal(sent.length, 7);
+    assert.match(notices.at(-1)!.text, /expired.*No request was sent/);
+  } finally {
+    await h.close();
   }
 });
 
@@ -3353,7 +3345,7 @@ test("Codex usage status shows auth expired only while OAuth remains configured"
   const codexModel = ctx.model;
   let oauthAvailable = true;
   ctx.modelRegistry.isUsingOAuth = () => oauthAvailable;
-  ctx.modelRegistry.getAll = () => [codexModel];
+  ctx.modelRegistry.getModelsOfType = () => [codexModel];
   let credentialReads = 0;
   ctx.modelRegistry.getApiKeyAndHeaders = async () => {
     credentialReads += 1;
@@ -3694,7 +3686,10 @@ test("Codex usage watches auth.json for account switches and ignores stale reque
   const ctx = context(process.cwd()) as any;
   ctx.modelRegistry.isUsingOAuth = () => oauthAvailable;
   ctx.modelRegistry.getApiKeyAndHeaders = async () => ({ ok: true, apiKey: activeToken });
-  ctx.modelRegistry.refresh = async () => {
+  ctx.modelRegistry.refresh = async (options: any) => {
+    assert.deepEqual(options.providers, ["openai", "openai-codex"]);
+    assert.equal(options.allowNetwork, false);
+    assert.ok(options.signal instanceof AbortSignal);
     registryRefreshes += 1;
     const stored = JSON.parse(await readFile(authPath, "utf8")) as { account?: string };
     oauthAvailable = stored.account !== undefined;
@@ -4137,6 +4132,7 @@ async function codexUsageTimerHarness() {
     now: 1_700_000_000_000,
     oauthAvailable: true,
     configUnavailable: false,
+    usagePollInterval: 1,
     usageFetches: 0,
   };
   const schedule = (timers: CodexUsageTestTimer[]) => (cb: () => void, delay: number) => {
@@ -4174,7 +4170,7 @@ async function codexUsageTimerHarness() {
   } as unknown as ExtensionAPI, {
     getConfig: () => {
       if (state.configUnavailable) throw new Error("Test configuration unavailable");
-      return { ...DEFAULT_CODEX_API_CONFIG, usagePollInterval: 1 };
+      return { ...DEFAULT_CODEX_API_CONFIG, usagePollInterval: state.usagePollInterval };
     },
     updateConfig: () => {},
   }, { authPath });
@@ -4216,6 +4212,121 @@ async function codexUsageTimerHarness() {
     },
   };
 }
+
+test("Usage poll changes cancel pending timers immediately, even when callbacks are already queued", async () => {
+  const h = await codexUsageTimerHarness();
+  const { ctx } = h.makeContext();
+  try {
+    h.state.usagePollInterval = 5;
+    await h.handlers.get("session_start")!({}, ctx);
+    const original = h.activeTimers("poll")[0];
+    assert.equal(original.delay, 300_000);
+    h.state.usagePollInterval = 0;
+    h.handle.refreshStatus(ctx);
+    assert.equal(original.cleared, true);
+    assert.equal(h.activeTimers("poll").length, 0);
+    h.state.now += 300_000;
+    original.cb();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(h.state.usageFetches, 1);
+    h.state.usagePollInterval = 1;
+    h.handle.refreshStatus(ctx);
+    const short = h.activeTimers("poll")[0];
+    h.state.usagePollInterval = 15;
+    h.handle.refreshStatus(ctx);
+    assert.equal(short.cleared, true);
+    short.cb();
+    assert.deepEqual(h.activeTimers("poll").map((timer) => timer.delay), [900_000]);
+    h.state.now += 900_000;
+    h.tick("poll");
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(h.state.usageFetches, 2);
+  } finally {
+    await h.close();
+  }
+});
+
+test("Codex live limit events update only the matching subscription and supplement headers without fetching", async () => {
+  const h = await codexUsageTimerHarness();
+  const { ctx, statuses } = h.makeContext();
+  try {
+    assert.equal(parseCodexRateLimitEvent({ type: "response.created" }), undefined);
+    assert.equal(parseCodexRateLimitEvent({ type: "codex.rate_limits", rate_limits: { primary: {} } }), undefined);
+    await h.handlers.get("session_start")!({}, ctx);
+    const model = ctx.model!;
+    const data = {
+      type: "codex.rate_limits", plan_type: "plus",
+      rate_limits: { primary: { used_percent: 27, window_minutes: 300, reset_at: h.state.now / 1000 + 1200 } },
+    };
+    const event = { type: "provider_stream_event", provider: model.provider, api: model.api, model: model.id, data };
+    const emit = (update: object) => h.handlers.get("provider_stream_event")!({ ...event, ...update }, ctx);
+    h.handlers.get("before_provider_request")!({ payload: { model: model.id } }, ctx);
+    h.handlers.get("after_provider_response")!({ status: 200, headers: {
+      "x-codex-primary-used-percent": "21", "x-codex-secondary-used-percent": "32",
+      "x-codex-secondary-window-minutes": "10080", "x-add-on-secondary-used-percent": "47",
+    } }, ctx);
+    for (const invalid of [{ provider: "openai" }, { api: "openai-responses" }, { model: "wrong" }, { data: {} }]) emit(invalid);
+    assert.equal(h.handle.getSnapshots()[0].primary?.usedPercent, 21);
+    assert.match(statuses.at(-1) ?? "", /Codex 5h 79% 1h 30m/, "a percent-only header keeps the active window and countdown");
+    h.state.now += 45_000;
+    emit({});
+    emit({ data: { ...data, metered_limit_name: "Add-On", limit_name: "Bonus", credits: {
+      has_credits: true, unlimited: false, balance: "4.25",
+    } } });
+    const snapshots = h.handle.getSnapshots();
+    assert.equal(snapshots.length, 2);
+    assert.equal(snapshots[0].primary?.usedPercent, 27);
+    assert.equal(snapshots[0].secondary?.usedPercent, 32);
+    assert.equal(snapshots[1].limitId, "add_on");
+    assert.equal(snapshots[1].secondary?.usedPercent, 47);
+    assert.equal(snapshots[1].credits?.balance, "4.25");
+    assert.match(statuses.at(-1) ?? "", /Codex 5h 73%/);
+    h.state.now += 15_000;
+    h.tick("poll");
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(h.state.usageFetches, 1, "a fresh live update suppresses the scheduled fetch");
+    h.state.usagePollInterval = 0;
+    h.handle.refreshStatus(ctx);
+    emit({ data: { ...data, rate_limits: { primary: { used_percent: 38, window_minutes: 300 } } } });
+    assert.equal(h.handle.getSnapshots()[0].primary?.usedPercent, 38, "Off disables polling, not live events");
+    assert.equal(h.handle.getSnapshots()[0].primary?.resetsAt, data.rate_limits.primary.reset_at);
+    emit({ data: { ...data, rate_limits: { primary: { used_percent: 38, window_minutes: 60 } } } });
+    assert.equal(h.handle.getSnapshots()[0].primary?.resetsAt, undefined, "a different window cannot inherit the old reset time");
+    h.state.oauthAvailable = false;
+    emit({});
+    assert.equal(h.handle.getSnapshots()[0].primary?.usedPercent, 38, "logged-out events are ignored");
+  } finally {
+    await h.close();
+  }
+});
+
+test("Codex delayed usage reads cannot undo a newer stream update", async () => {
+  const h = await codexUsageTimerHarness();
+  const { ctx } = h.makeContext();
+  const started = codexDeferred<void>();
+  const reply = codexDeferred<Response>();
+  try {
+    await h.handlers.get("session_start")!({}, ctx);
+    globalThis.fetch = async () => { started.resolve(); return reply.promise; };
+    const pending = h.handle.refreshUsage(ctx, true);
+    await started.promise;
+    h.handle.observeRequest(ctx)!.onProviderStreamEvent({
+      type: "codex.rate_limits", rate_limits: { primary: { used_percent: 31, window_minutes: 300 } },
+    });
+    const resetAt = h.state.now / 1000 + 600;
+    reply.resolve(Response.json({ rate_limit: {
+      primary_window: { used_percent: 16, limit_window_seconds: 18000, reset_at: resetAt },
+      secondary_window: { used_percent: 25, limit_window_seconds: 604800 },
+    } }));
+    await pending;
+    const [snapshot] = h.handle.getSnapshots();
+    assert.equal(snapshot.primary?.usedPercent, 31);
+    assert.equal(snapshot.primary?.resetsAt, resetAt, "the server supplied timing omitted by the newer event");
+    assert.equal(snapshot.secondary?.usedPercent, 25, "an unrelated window still receives the full snapshot");
+  } finally {
+    await h.close();
+  }
+});
 
 test("Codex usage timers tolerate stale context getters and shutdown", async (t) => {
   for (const kind of ["poll", "countdown"] as const) {
@@ -4438,29 +4549,34 @@ test("Codex account checks do not lose a newer model context behind an older che
   }
 });
 
-test("Codex header refresh failures cannot revive an old context", async () => {
+test("Codex request observers cannot update a different account or replacement session", async () => {
   const h = await codexUsageTimerHarness();
   const old = h.makeContext();
-  const auth = codexDeferred<{ ok: true; apiKey: string }>();
   try {
     await h.handlers.get("session_start")!({}, old.ctx);
-    old.ctx.modelRegistry.getApiKeyAndHeaders = async () => auth.promise;
-    h.handlers.get("after_provider_response")!({ headers: { "x-codex-primary-used-percent": "99" } }, old.ctx);
+    const first = h.handle.observeRequest(old.ctx)!;
+    h.handlers.get("before_provider_request")!({ payload: {} }, old.ctx);
+    old.ctx.modelRegistry.getApiKeyAndHeaders = async () => ({ ok: true, apiKey: jwt("acct-b") });
+    await h.handle.refreshUsage(old.ctx, true);
+    const staleResponse = { status: 200, headers: { "x-codex-primary-used-percent": "99" } };
+    first.onResponse(staleResponse);
+    h.handlers.get("after_provider_response")!(staleResponse, old.ctx);
+    assert.equal(h.handle.getSnapshots()[0].primary?.usedPercent, 10);
+    const second = h.handle.observeRequest(old.ctx)!;
     h.handlers.get("session_shutdown")!({}, old.ctx);
     const fresh = h.makeContext();
+    fresh.ctx.modelRegistry.getApiKeyAndHeaders = old.ctx.modelRegistry.getApiKeyAndHeaders;
     await h.handlers.get("session_start")!({}, fresh.ctx);
-    const oldStatusCount = old.statuses.length;
-    auth.reject(new Error("Delayed credential failure"));
-    await new Promise<void>((resolve) => setImmediate(resolve));
-    assert.equal(old.statuses.length, oldStatusCount);
+    const freshStatusCount = fresh.statuses.length;
+    second.onProviderStreamEvent({ type: "codex.rate_limits", rate_limits: { primary: { used_percent: 99 } } });
+    assert.equal(fresh.statuses.length, freshStatusCount);
+    assert.equal(h.handle.getSnapshots()[0].primary?.usedPercent, 10);
     h.state.now += 60_000;
     h.tick("poll");
     await new Promise<void>((resolve) => setImmediate(resolve));
-    assert.equal(h.state.usageFetches, 3, "polling must still belong to the replacement context");
+    assert.equal(h.state.usageFetches, 4, "polling must still belong to the replacement context");
     assert.match(fresh.statuses.at(-1) ?? "", /Codex 5h 90%/);
   } finally {
-    auth.reject(new Error("Test cleanup"));
-    await new Promise<void>((resolve) => setImmediate(resolve));
     await h.close();
   }
 });

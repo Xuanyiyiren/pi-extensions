@@ -88,7 +88,7 @@ export class SectionedSettingsList implements Component, Focusable {
     this.submenuComponent?.invalidate?.();
   }
 
-  render(width: number): string[] {
+  render(width: number): readonly string[] {
     if (this.submenuComponent) return this.submenuComponent.render(width);
     const lines = [...this.searchInput.render(width), ""];
     const rows = this.filteredRows;

@@ -134,9 +134,10 @@ test("active extensions are independently publishable workspace packages", async
   assert.deepEqual(codexApi.pi?.skills, ["./skills"]);
   assert.deepEqual(codexApi.piBuild?.assets, ["skills", "README.zh-CN.md"]);
   assert.ok(root.scripts?.test?.includes("tests/codex-api-oauth.test.ts"));
+  assert.equal(root.devDependencies?.typebox, "1.3.27");
   for (const name of ["pi-ai", "pi-coding-agent", "pi-tui"]) {
-    assert.equal(root.devDependencies?.[`@earendil-works/${name}`], "1.5.0");
-    assert.equal(codexApi.peerDependencies?.[`@earendil-works/${name}`], ">=0.84.1");
+    assert.equal(root.devDependencies?.[`@earendil-works/${name}`], "1.11.0");
+    assert.equal(codexApi.peerDependencies?.[`@earendil-works/${name}`], ">=1.11.0");
   }
   assert.deepEqual(codexApi.piBuild?.bundlePackages, [
     "@99percentpeople/pi-shared-settings",
@@ -379,7 +380,7 @@ test("root dist contains complete minified publish staging packages", async () =
   );
   assert.deepEqual(codexStage.pi?.skills, ["./skills"]);
   assert.ok((codexStage.files as string[]).includes("README.zh-CN.md"));
-  assert.equal(codexStage.peerDependencies?.["@earendil-works/pi-coding-agent"], ">=0.84.1");
+  assert.equal(codexStage.peerDependencies?.["@earendil-works/pi-coding-agent"], ">=1.11.0");
   assert.ok(
     (codexStage.files as string[]).includes("skills/gpt-image-prompts/SKILL.md"),
   );

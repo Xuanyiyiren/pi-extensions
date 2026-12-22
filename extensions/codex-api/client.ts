@@ -160,7 +160,7 @@ export class CodexApiClient {
       if (value === null) headers.delete(name);
       else headers.set(name, value);
     }
-    // Authentication is mandatory and always belongs to the selected legacy account.
+    // Authentication is mandatory and always belongs to the selected Codex account.
     headers.set("authorization", `Bearer ${this.accessToken}`);
     headers.set("chatgpt-account-id", this.accountId);
 
@@ -203,15 +203,16 @@ export class CodexApiClient {
 }
 
 export interface CodexApiClientContextOptions {
-  /** Allow a non-subscription active model to use separately stored legacy Codex OAuth. */
+  /** Allow a non-subscription active model to use separately stored Codex OAuth. */
   allowOtherProviders?: boolean;
+  fetch?: CodexFetch;
 }
 
 function codexOAuthUnavailable(message?: string): CodexOAuthError {
   return new CodexOAuthError(
     `Codex subscription OAuth is unavailable${message ? `: ${message}` : ""}. `
-      + "Run /login openai-codex (OpenAI Codex (legacy)), then retry. "
-      + "Search, images, usage, and reset credits require this separate legacy login; "
+      + "Run /login openai-codex (OpenAI Codex), then retry. "
+      + "Search, images, usage, and reset credits require this separate Codex login; "
       + "/login openai supports codex_ask but does not authorize these ChatGPT backend endpoints.",
   );
 }
@@ -228,7 +229,7 @@ function resolveCodexAuthModel(
     );
   }
   // Never resolve an `openai` token here: its resource/audience is the public Responses API.
-  const model = ctx.modelRegistry.getAll().find((candidate) =>
+  const model = ctx.modelRegistry.getModelsOfType("chat", "openai-codex").find((candidate) =>
     candidate.provider === "openai-codex" && ctx.modelRegistry.isUsingOAuth(candidate)
   );
   if (!model) throw codexOAuthUnavailable();
@@ -237,12 +238,8 @@ function resolveCodexAuthModel(
 
 export async function createCodexApiClient(
   ctx: Pick<ExtensionContext, "model" | "modelRegistry">,
-  optionsOrFetch: CodexApiClientContextOptions | CodexFetch = {},
-  fetchImpl?: CodexFetch,
+  options: CodexApiClientContextOptions = {},
 ): Promise<CodexApiClient> {
-  // Keep the former (ctx, fetch) call shape usable for extension consumers.
-  const options = typeof optionsOrFetch === "function" ? {} : optionsOrFetch;
-  const effectiveFetch = typeof optionsOrFetch === "function" ? optionsOrFetch : fetchImpl;
   const model = resolveCodexAuthModel(ctx, options.allowOtherProviders === true);
   if (!ctx.modelRegistry.isUsingOAuth(model)) {
     throw codexOAuthUnavailable("API-key authentication is not supported");
@@ -263,6 +260,6 @@ export async function createCodexApiClient(
     modelId: model.id,
     baseUrl,
     headers: resolved.headers,
-    fetch: effectiveFetch,
+    fetch: options.fetch,
   });
 }

@@ -1,5 +1,6 @@
 import { watch, type FSWatcher } from "node:fs";
 import { basename, dirname, join } from "node:path";
+import type { ProviderResponse } from "@earendil-works/pi-ai";
 import {
   getAgentDir,
   type ExtensionAPI,
@@ -124,7 +125,8 @@ function payloadWindow(value: unknown): CodexRateLimitWindow | undefined {
   const seconds = payloadNumber(property(input, "limit_window_seconds", "limitWindowSeconds"));
   return {
     usedPercent,
-    windowMinutes: seconds !== undefined && seconds > 0 ? Math.ceil(seconds / 60) : undefined,
+    windowMinutes: seconds !== undefined && seconds > 0
+      ? Math.ceil(seconds / 60) : payloadNumber(input.window_minutes),
     resetsAt: payloadNumber(property(input, "reset_at", "resetAt")),
   };
 }
@@ -187,8 +189,8 @@ export function parseCodexRedeemCredits(value: unknown): CodexRedeemCreditsSnaps
   if (Array.isArray(list)) {
     for (const item of list) {
       const credit = object(item);
-      if (!credit) continue;
-      const id = payloadString(property(credit, "id", "id"));
+      if (!credit || credit.is_supported_by_plan === false) continue;
+      const id = payloadString(credit.id);
       if (!id) continue;
       credits.push({
         id,
@@ -234,6 +236,58 @@ export function parseCodexUsagePayload(value: unknown): CodexRateLimitSnapshot[]
   return snapshots;
 }
 
+/** One Codex SSE/WebSocket event updates one metered limit, not the entire account. */
+export function parseCodexRateLimitEvent(data: unknown): CodexRateLimitSnapshot | undefined {
+  const event = object(data);
+  if (event?.type !== "codex.rate_limits") return undefined;
+  const limits = object(event.rate_limits);
+  const primary = payloadWindow(limits?.primary);
+  const secondary = payloadWindow(limits?.secondary);
+  const credits = payloadCredits(event.credits);
+  if (!primary && !secondary && !credits) return undefined;
+  const name = payloadString(event.limit_name);
+  const id = payloadString(event.metered_limit_name) ?? name ?? "codex";
+  return {
+    limitId: id.toLowerCase().replace(/-/g, "_"),
+    limitName: name,
+    primary,
+    secondary,
+    credits,
+    limitReached: payloadBool(limits?.limit_reached),
+  };
+}
+
+function mergeWindow(
+  previous: CodexRateLimitWindow | undefined, update: CodexRateLimitWindow | undefined,
+): CodexRateLimitWindow | undefined {
+  if (!update) return previous;
+  if (!previous || (update.windowMinutes !== undefined && previous.windowMinutes !== undefined
+    && update.windowMinutes !== previous.windowMinutes)) return update;
+  return {
+    usedPercent: update.usedPercent,
+    windowMinutes: update.windowMinutes ?? previous.windowMinutes,
+    resetsAt: update.resetsAt ?? previous.resetsAt,
+  };
+}
+
+function mergeRateLimits(
+  current: CodexRateLimitSnapshot[], updates: CodexRateLimitSnapshot[],
+): CodexRateLimitSnapshot[] {
+  const limits = new Map(current.map((item) => [item.limitId, item]));
+  for (const update of updates) {
+    const previous = limits.get(update.limitId);
+    limits.set(update.limitId, {
+      limitId: update.limitId,
+      limitName: update.limitName ?? previous?.limitName,
+      primary: mergeWindow(previous?.primary, update.primary),
+      secondary: mergeWindow(previous?.secondary, update.secondary),
+      credits: update.credits ?? previous?.credits,
+      limitReached: update.limitReached ?? previous?.limitReached,
+    });
+  }
+  return [...limits.values()];
+}
+
 function normalizedHeaders(headers: Record<string, string>): Record<string, string> {
   return Object.fromEntries(Object.entries(headers).map(([key, value]) => [key.toLowerCase(), value]));
 }
@@ -264,7 +318,7 @@ export function parseCodexRateLimits(input: Record<string, string>): CodexRateLi
   const headers = normalizedHeaders(input);
   const prefixes = new Set<string>();
   for (const name of Object.keys(headers)) {
-    const match = /^x-(.+)-primary-used-percent$/.exec(name);
+    const match = /^x-(.+)-(?:primary|secondary)-used-percent$/.exec(name);
     if (match) prefixes.add(`x-${match[1]}`);
   }
   if (Object.keys(headers).some((name) => name.startsWith("x-codex-"))) prefixes.add("x-codex");
@@ -415,25 +469,29 @@ function formatDateTime(epochMs: number): string {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())} ${offset}`;
 }
 
+function availableResetCredits(snapshot: CodexRedeemCreditsSnapshot, now: number): CodexRedeemCredit[] {
+  if (snapshot.availableCount <= 0) return [];
+  return snapshot.credits
+    .filter((credit) => credit.status === "available" && (credit.expiresAt === undefined || credit.expiresAt > now))
+    .sort((left, right) => (left.expiresAt ?? Infinity) - (right.expiresAt ?? Infinity));
+}
+
 /** Renders redeem lines; returns an empty array when there is nothing to redeem. */
 export function formatCodexRedeemCredits(
   redeemCredits: CodexRedeemCreditsSnapshot | undefined,
   now = Date.now(),
 ): string[] {
-  if (!redeemCredits || redeemCredits.availableCount <= 0) return [];
-  const lines = [`rate limit redeem${redeemCredits.availableCount === 1 ? "" : ` ×${redeemCredits.availableCount}`}`];
-  const available = redeemCredits.credits
-    .filter((credit) => credit.status === undefined || credit.status === "available")
-    // Earliest expiring first, so the most urgent card is visible at the top.
-    .sort((left, right) => (left.expiresAt ?? Number.POSITIVE_INFINITY) - (right.expiresAt ?? Number.POSITIVE_INFINITY));
+  const available = redeemCredits && availableResetCredits(redeemCredits, now);
+  if (!available?.length) return [];
+  const lines = [`rate limit redeem${available.length === 1 ? "" : ` ×${available.length}`}`];
   for (const credit of available) {
     const details: string[] = ["available"];
     if (credit.expiresAt !== undefined) {
-      details.push(credit.expiresAt > now ? `expires ${formatDateTime(credit.expiresAt)}` : "expired");
+      details.push(`expires ${formatDateTime(credit.expiresAt)}`);
     }
     lines.push(`  ${credit.title ?? "reset credit"} (${details.join(", ")})`);
   }
-  return lines.length > 1 ? lines : [];
+  return lines;
 }
 
 export function formatCodexUsage(
@@ -494,6 +552,9 @@ interface UsageController {
 interface AccountUsageFetch {
   revision: number;
   promise: Promise<void>;
+  /** Only fields observed after this WHAM request began take precedence over its response. */
+  liveUpdates: CodexRateLimitSnapshot[];
+  livePlanType?: string;
 }
 
 interface ResolvedActiveClient {
@@ -506,7 +567,7 @@ interface ResolvedActiveClient {
 
 interface PendingRedeem {
   redeemRequestId: string;
-  creditId?: string;
+  creditId: string;
   expiresAt: number;
 }
 
@@ -518,7 +579,13 @@ interface AccountUsageState {
   usageFetch?: AccountUsageFetch;
 }
 
+interface CodexUsageObserver {
+  onResponse(response: ProviderResponse): void;
+  onProviderStreamEvent(data: unknown): void;
+}
+
 export interface CodexUsageHandle {
+  observeRequest(ctx: ExtensionContext): CodexUsageObserver | undefined;
   getSnapshots(): CodexRateLimitSnapshot[];
   refreshStatus(ctx: ExtensionContext): void;
   refreshUsage(ctx: ExtensionContext, force?: boolean): Promise<void>;
@@ -561,6 +628,7 @@ export function registerCodexUsageAndFast(
   let authWatcher: FSWatcher | undefined;
   let authWatchDebounce: ReturnType<typeof setTimeout> | undefined;
   let pollDelay: ReturnType<typeof setTimeout> | undefined;
+  let pollMinutes = 0;
   let countdownInterval: ReturnType<typeof setInterval> | undefined;
 
   // Timers are not the only owners of a context: tool completions and pending
@@ -602,7 +670,7 @@ export function registerCodexUsageAndFast(
 
   const codexOAuthLoginAvailable = (ctx: ExtensionContext): boolean => safeEvaluate(() =>
     (ctx.model?.provider === "openai-codex" && ctx.modelRegistry.isUsingOAuth(ctx.model))
-    || (ctx.modelRegistry.getAll?.() ?? []).some((candidate) =>
+    || ctx.modelRegistry.getModelsOfType("chat", "openai-codex").some((candidate) =>
       candidate.provider === "openai-codex" && ctx.modelRegistry.isUsingOAuth(candidate)
     ), false);
 
@@ -835,15 +903,17 @@ export function registerCodexUsageAndFast(
           || credentialRevision !== resolved.revision || activeAccountId !== resolved.accountId) return;
         const parsed = parseCodexUsagePayload(payload);
         if (parsed.length === 0) throw new Error("Codex usage API returned no usage data");
-        state.snapshots = parsed;
-        state.account = parseCodexAccountInfo(payload);
+        const live = state.usageFetch;
+        state.snapshots = live?.liveUpdates.length ? mergeRateLimits(parsed, live.liveUpdates) : parsed;
         state.lastFetchAt = Date.now();
+        state.account = parseCodexAccountInfo(payload);
+        if (live?.livePlanType) state.account = { ...state.account, planType: live.livePlanType };
       })();
       let nextFetch: AccountUsageFetch;
       const pending = operation.finally(() => {
         if (state.usageFetch === nextFetch) state.usageFetch = undefined;
       });
-      nextFetch = { revision: resolved.revision, promise: pending };
+      nextFetch = { revision: resolved.revision, promise: pending, liveUpdates: [] };
       state.usageFetch = nextFetch;
       usageFetch = nextFetch;
     }
@@ -859,7 +929,7 @@ export function registerCodexUsageAndFast(
     const config = controller.getConfig();
     if (!codexToolsAllowed(ctx, config.allowOtherProviders)) {
       const error = new Error(
-        "An active ChatGPT OAuth model is required to refresh legacy Codex subscription usage. "
+        "An active ChatGPT OAuth model is required to refresh Codex subscription usage. "
           + "Enable Other providers in /99settings to use the logged-in Codex subscription from another model.",
       );
       showErrorStatus(ctx, error);
@@ -881,11 +951,6 @@ export function registerCodexUsageAndFast(
     }
   };
 
-  const refreshInBackground = (ctx: ExtensionContext, force = false) => {
-    // refreshUsage reports the terminal status itself on failure.
-    void refreshUsage(ctx, force).catch(() => {});
-  };
-
   const stopPolling = (): void => {
     if (pollDelay) {
       clearTimeout(pollDelay);
@@ -899,11 +964,13 @@ export function registerCodexUsageAndFast(
    * takes effect without restarting anything.
    */
   const scheduleNextPoll = (): void => {
-    if (pollDelay || !latestContext || sessionClosed) return;
+    if (!latestContext || sessionClosed) return;
     const config = controller.getConfig();
-    if (!config.usageStatus) return;
-    const intervalMinutes = Math.round(config.usagePollInterval);
+    const intervalMinutes = config.usageStatus ? Math.round(config.usagePollInterval) : 0;
+    if (pollDelay && intervalMinutes === pollMinutes) return;
+    stopPolling();
     if (intervalMinutes <= 0) return;
+    pollMinutes = intervalMinutes;
     const timer = setTimeout(() => {
       // Ignore work queued before stopPolling(), including after a new timer
       // has been installed for a replacement session.
@@ -911,7 +978,7 @@ export function registerCodexUsageAndFast(
       pollDelay = undefined;
       try {
         const active = latestContext;
-        if (active) {
+        if (active && controller.getConfig().usagePollInterval === intervalMinutes) {
           // Reconcile auth before polling so logout cannot revive an expired
           // status through a credential-resolution failure.
           const oauthAvailable = !clearIfCodexOAuthUnavailable(active);
@@ -1015,7 +1082,9 @@ export function registerCodexUsageAndFast(
           const activeContext = latestContext;
           if (!activeContext || !isCurrentContext(activeContext, invocationLifecycle)) return;
           void (async () => {
-            await activeContext.modelRegistry.refresh();
+            await activeContext.modelRegistry.refresh({
+              providers: ["openai", "openai-codex"], allowNetwork: false, signal: usageFetchSignal(),
+            });
             if (!isCurrentContext(activeContext, invocationLifecycle)) return;
             await checkCurrentAccount(activeContext);
           })().catch(() => {});
@@ -1033,20 +1102,38 @@ export function registerCodexUsageAndFast(
     }
   };
 
-  const storeHeaderSnapshots = async (
-    ctx: ExtensionContext,
-    snapshots: CodexRateLimitSnapshot[],
-  ): Promise<void> => {
-    const resolved = await resolveActiveClient(ctx, controller.getConfig());
-    if (!isCurrentResolution(ctx, resolved)) return;
-    const state = accountState(resolved.accountId);
-    state.snapshots = snapshots;
-    state.lastFetchAt = Date.now();
-    refreshStatus(ctx);
+  // Capture the account before sending, never resolve a new account for old events.
+  // Pi's session hooks and standalone modelRegistry.complete calls share this path.
+  const observeRequest = (ctx: ExtensionContext): CodexUsageObserver | undefined => {
+    if (sessionClosed || !activeAccountId || !usageEnabled(ctx) || !codexOAuthLoginAvailable(ctx)) return;
+    const state = accountState(activeAccountId);
+    const store = (updates: CodexRateLimitSnapshot[], planType?: string): void => {
+      const active = latestContext;
+      if (!updates.length || !active || state !== currentState() || !usageEnabled(active)
+        || !codexOAuthLoginAvailable(active)) return;
+      state.snapshots = mergeRateLimits(state.snapshots, updates);
+      if (planType) state.account = { ...state.account, planType };
+      const pending = state.usageFetch;
+      if (pending) {
+        pending.liveUpdates = mergeRateLimits(pending.liveUpdates, updates);
+        if (planType) pending.livePlanType = planType;
+      }
+      if (updates.some((item) => item.limitId === "codex" && (item.primary || item.secondary))) {
+        state.lastFetchAt = Date.now();
+      }
+      refreshStatus(active);
+    };
+    return {
+      onResponse: ({ headers }) => store(parseCodexRateLimits(headers)),
+      onProviderStreamEvent(data) {
+        const snapshot = parseCodexRateLimitEvent(data);
+        if (snapshot) store([snapshot], payloadString(object(data)?.plan_type));
+      },
+    };
   };
 
   const codexUsageCommand: Parameters<ExtensionAPI["registerCommand"]>[1] = {
-    description: "Refresh and show legacy Codex subscription usage, plan, and rate limit redeems",
+    description: "Refresh and show Codex subscription usage, plan, and rate limit redeems",
     handler: async (_args, ctx) => {
       if (!adoptContext(ctx)) return;
       const invocationLifecycle = lifecycleRevision;
@@ -1096,7 +1183,7 @@ export function registerCodexUsageAndFast(
       const config = controller.getConfig();
       if (!codexToolsAllowed(ctx, config.allowOtherProviders)) {
         ctx.ui.notify(
-          "An active ChatGPT OAuth model is required to redeem a legacy Codex rate limit reset. "
+          "An active ChatGPT OAuth model is required to redeem a Codex rate limit reset. "
             + "Enable Other providers in /99settings to use the logged-in Codex subscription from another model.",
           "error",
         );
@@ -1122,43 +1209,40 @@ export function registerCodexUsageAndFast(
         const redeemCredits = parseCodexRedeemCredits(payload);
         state.redeemCredits = redeemCredits;
         const now = Date.now();
-        if (!redeemCredits || redeemCredits.availableCount <= 0) {
+        const availableCredits = redeemCredits && availableResetCredits(redeemCredits, now);
+        if (!availableCredits?.length) {
           pendingRedeemByAccount.delete(resolved.accountId);
           ctx.ui.notify("No Codex rate limit reset credits are available to redeem.", "info");
           return;
         }
-        const availableCredits = [...redeemCredits.credits]
-          .filter((item) => item.status === undefined || item.status === "available")
-          // Prefer the card that expires soonest, so near-expiry credits are used first.
-          .sort((left, right) => (left.expiresAt ?? Number.POSITIVE_INFINITY) - (right.expiresAt ?? Number.POSITIVE_INFINITY));
-        const credit = availableCredits[0] ?? redeemCredits.credits[0];
-        const expiryOf = (item: CodexRedeemCredit | undefined): string =>
-          item?.expiresAt !== undefined && item.expiresAt > now
-            ? ` (expires ${formatDateTime(item.expiresAt)})`
-            : "";
-        let selected = credit;
+        // Pi returns the selected string, not the row index. Even two identical
+        // names and expiry times must identify different cards at confirmation.
+        const options = availableCredits.map((item, index) => {
+          const expiry = item.expiresAt === undefined ? "" : ` (expires ${formatDateTime(item.expiresAt)})`;
+          const position = availableCredits.length > 1 ? ` [${index + 1}]` : "";
+          return `${item.title ?? "Full reset"}${expiry}${position}`;
+        });
+        let selectedIndex = 0;
 
         if (ctx.hasUI) {
           // 1) Pick a card when more than one is available.
           if (availableCredits.length > 1) {
-            const options = availableCredits.map((item) => `${item.title ?? "reset credit"}${expiryOf(item)}`);
             const choice = await ctx.ui.select("Select a reset credit to redeem", options, {
               timeout: REDEEM_DIALOG_TIMEOUT_MS,
             });
             if (!isCurrentResolution(ctx, resolved)) return;
-            if (choice === undefined) {
+            selectedIndex = choice === undefined ? -1 : options.indexOf(choice);
+            if (selectedIndex < 0) {
               pendingRedeemByAccount.delete(resolved.accountId);
               ctx.ui.notify("Redeem cancelled — no reset credit was consumed.", "info");
               return;
             }
-            const index = options.indexOf(choice);
-            selected = availableCredits[index] ?? credit;
           }
           // 2) Confirm the selection before redeeming. "No" is listed first so
           // a stray Enter on the default-selected row cancels instead of redeeming.
           const confirmOptions = ["No", "Yes"];
           const choice = await ctx.ui.select(
-            `Redeem ${selected?.title ?? "Full reset"}${expiryOf(selected)}?`,
+            `Redeem ${options[selectedIndex]}?`,
             confirmOptions,
             { timeout: REDEEM_DIALOG_TIMEOUT_MS },
           );
@@ -1185,8 +1269,13 @@ export function registerCodexUsageAndFast(
 
         // Reuse an in-flight redeem_request_id while it is still valid, so a
         // retry after a network failure cannot consume a second credit.
-        const targetId = selected?.id;
+        const { id: targetId, expiresAt } = availableCredits[selectedIndex];
         const confirmedAt = Date.now();
+        if (expiresAt !== undefined && expiresAt <= confirmedAt) {
+          pendingRedeemByAccount.delete(resolved.accountId);
+          ctx.ui.notify("The selected reset credit expired. No request was sent.", "warning");
+          return;
+        }
         const existing = pendingRedeemByAccount.get(resolved.accountId);
         const pending = existing && existing.expiresAt > confirmedAt && existing.creditId === targetId
           ? existing
@@ -1200,7 +1289,7 @@ export function registerCodexUsageAndFast(
         if (!ctx.hasUI && (!existing || existing.expiresAt <= confirmedAt || existing.creditId !== targetId)) {
           // No dialog UI: preview now and require a second run within the window.
           ctx.ui.notify(
-            `${redeemCredits.availableCount} rate limit reset redeem available: ${credit?.title ?? "Full reset"}${expiryOf(credit)}. `
+            `${availableCredits.length} rate limit reset redeem available: ${options[selectedIndex]}. `
               + `Run /codex-redeem again within ${REDEEM_CONFIRM_WINDOW_MS / 1000}s to confirm.`,
             "warning",
           );
@@ -1208,12 +1297,28 @@ export function registerCodexUsageAndFast(
         }
 
         try {
-          await resolved.client.post<unknown>(REDEEM_PATH, {
+          const response = object(await resolved.client.post<unknown>(REDEEM_PATH, {
             redeem_request_id: pending.redeemRequestId,
             credit_id: pending.creditId,
-          }, usageFetchSignal());
+          }, usageFetchSignal()));
           if (!isCurrentResolution(ctx, resolved)) return;
+          // WHAM returns HTTP 200 for all four outcomes. Unknown results may
+          // have consumed the credit, so preserve the request ID for a retry.
+          const code = response?.code;
+          if (code !== "reset" && code !== "nothing_to_reset" && code !== "no_credit" && code !== "already_redeemed") {
+            throw new Error("Unconfirmed redemption result. Check /codex-usage before retrying");
+          }
           pendingRedeemByAccount.delete(resolved.accountId);
+          state.redeemCredits = undefined;
+          if (code !== "reset") {
+            const messages = {
+              nothing_to_reset: "Nothing to reset: no usage window needed a reset.",
+              no_credit: "No reset credit is available for this request.",
+              already_redeemed: "This reset credit was already redeemed. No new reset was applied.",
+            };
+            ctx.ui.notify(messages[code], "warning");
+            return;
+          }
           try {
             await refreshUsage(ctx, true);
           } catch {
@@ -1221,8 +1326,10 @@ export function registerCodexUsageAndFast(
           }
           if (!isCurrentResolution(ctx, resolved)) return;
           const status = formatCodexStatus(currentState()?.snapshots ?? [], config.fastMode);
+          const windows = payloadNumber(response?.windows_reset);
+          const count = windows === undefined ? "" : ` (${windows} window${windows === 1 ? "" : "s"})`;
           ctx.ui.notify(
-            `✓ Rate limit reset redeemed — usage reset.${status ? `\n${status}` : ""}`,
+            `✓ Rate limit reset redeemed — usage reset${count}.${status ? `\n${status}` : ""}`,
             "info",
           );
         } catch (error) {
@@ -1258,28 +1365,27 @@ export function registerCodexUsageAndFast(
 
   if (options.registerCommandsImmediately) registerCodexCommands();
 
+  let providerObserver: CodexUsageObserver | undefined;
   pi.on("before_provider_request", (event, ctx) => {
+    providerObserver = undefined;
     if (!isChatGPTSubscriptionModel(ctx)) return;
     const config = controller.getConfig();
-    if (ctx.model?.provider === "openai-codex" && config.usageStatus) refreshInBackground(ctx);
+    if (ctx.model?.provider === "openai-codex") providerObserver = observeRequest(ctx);
     // Fast/detail work on both subscription transports, never on paid API-key requests.
     return applyCodexProviderPayload(event.payload, config);
   });
 
   pi.on("after_provider_response", (event, ctx) => {
-    if (ctx.model?.provider !== "openai-codex" || !controller.getConfig().usageStatus) return;
-    const parsed = parseCodexRateLimits(event.headers);
-    if (parsed.length > 0) {
-      const invocationLifecycle = lifecycleRevision;
-      void storeHeaderSnapshots(ctx, parsed).catch(() => {
-        if (isCurrentContext(ctx, invocationLifecycle)) refreshInBackground(ctx);
-      });
-      return;
-    }
-    refreshInBackground(ctx);
+    if (ctx.model?.provider === "openai-codex") providerObserver?.onResponse(event);
+  });
+  pi.on("provider_stream_event", (event, ctx) => {
+    if (event.provider !== "openai-codex" || event.api !== "openai-codex-responses"
+      || ctx.model?.provider !== event.provider || ctx.model.id !== event.model) return;
+    providerObserver?.onProviderStreamEvent(event.data);
   });
 
   pi.on("model_select", async (_event, ctx) => {
+    providerObserver = undefined;
     const invocationLifecycle = lifecycleRevision;
     startAccountObserver(ctx);
     await checkCurrentAccount(ctx, true).catch(() => {});
@@ -1296,6 +1402,7 @@ export function registerCodexUsageAndFast(
   });
   pi.on("session_shutdown", (_event, ctx) => {
     sessionClosed = true;
+    providerObserver = undefined;
     lifecycleRevision += 1;
     stopPolling();
     stopCountdown();
@@ -1314,6 +1421,7 @@ export function registerCodexUsageAndFast(
   });
 
   return {
+    observeRequest,
     getSnapshots: () => structuredClone(currentState()?.snapshots ?? []),
     refreshStatus,
     refreshUsage,

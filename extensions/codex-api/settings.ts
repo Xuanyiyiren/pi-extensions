@@ -71,17 +71,17 @@ const CODEX_FEATURES: readonly CodexFeatureDefinition[] = [
   {
     id: "searchEnabled",
     label: "Search",
-    description: "Expose codex_search; search and lookups require a separate legacy openai-codex OAuth login",
+    description: "Expose codex_search; search and lookups require openai-codex OAuth",
   },
   {
     id: "imageEnabled",
     label: "Image",
-    description: "Expose codex_image; generation and editing require a separate legacy openai-codex OAuth login",
+    description: "Expose codex_image; generation and editing require openai-codex OAuth",
   },
   {
     id: "askEnabled",
     label: "Ask Codex",
-    description: "Expose codex_ask for standalone text or vision through openai ChatGPT OAuth or legacy Codex OAuth",
+    description: "Expose codex_ask for standalone text or vision through openai ChatGPT OAuth or openai-codex OAuth",
   },
 ];
 
@@ -143,7 +143,7 @@ export function registerCodexApiSettings(
         {
           id: "usageStatus",
           label: "Usage monitor",
-          description: "Show legacy Codex usage only; requires openai-codex OAuth, not the newer openai ChatGPT login",
+          description: "Show Codex quota from stream events, response headers and usage snapshots; requires openai-codex OAuth",
           currentValue: config.usageStatus ? "On" : "Off",
           values: ["Off", "On"],
         },
@@ -192,7 +192,7 @@ export function registerCodexApiSettings(
         {
           id: "usagePollInterval",
           label: "Usage poll",
-          description: "Periodically refresh the usage status while a session is active (Off disables polling)",
+          description: "Refresh stale Codex quota periodically; Off stops polling, not live updates or manual refreshes",
           currentValue: usagePollLabel(config.usagePollInterval),
           values: ["Off", "1m", "5m", "15m"],
         },

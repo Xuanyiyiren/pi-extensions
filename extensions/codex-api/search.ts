@@ -539,10 +539,10 @@ export function registerCodexSearchTool(
     name: "codex_search",
     label: "Codex Search",
     description:
-      "Search web/images, navigate references, capture PDF pages, and query finance, weather, sports, or time. Requires a separate legacy openai-codex OAuth login; openai ChatGPT sign-in alone is insufficient. Search before opening.",
+      "Search web/images, navigate references, capture PDF pages, and query finance, weather, sports, or time. Requires a separate openai-codex OAuth login; openai ChatGPT sign-in alone is insufficient. Search before opening.",
     promptSnippet: "Search and navigate web sources or query current structured data through Codex",
     promptGuidelines: [
-      "codex_search requires legacy openai-codex OAuth; other active providers need Other providers enabled unless using openai ChatGPT OAuth.",
+      "codex_search requires openai-codex OAuth; other active providers need Other providers enabled unless using openai ChatGPT OAuth.",
       "For web research, search first and open only strong ref_ids; use image_query only for images. With short output, batch at most three queries; a fourth needs medium or long.",
       "Direct URLs are best effort; do not retry blocked URLs. Navigate at most three pages per call; open/click/find may return full documents despite response_length or lineno, so split large batches.",
       "Use finance, weather, sports, and time for structured data, separately from page navigation. Weather: duration=1 for current conditions; after no data, retry once, then search. Crypto: BTC/ETH, not BTC-USD. market does not resolve unsupported exchanges. NHL standings: search nhl.com instead.",
