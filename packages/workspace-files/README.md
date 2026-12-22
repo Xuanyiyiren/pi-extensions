@@ -6,6 +6,8 @@ A consumer requests the active workspace backend. If no extension claims the
 request, the package returns a local Node.js file system constrained to Pi's
 current workspace. Providers such as `@99percentpeople/pi-ssh-remote` can claim
 the request and route the same operations to Unix or Windows workspaces.
+Each provider defines its own path policy. SSH Remote uses the remote working
+directory as a base for relative paths, not as an access boundary.
 
 The interface supports:
 

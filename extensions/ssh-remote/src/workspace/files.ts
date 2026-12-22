@@ -12,46 +12,17 @@ export interface RemoteWorkspaceFileConnection {
   workspace: RemoteWorkspace;
 }
 
-function pathApi(workspace: RemoteWorkspace): typeof posix | typeof win32 {
-  return workspace.platform === "windows" ? win32 : posix;
-}
-
-function isInsideWorkspace(workspace: RemoteWorkspace, nativePath: string): boolean {
-  const api = pathApi(workspace);
-  const root = api.resolve(workspace.cwd);
-  const absolute = api.resolve(nativePath);
-  const relative = api.relative(root, absolute);
-  return relative === "" || (
-    relative !== ".."
-    && !relative.startsWith(`..${api.sep}`)
-    && !api.isAbsolute(relative)
-  );
-}
-
-function assertWorkspacePath(workspace: RemoteWorkspace, path: string): string {
-  const nativePath = pathApi(workspace).resolve(path);
-  if (!isInsideWorkspace(workspace, nativePath)) {
-    throw new Error(`Path must stay inside the remote workspace: ${path}`);
-  }
-  return nativePath;
-}
-
 function createRemoteWorkspaceFiles(
   connection: RemoteWorkspaceFileConnection,
   localCwd: string,
 ): WorkspaceFileSystem {
   const { adapter, workspace } = connection;
-  const api = pathApi(workspace);
-  const toolPath = (path: string): string =>
-    adapter.toToolPath(assertWorkspacePath(workspace, path), workspace);
+  const api = workspace.platform === "windows" ? win32 : posix;
+  const toolPath = (path: string): string => adapter.toToolPath(path, workspace);
 
   return {
-    resolvePath(path) {
-      return assertWorkspacePath(
-        workspace,
-        adapter.mapCwd(path, localCwd, workspace),
-      );
-    },
+    // The remote cwd anchors relative paths; access is governed by the remote account.
+    resolvePath: (path) => api.resolve(adapter.mapCwd(path, localCwd, workspace)),
     extname: (path) => api.extname(path),
     dirname: (path) => api.dirname(path),
     exists: (path, options) =>

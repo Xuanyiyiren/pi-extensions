@@ -5591,13 +5591,16 @@ test("a generic remote shell routes workspace tools, binary files, cwd and cance
     assert.match(first.rshId!, /^[a-f0-9]{64}$/);
     assert.doesNotMatch(JSON.stringify(harness.entries), /test channel\.sh/);
     const files = resolveWorkspaceFiles(harness.pi, local);
-    const path = files.resolvePath("data 'file.bin");
+    const path = files.resolvePath("../shared/data 'file.bin");
+    assert.equal(path, join(remote, "shared", "data 'file.bin"));
     const bytes = Buffer.from([0, 1, 127, 128, 255, 13, 10]);
     assert.equal(await files.exists(path), false);
+    await files.mkdir(files.dirname(path));
     await files.writeFile(path, bytes);
     assert.equal(await files.exists(path), true);
     assert.deepEqual(await collectWorkspaceFile(await files.readFile(path)), bytes);
-    assert.equal(existsSync(join(local, "data 'file.bin")), false);
+    assert.deepEqual(readFileSync(path), bytes);
+    assert.equal(existsSync(join(local, "../shared")), false);
 
     await harness.commands.get("ssh-cd").handler("nested", harness.ctx);
     await harness.commands.get("ssh-cd").handler("missing", harness.ctx);
@@ -7706,11 +7709,13 @@ test("workspace files provider routes Windows binary reads and writes through SS
   await harness.emit("session_start", { reason: "startup" });
 
   const files = resolveWorkspaceFiles(harness.pi, harness.ctx.cwd);
-  const output = files.resolvePath("Desktop\\wallpaper.png");
-  const reference = files.resolvePath("Desktop\\reference.jpg");
-  assert.equal(output, "C:\\Users\\Admin\\Desktop\\wallpaper.png");
+  assert.equal(files.resolvePath("Desktop\\wallpaper.png"), "C:\\Users\\Admin\\Desktop\\wallpaper.png");
+  const output = files.resolvePath("D:\\Exports\\wallpaper.png");
+  const reference = files.resolvePath("..\\..\\assets\\reference.jpg");
+  assert.equal(output, "D:\\Exports\\wallpaper.png");
+  assert.equal(reference, "C:\\assets\\reference.jpg");
   assert.equal(files.extname(reference), ".jpg");
-  assert.equal(files.dirname(output), "C:\\Users\\Admin\\Desktop");
+  assert.equal(files.dirname(output), "D:\\Exports");
   assert.equal(await files.exists(output), false);
   assert.equal(
     (await collectWorkspaceFile(await files.readFile(reference))).toString("utf8"),
@@ -7726,11 +7731,9 @@ test("workspace files provider routes Windows binary reads and writes through SS
   await files.writeFile(output, pngChunks());
   assert.ok(client.calls.some((call) =>
     Buffer.isBuffer(call.options?.input) && call.options.input.equals(png)
+      && decodePowerShellInvocation(call.command).includes(Buffer.from(output).toString("base64"))
   ));
-  assert.throws(
-    () => files.resolvePath("C:\\Windows\\outside.png"),
-    /must stay inside the remote workspace/,
-  );
+  assert.throws(() => files.resolvePath("D:relative.png"), /Drive-relative/);
   await harness.emit("session_shutdown", { reason: "quit" });
 });
 
@@ -7746,9 +7749,14 @@ test("workspace files provider maps Unix paths and reports existing files", asyn
   const files = resolveWorkspaceFiles(harness.pi, harness.ctx.cwd);
   const output = files.resolvePath("output/codex-images/image.png");
   assert.equal(output, "/srv/project/output/codex-images/image.png");
+  assert.equal(files.resolvePath("/local/project/logo.png"), "/srv/project/logo.png");
+  assert.equal(files.resolvePath("~/reference.jpg"), "/home/deploy/reference.jpg");
   assert.equal(await files.exists(output), false);
   client.remoteFileExists = true;
-  assert.equal(await files.exists(output), true);
+  const external = files.resolvePath("/var/tmp/image.png");
+  assert.equal(external, "/var/tmp/image.png");
+  assert.equal(await files.exists(external), true);
+  assert.ok(client.calls.some(({ command }) => command === "test -e '/var/tmp/image.png'"));
   await harness.emit("session_shutdown", { reason: "quit" });
 });
 

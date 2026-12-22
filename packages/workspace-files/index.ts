@@ -22,7 +22,7 @@ export interface WorkspaceFileOptions {
 }
 
 export interface WorkspaceFileSystem {
-  /** Resolve a model-facing path and reject paths outside this workspace. */
+  /** Resolve a model-facing path according to the active provider's path policy. */
   resolvePath(path: string): string;
   /** Return the platform-native extension for a resolved path. */
   extname(path: string): string;

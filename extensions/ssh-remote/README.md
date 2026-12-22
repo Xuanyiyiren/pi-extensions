@@ -864,22 +864,22 @@ menus.
 
 SSH Remote registers its active binary file backend through
 `@99percentpeople/pi-workspace-files`. Consumers follow the same remote adapter
-as Pi's `read` and `write` tools without tool-specific SSH hooks.
+as Pi's `read` and `write` tools without tool-specific SSH hooks. Relative paths
+start at the remote working directory. Absolute paths, `..`, and `~` may point
+outside that directory, subject to the remote account's permissions.
 
 `@99percentpeople/pi-codex-api` uses this provider automatically:
 
-- `output_path` resolves inside the remote workspace and is written there
-  directly;
-- `referenced_paths` are read remotely and sent to the image API;
-- no image is staged locally and no reverse SSH or `scp` step is required;
-- existing files are never overwritten;
-- paths outside the active remote workspace are rejected.
+- `codex_image` reads `referenced_paths` remotely and saves `output_path`
+  directly on the remote host without overwriting an existing file;
+- `codex_ask` reads `image_paths` from the same host;
+- no image is staged locally and no reverse SSH or `scp` step is required.
 
 Example for a Windows SSH workspace:
 
 ```text
-output_path: C:\Users\dev\Desktop\wallpaper.png
-referenced_paths: [C:\Users\dev\Desktop\reference.jpg]
+output_path: D:\Exports\wallpaper.png
+referenced_paths: [..\assets\reference.jpg]
 ```
 
 ### Background tasks
