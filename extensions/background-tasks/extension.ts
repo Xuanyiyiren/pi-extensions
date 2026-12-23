@@ -4,7 +4,7 @@ import {
   normalizeBackgroundTasksConfig,
   saveBackgroundTasksConfig,
 } from "./config.ts";
-import { registerBackgroundTaskCommands } from "./commands.ts";
+import { registerBackgroundTaskCommands, withAttachCompletion } from "./commands.ts";
 import {
   ORDERED_TASK_TOOL_NAMES,
   TASK_SNAPSHOT_CUSTOM_TYPE,
@@ -101,6 +101,7 @@ export default function (
   pi.events.on("bg:register", registerShellProvider);
 
   pi.on("session_start", async (_event, ctx) => {
+    if (ctx.mode === "tui") ctx.ui.addAutocompleteProvider?.(withAttachCompletion);
     wakeups.reset();
     enableSnapshotPersistence();
     setTasksChangedHandler(updateWidget);

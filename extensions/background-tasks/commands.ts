@@ -1,78 +1,112 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { AutocompleteProvider } from "@earendil-works/pi-tui";
 import { attachTask } from "./attachment.ts";
 import {
+  findTaskByReference,
   isTaskControllable,
   sendTaskSignal,
   settleDisconnectedTaskAfterSignal,
   tasks,
   waitForTaskEnd,
 } from "./runtime.ts";
+import type { BgTask } from "./types.ts";
+
+const subcommands = {
+  attach: "Tab for tasks · Live console or read-only final snapshot",
+  kill: "Force-stop a running or disconnected task",
+};
+
+function parseArgs(args: string) {
+  const input = args.trimStart();
+  const [action] = input.split(/\s+/, 1);
+  // Distinguish a bare subcommand from an empty task prefix; keep spaces inside names.
+  return { action, reference: input === action ? undefined : input.slice(action.length).trimStart() };
+}
+
+function taskChoices(action: string) {
+  const retained = Array.from(tasks.values());
+  return action === "kill" ? retained.filter(isTaskControllable) : retained;
+}
+
+function taskLabel(task: BgTask): string {
+  return `${task.id} [${task.mode}] ${task.name} (${task.status})`;
+}
+
+function taskCompletions(action: string, reference = "") {
+  if (reference && findTaskByReference(reference)) return null;
+  const key = reference.toLocaleLowerCase();
+  // Pi replaces the entire argument prefix. Insert an ID even for a name match.
+  const items = taskChoices(action)
+    .filter(task => task.id.startsWith(reference) || task.name.toLocaleLowerCase().startsWith(key))
+    .map(task => ({ value: `${action} ${task.id}`, label: taskLabel(task) }));
+  return items.length ? items : null;
+}
+
+// After accepting a subcommand Pi closes the menu. The next Tab requests files
+// instead of calling getArgumentCompletions. Keep that Tab local to /bg attach.
+export function withAttachCompletion(current: AutocompleteProvider): AutocompleteProvider {
+  return {
+    triggerCharacters: current.triggerCharacters,
+    async getSuggestions(lines, line, col, options) {
+      const input = options.force && line === 0 ? (lines[0] ?? "").slice(0, col).trimStart() : "";
+      if (input.startsWith("/bg ")) {
+        const prefix = input.slice("/bg ".length);
+        const { action, reference } = parseArgs(prefix);
+        if (action === "attach") {
+          const items = taskCompletions(action, reference);
+          return items && { items, prefix };
+        }
+      }
+      return current.getSuggestions(lines, line, col, options);
+    },
+    applyCompletion: current.applyCompletion.bind(current),
+    shouldTriggerFileCompletion: current.shouldTriggerFileCompletion?.bind(current),
+  };
+}
 
 export function registerBackgroundTaskCommands(pi: ExtensionAPI): void {
-  // ── /bg-attach command ─────────────────────────────────────────────
-
-  pi.registerCommand("bg-attach", {
-    description: "Attach to a task (live while running, read-only final snapshot after exit; Ctrl+] to detach)",
-    getArgumentCompletions: (prefix: string) => {
-      const items = Array.from(tasks.values())
-        .map((task) => ({ value: task.id, label: `${task.id} [${task.mode}] ${task.name} (${task.status})` }));
-      return items.filter((item) => item.value.startsWith(prefix));
-    },
-    handler: async (args, ctx) => {
-      let id = args.trim().split(/\s+/, 1)[0];
-      if (!id) {
-        const retained = Array.from(tasks.values());
-        if (retained.length === 0) {
-          ctx.ui.notify("No background tasks.", "info");
-          return;
-        }
-        const choice = await ctx.ui.select(
-          "Attach to which task? (finished snapshots are read-only; Ctrl+] to detach)",
-          retained.map((task) => `${task.id} [${task.mode}] ${task.name} (${task.status})`),
-        );
-        if (!choice) return;
-        id = choice.split(" ", 1)[0];
+  pi.registerCommand("bg", {
+    description: "Attach to a background task or kill it",
+    getArgumentCompletions(prefix) {
+      const { action, reference } = parseArgs(prefix);
+      if (reference === undefined) {
+        const items = Object.entries(subcommands)
+          .filter(([name]) => name.startsWith(action) && name !== action)
+          .map(([label, description]) => ({ value: label === "attach" ? "attach " : label, label, description }));
+        return items.length ? items : null;
       }
-
-      const task = tasks.get(id);
-      if (!task) {
-        ctx.ui.notify(`Task not found: ${id}`, "error");
+      return Object.hasOwn(subcommands, action) ? taskCompletions(action, reference) : null;
+    },
+    async handler(args, ctx) {
+      const { action, reference } = parseArgs(args.trim() || "attach");
+      if (!Object.hasOwn(subcommands, action)) {
+        ctx.ui.notify("Usage: /bg [attach|kill] [task ID or name]", "warning");
         return;
       }
-      await attachTask(task, ctx);
-    },
-  });
 
-  // ── /bg-kill command ───────────────────────────────────────────────
-
-  pi.registerCommand("bg-kill", {
-    description: "Kill a background task by ID",
-    getArgumentCompletions: (prefix: string) => {
-      const items = Array.from(tasks.values())
-        .filter(isTaskControllable)
-        .map(t => ({ value: t.id, label: `${t.id} ${t.name}` }));
-      return items.filter(i => i.value.startsWith(prefix));
-    },
-    handler: async (args, ctx) => {
-      if (!args) {
-        const running = Array.from(tasks.values()).filter(isTaskControllable);
-        if (running.length === 0) {
-          ctx.ui.notify("No running tasks.", "info");
+      let task: BgTask | undefined;
+      if (reference) {
+        task = findTaskByReference(reference);
+      } else {
+        const choices = taskChoices(action);
+        if (!choices.length) {
+          ctx.ui.notify(action === "attach" ? "No background tasks." : "No running tasks.", "info");
           return;
         }
+        const labels = choices.map(taskLabel);
         const choice = await ctx.ui.select(
-          "Kill which task?",
-          running.map(t => `${t.id} ${t.name}`),
+          action === "attach" ? "Attach to which task? (finished snapshots are read-only; Ctrl+] to detach)" : "Kill which task?",
+          labels,
         );
         if (!choice) return;
-        args = choice.split(" ", 1)[0];
+        task = choices[labels.indexOf(choice)];
       }
-
-      const task = tasks.get(args);
-      if (!task) {
-        ctx.ui.notify(`Task not found: ${args}`, "error");
+      if (!task || tasks.get(task.id) !== task) {
+        ctx.ui.notify(reference ? `Task not found: ${reference}` : "Selected task is no longer available.", "error");
         return;
       }
+      if (action === "attach") return attachTask(task, ctx);
+
       await task.transportExitPending?.catch(() => {});
       if (!isTaskControllable(task)) {
         ctx.ui.notify(`Task "${task.name}" is already ${task.status}.`, "warning");

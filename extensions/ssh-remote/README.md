@@ -74,8 +74,8 @@ version. Pi remembers `2.4.0` and updates devbox to `2.4.1`. After
 ![Pi updates VERSION on devbox and returns to the unchanged local project](https://raw.githubusercontent.com/99percentpeople/pi-extensions/master/promo/demo/ssh-remote.gif)
 
 **Remote tasks stay on their host.** With Background Tasks installed, start
-`htop` on `devbox`, open it with `/bg-attach` and detach with `Ctrl+]`.
-After `/ssh exit`, use `/bg-attach` again to return to the same running
+`htop` on `devbox`, open it with `/bg attach` and detach with `Ctrl+]`.
+After `/ssh exit`, use `/bg attach` again to return to the same running
 process from your local workspace.
 
 ![Pi reattaches to the same remote htop process after switching back to local](https://raw.githubusercontent.com/99percentpeople/pi-extensions/master/promo/demo/ssh-remote-htop.gif)
@@ -166,11 +166,11 @@ Background Tasks 2.x likewise rejects older unnamed SSH providers. Update both
 packages together.
 
 While the SSH workspace is active, ask Pi to *"start lazygit in a background
-PTY named remote-git"*, then run `/bg-attach` and select it from the task list
-(or pass the generated task ID):
+PTY named remote-git"*, then run `/bg attach` and select it from the task list
+(or pass its name or generated task ID):
 
 ```text
-/bg-attach <task-id>
+/bg attach remote-git
 ```
 
 Keyboard, mouse, resize, signals, retained terminal state, and cleanup are

@@ -282,7 +282,7 @@ export function registerBackgroundTaskTools(
         ...(wakeAgent ? [taskDetailLine("Wake agent", canWake ? "on completion" : "disabled in settings", "  ")] : []),
         taskDetailLine(
           "Mode",
-          `${mode}${mode === "pty" ? ` (${cols}x${rows}; use /bg-attach ${id} for interactive control)` : ` (use /bg-attach ${id} to replay and follow output)`}`,
+          `${mode}${mode === "pty" ? ` (${cols}x${rows}; use /bg attach ${id} for interactive control)` : ` (use /bg attach ${id} to replay and follow output)`}`,
           "  ",
         ),
       ];

@@ -8,7 +8,7 @@ to run and interact with the same workloads on a remote Unix or Windows host.
 
 Just ask Pi to *"start the dev server in the background"* and keep chatting.
 `bg_*` tools start, wait on, inspect, interact with, and stop tasks;
-`/bg-attach` opens a live terminal (`Ctrl+]` detaches without stopping it).
+`/bg attach` opens a live terminal (`Ctrl+]` detaches without stopping it).
 
 ## Demo
 
@@ -17,9 +17,9 @@ chat, and the status widget tracks it:
 
 ![background-tasks demo](https://raw.githubusercontent.com/99percentpeople/pi-extensions/master/promo/demo/background-tasks.gif)
 
-With SSH Remote, start `htop` on `devbox` and attach with `/bg-attach`.
+With SSH Remote, start `htop` on `devbox` and attach with `/bg attach`.
 Detach with `Ctrl+]`, return to your local workspace with `/ssh exit`, and
-run `/bg-attach` again to pick up the same remote process.
+run `/bg attach` again to pick up the same remote process.
 
 ![background-tasks SSH Remote htop demo](https://raw.githubusercontent.com/99percentpeople/pi-extensions/master/promo/demo/ssh-remote-htop.gif)
 
@@ -109,15 +109,30 @@ tools have narrow responsibilities: `bg_wait` reports completion plus the latest
 pipe log line, `bg_status` reports metadata plus the latest pipe log line,
 `bg_logs` reads full retained output, and `bg_kill` reports termination.
 Every model-facing `id` accepts either the generated task ID or its unique,
-case-insensitive name. Users normally need only these interactive commands:
+case-insensitive name.
 
-```text
-/bg-attach <task-id>
-/bg-kill <task-id>
-```
+### Interactive commands
 
-Omit the task ID to choose from an interactive list. Press `Ctrl+]` to leave
-an attached console without stopping its task.
+Press Enter on `/bg` or `/bg attach` to open the same task list. Type `/bg`
+followed by a space to see subcommands and their descriptions.
+
+To attach without opening the picker, type `/bg a` and press Tab to complete
+`attach`, then Tab again for tasks. You can also press Tab after typing
+`/bg attach` yourself. A single match fills in the ID; for multiple matches,
+use ↑/↓ and Tab. Press Enter to open the console directly.
+
+Both `attach` and `kill` accept an ID or a full, case-insensitive name with
+spaces. Start typing either (for example, `/bg attach rem`) to filter suggestions.
+
+| Command | Action |
+| --- | --- |
+| `/bg` or `/bg attach` | Choose a live console or retained read-only snapshot. |
+| `/bg attach <id or name>` | Open the task directly. Press `Ctrl+]` to detach without stopping it. |
+| `/bg kill` | Choose a running or disconnected task to force-stop. |
+| `/bg kill <id or name>` | Request `SIGKILL` for that exact task without opening the picker. |
+
+The former hyphenated commands are now subcommands of `/bg`. The `bg_*` tools
+are unchanged.
 
 ### Completion notifications and wake-ups
 
@@ -171,11 +186,11 @@ Then ask Pi:
 Start lazygit in a background PTY named remote-git so I can attach to it.
 ```
 
-Run `/bg-attach` and select `remote-git` from the task list, or pass the task
-ID shown by `bg_start`:
+Run `/bg attach` and select `remote-git` from the task list, or use its name
+or the ID shown by `bg_start`:
 
 ```text
-/bg-attach <task-id>
+/bg attach remote-git
 ```
 
 The PTY is created locally around the system OpenSSH client, while SSH allocates
@@ -185,7 +200,7 @@ return to Pi; `lazygit` keeps running remotely and its terminal state continues
 to be retained. You can keep chatting, change the SSH cwd, switch hosts, or
 return to the local workspace—the existing task stays bound to
 `SSH devbox:/srv/project`. The model can continue addressing it by the unique
-name `remote-git`, and `/bg-attach` keeps it in the interactive task list.
+name `remote-git`, and `/bg attach` keeps it in the interactive task list.
 
 Other useful remote PTY prompts include:
 
@@ -249,7 +264,7 @@ size changes as they would in a standalone terminal.
 ## Live attach and final snapshots
 
 Each task owns a virtual console from the moment it starts. Output is processed
-continuously whether attached or not. When `/bg-attach` opens the console, it
+continuously whether attached or not. When `/bg attach` opens the console, it
 first renders the retained terminal buffer and buffers only the small amount of
 output arriving during that replay. The child process is never paused and its
 stdout or stderr is never reconnected to the physical terminal.
@@ -505,7 +520,7 @@ preserve the compact summary-only widget and finished-task output previews.
 The **Allow agent wake-up** switch saves `allowAgentWake` under
 `background-tasks` in `~/.pi/agent/99extensions.json`. It only controls
 [automatic wake-ups](#completion-notifications-and-wake-ups).
-Operational commands such as `/bg-attach` and `/bg-kill` remain separate.
+Use `/bg` to manage individual tasks without changing these settings.
 
 ## License
 

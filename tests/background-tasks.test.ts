@@ -19,7 +19,9 @@ import { stripVTControlCharacters } from "node:util";
 import {
   initTheme,
   createAgentSession,
+  CustomEditor,
   DefaultResourceLoader,
+  getSelectListTheme,
   ModelRuntime,
   SessionManager,
   SettingsManager,
@@ -27,7 +29,10 @@ import {
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
-import { getKeybindings, KeybindingsManager, setKeybindings, TUI_KEYBINDINGS } from "@earendil-works/pi-tui";
+import {
+  CombinedAutocompleteProvider, getKeybindings, KeybindingsManager, setKeybindings, TUI_KEYBINDINGS,
+  type AutocompleteProvider, type TUI,
+} from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { supportsTaskWakeups } from "../extensions/background-tasks/wakeups.ts";
 import type { IPty } from "node-pty";
@@ -670,7 +675,7 @@ test("adapter controls target remote tasks instead of local transport processes"
 });
 
 test("adapter controls survive a lost local transport and can finish a disconnected task", async () => {
-  const { tools, lifecycle, eventBus, children, ctx } = createHarness();
+  const { tools, commands, lifecycle, eventBus, children, ctx } = createHarness();
   const bgStart = tools.get("bg_start");
   const bgStatus = tools.get("bg_status");
   const bgSend = tools.get("bg_send");
@@ -734,6 +739,10 @@ test("adapter controls survive a lost local transport and can finish a disconnec
   );
   assert.equal(disconnected.details.status, "disconnected");
   assert.match(disconnected.content[0].text, /test transport unavailable/);
+  const [candidate] = commands.get("bg").getArgumentCompletions("kill ");
+  assert.equal(candidate.value, `kill ${started.details.id}`);
+  assert.match(candidate.label, /transport-loss \(disconnected\)/);
+  assert.deepEqual(remoteSignals, []);
   await lifecycle.get("before_agent_start")?.({}, ctx);
   const retainedDisconnected = await bgStatus.execute(
     "transport-loss-retained-status",
@@ -1425,9 +1434,7 @@ test("background task tools return latest pipe summaries while keeping full outp
   const bgKill = tools.get("bg_kill");
   assert.ok(bgStart && bgWait && bgStatus && bgLogs && bgSend && bgKill);
   assert.equal(tools.has("bg_stop"), false);
-  assert.ok(commands.has("bg-attach"));
-  assert.ok(commands.has("bg-kill"));
-  assert.equal(commands.has("kill"), false);
+  assert.deepEqual([...commands.keys()].filter(name => name !== "99settings"), ["bg"]);
 
   const registeredTools = [bgStart, bgWait, bgStatus, bgLogs, bgSend, bgKill];
   for (const tool of registeredTools) {
@@ -2424,6 +2431,150 @@ test("background task widget uses serializable lines in RPC mode", async () => {
   await lifecycle.get("session_shutdown")?.({}, rpcCtx);
 });
 
+test("/bg completes subcommands and task IDs or names without attaching or signalling", async t => {
+  const { tools, commands, children, terminalInput, ctx } = createHarness();
+  const provider = new CombinedAutocompleteProvider([{ name: "bg", ...commands.get("bg") }], ctx.cwd);
+  const suggest = (line: string) => provider.getSuggestions([line], 0, line.length, { signal: t.signal });
+  const menu = await suggest("/bg ");
+  assert.ok(menu);
+  assert.deepEqual(menu.items.map(item => item.label), ["attach", "kill"]);
+  assert.ok(menu.items.every(item => item.description));
+  assert.match(menu.items[0].description!, /read-only final snapshot/);
+  assert.equal(await suggest("/bg attach "), null);
+  const start = tools.get("bg_start")!;
+  const live = await start.execute("live", { name: "Build Server", command: "fake server" }, undefined, undefined, ctx);
+  const done = await start.execute("done", { name: "Build Once", command: "fake build" }, undefined, undefined, ctx);
+  children[1].finish(0, null);
+  const id = live.details.id;
+  assert.equal(await suggest("/bg unknown "), null);
+  assert.deepEqual((await suggest("/bg attach "))?.items.map(item => item.value), [`attach ${id}`, `attach ${done.details.id}`]);
+  assert.deepEqual((await suggest("/bg kill "))?.items.map(item => item.value), [`kill ${id}`]);
+  for (const action of ["attach", "kill"]) {
+    const prefix = `/bg ${action.slice(0, 2)}`;
+    const sub = await suggest(prefix);
+    assert.ok(sub);
+    const completed = provider.applyCompletion([prefix], 0, prefix.length, sub.items[0], sub.prefix);
+    assert.deepEqual(completed.lines, [action === "attach" ? "/bg attach " : "/bg kill"]);
+    assert.equal(await suggest(`/bg ${action}`), null, "Enter should open the picker");
+    assert.ok((await suggest(`/bg ${action} ${id.slice(0, 3)}`))?.items.some(item => item.value === `${action} ${id}`));
+    const line = `/bg ${action} buILD s`;
+    const result = await suggest(line);
+    assert.ok(result);
+    assert.deepEqual(result.items.map(item => item.value), [`${action} ${id}`]);
+    assert.match(result.items[0].label, /Build Server \(running\)/);
+    const applied = provider.applyCompletion([line], 0, line.length, result.items[0], result.prefix);
+    assert.deepEqual(applied.lines, [`/bg ${action} ${id}`]);
+    assert.equal(await suggest(applied.lines[0]), null);
+    assert.equal(await suggest(`/bg ${action} BUILD SERVER`), null);
+  }
+  assert.equal(terminalInput.listenerCount("data"), 0);
+  assert.deepEqual(children[0].killSignals, []);
+});
+
+test("/bg attach continues with Tab in Pi's editor without file suggestions or a second picker", async t => {
+  const { tools, commands, lifecycle, children, ctx } = createHarness();
+  const bg = commands.get("bg");
+  const base = new CombinedAutocompleteProvider([{ name: "bg", ...bg }], ctx.cwd);
+  const delegated = t.mock.method(base, "getSuggestions");
+  let provider: AutocompleteProvider = base;
+  ctx.ui.addAutocompleteProvider = wrap => { provider = wrap(provider); };
+  await lifecycle.get("session_start")!({}, { ...ctx, hasUI: true });
+  const editor = new CustomEditor(
+    { terminal: { rows: 24 }, requestRender() {} } as TUI,
+    { borderColor: text => text, selectList: getSelectListTheme() },
+    getKeybindings() as ConstructorParameters<typeof CustomEditor>[2],
+  );
+  editor.setAutocompleteProvider(provider);
+  const submitted: string[] = [];
+  editor.onSubmit = text => { submitted.push(text.trim()); };
+  const press = async (...keys: string[]) => {
+    for (const key of keys) {
+      editor.handleInput(key);
+      await new Promise<void>(resolve => setImmediate(resolve));
+    }
+  };
+  const force = (line: string) => provider.getSuggestions([line], 0, line.length, { force: true, signal: t.signal });
+  assert.equal(await force("/bg attach "), null, "no tasks must not fall back to files");
+  const start = tools.get("bg_start")!;
+  const first = await start.execute("first", { name: "Build Server", command: "fake server" }, undefined, undefined, ctx);
+  await press(..."/bg a", "\t");
+  assert.equal(editor.getText(), "/bg attach ");
+  await press("\t");
+  assert.equal(editor.getText(), `/bg attach ${first.details.id}`, "a single match completes immediately");
+  assert.deepEqual(submitted, []);
+  await press("\r");
+  assert.deepEqual(submitted, [`/bg attach ${first.details.id}`]);
+
+  const second = await start.execute("second", { name: "Build Archive", command: "fake build" }, undefined, undefined, ctx);
+  children[1].finish(0, null);
+  await press(..."/bg attach", "\t");
+  assert.equal(editor.isShowingAutocomplete(), true);
+  const menu = stripVTControlCharacters(editor.render(100).join("\n"));
+  assert.match(menu, /Build Server \(running\)/);
+  assert.match(menu, /Build Archive \(completed\)/);
+  await press("\x1b[B", "\t", "\r");
+  assert.equal(submitted[1], `/bg attach ${second.details.id}`);
+  let opened = 0;
+  await bg.handler(submitted[1].slice(4), {
+    ...ctx,
+    ui: {
+      ...ctx.ui,
+      select: () => assert.fail("a completed task ID must bypass the picker"),
+      custom: createAttachCustom(component => { opened++; component.dispose(); }),
+    },
+  });
+  assert.equal(opened, 1);
+  await press(..."/bg attach ", "\t", "\x1b", "\r", ..."/bg", "\r");
+  assert.deepEqual(submitted.slice(2), ["/bg attach", "/bg"]);
+  assert.equal(await force("/bg attach missing"), null);
+  assert.ok(delegated.mock.calls.every(call => !call.arguments[3].force), "Tab did not request files");
+  const fallback = { prefix: "", items: [{ label: "file", value: "file" }] };
+  delegated.mock.mockImplementation(async () => fallback);
+  for (const text of ["/bg attached ", "/another attach ", "plain text "]) {
+    assert.equal(await force(text), fallback);
+  }
+  assert.deepEqual(children[0].killSignals, []);
+});
+
+test("/bg pickers, exact task names and cancellation keep kill scoped to a controllable task", async () => {
+  const { tools, commands, children, ctx } = createHarness();
+  const run = (args: string) => commands.get("bg").handler(args, ctx);
+  const notices: string[] = [];
+  const menus: string[][] = [];
+  ctx.ui.notify = message => { notices.push(message); };
+  ctx.ui.select = async (_title, options) => { menus.push(options); return undefined; };
+  await run("");
+  await run("kill");
+  assert.deepEqual(notices, ["No background tasks.", "No running tasks."]);
+  const start = tools.get("bg_start")!;
+  const first = await start.execute("first", { name: "Build Server", command: "fake server" }, undefined, undefined, ctx);
+  await start.execute("second", { name: "Worker", command: "fake worker" }, undefined, undefined, ctx);
+  await run("");
+  await run("attach");
+  await run("kill");
+  assert.deepEqual(menus.map(options => options.length), [2, 2, 2]);
+  assert.deepEqual(menus[0], menus[1]);
+  await run("stop");
+  assert.match(notices.at(-1)!, /Usage: \/bg/);
+  for (const args of ["kill Build", `kill ${first.details.id} extra`, `attach ${first.details.id} extra`]) {
+    await run(args);
+    assert.match(notices.at(-1)!, /Task not found/);
+  }
+  assert.deepEqual(children.map(child => child.killSignals), [[], []]);
+  await run("kill   BUILD server  ");
+  assert.deepEqual(children.map(child => child.killSignals), [["SIGKILL"], []]);
+  assert.match(notices.at(-1)!, /Stop requested for "Build Server"/);
+  ctx.ui.select = async (_title, options) => {
+    assert.equal(options.length, 1);
+    assert.match(options[0], /Worker/);
+    children[1].finish(0, null);
+    return options[0];
+  };
+  await run("kill");
+  assert.match(notices.at(-1)!, /already completed/);
+  assert.deepEqual(children[1].killSignals, []);
+});
+
 test("pipe tasks replay retained output before continuing with live output", async () => {
   const { tools, commands, lifecycle, children, terminalInput, terminalOutput, ctx } = createHarness();
   const bgStart = tools.get("bg_start");
@@ -2437,12 +2588,13 @@ test("pipe tasks replay retained output before continuing with live output", asy
     ctx,
   );
   const id = started.details.id as string;
-  assert.match(started.content[0].text, new RegExp(`/bg-attach ${id}`));
+  assert.match(started.content[0].text, new RegExp(`/bg attach ${id}`));
   children[0].stdout.write("BEFORE_ATTACH_STDOUT_A\nBEFORE_ATTACH_STDOUT_B\n");
   children[0].stderr.write("BEFORE_ATTACH_STDERR\n");
 
-  const completions = commands.get("bg-attach").getArgumentCompletions("");
-  assert.ok(completions.some((item: { value: string; label: string }) => item.value === id && item.label.includes("[pipe]")));
+  const bg = commands.get("bg");
+  const completions = bg.getArgumentCompletions("attach ");
+  assert.ok(completions.some((item: { value: string; label: string }) => item.value === `attach ${id}` && item.label.includes("[pipe]")));
 
   await new Promise<void>((resolve) => setImmediate(resolve));
   let childStreamPauseCalls = 0;
@@ -2480,7 +2632,7 @@ test("pipe tasks replay retained output before continuing with live output", asy
   } as unknown as ExtensionContext;
 
   try {
-    await commands.get("bg-attach").handler(id, attachCtx);
+    await bg.handler(`attach ${id}`, attachCtx);
   } finally {
     terminalOutput.writeHandler = originalWriteHandler;
   }
@@ -2516,7 +2668,7 @@ test("pipe tasks replay retained output before continuing with live output", asy
   } as unknown as ExtensionContext;
 
   try {
-    await commands.get("bg-attach").handler(id, reattachCtx);
+    await bg.handler("attach PIPE-ATTACH", reattachCtx);
   } finally {
     terminalOutput.writeHandler = originalWriteHandler;
   }
@@ -2565,13 +2717,13 @@ test("finished tasks expose a read-only attach snapshot until the next turn", as
   ptys[0].finish(0);
   await new Promise<void>((resolve) => setImmediate(resolve));
 
-  const attachCommand = commands.get("bg-attach");
-  assert.match(attachCommand.description, /read-only final snapshot/);
-  const completions = attachCommand.getArgumentCompletions("");
+  const bg = commands.get("bg");
+  const completions = bg.getArgumentCompletions("attach ");
   assert.ok(completions.some((item: { value: string; label: string }) =>
-    item.value === pipeId && item.label.includes("(failed)")));
+    item.value === `attach ${pipeId}` && item.label.includes("(failed)")));
   assert.ok(completions.some((item: { value: string; label: string }) =>
-    item.value === ptyId && item.label.includes("(completed)")));
+    item.value === `attach ${ptyId}` && item.label.includes("(completed)")));
+  assert.equal(bg.getArgumentCompletions("kill "), null);
 
   const cases = [
     { id: pipeId, mode: "Pipe", name: "finished-pipe", expected: /PIPE FINAL SNAPSHOT/ },
@@ -2600,7 +2752,7 @@ test("finished tasks expose a read-only attach snapshot until the next turn", as
     } as unknown as ExtensionContext;
 
     try {
-      await attachCommand.handler(attachCase.id, attachCtx);
+      await bg.handler(`attach ${attachCase.id}`, attachCtx);
     } finally {
       terminalOutput.writeHandler = originalWriteHandler;
     }
@@ -2621,15 +2773,14 @@ test("finished tasks expose a read-only attach snapshot until the next turn", as
   }
 
   await lifecycle.get("before_agent_start")?.({}, ctx);
-  const discardedCompletions = attachCommand.getArgumentCompletions("");
-  assert.ok(!discardedCompletions.some((item: { value: string }) => item.value === pipeId || item.value === ptyId));
+  assert.equal(bg.getArgumentCompletions("attach "), null);
 
   const missingNotifications: string[] = [];
   const missingCtx = {
     ...ctx,
     ui: { ...ctx.ui, notify: (message: string) => missingNotifications.push(message) },
   } as ExtensionContext;
-  await attachCommand.handler(pipeId, missingCtx);
+  await bg.handler(`attach ${pipeId}`, missingCtx);
   assert.deepEqual(missingNotifications, [`Task not found: ${pipeId}`]);
 
   await lifecycle.get("session_shutdown")?.({}, ctx);
@@ -2708,7 +2859,7 @@ test("finished pipe and PTY snapshots replay across reload and stay deleted afte
   );
   assert.match(restoredPtyLogs.content[0].text, /PTY SNAPSHOT BEFORE RELOAD/);
 
-  const attachCommand = commands.get("bg-attach");
+  const bg = commands.get("bg");
   for (const attachCase of [
     { id: pipeId, expected: /PIPE SNAPSHOT BEFORE RELOAD/ },
     { id: ptyId, expected: /PTY SNAPSHOT BEFORE RELOAD/ },
@@ -2733,7 +2884,7 @@ test("finished pipe and PTY snapshots replay across reload and stay deleted afte
       },
     } as unknown as ExtensionContext;
     try {
-      await attachCommand.handler(attachCase.id, attachCtx);
+      await bg.handler(`attach ${attachCase.id}`, attachCtx);
     } finally {
       terminalOutput.writeHandler = previousWriteHandler;
     }
@@ -2835,7 +2986,7 @@ test("attached tasks stay open and show a user-only hint after they exit", async
   );
   const pipeId = pipeStarted.details.id as string;
   const ptyId = ptyStarted.details.id as string;
-  const attachCommand = commands.get("bg-attach");
+  const bg = commands.get("bg");
 
   const cases = [
     {
@@ -2888,7 +3039,7 @@ test("attached tasks stay open and show a user-only hint after they exit", async
     } as unknown as ExtensionContext;
 
     try {
-      await attachCommand.handler(attachCase.id, attachCtx);
+      await bg.handler(`attach ${attachCase.id}`, attachCtx);
     } finally {
       terminalOutput.writeHandler = originalWriteHandler;
     }
@@ -2940,7 +3091,7 @@ test("PTY tasks preserve terminal state and use terminal input semantics", async
   );
   const id = started.details.id as string;
   assert.equal(started.details.mode, "pty");
-  assert.match(started.content[0].text, new RegExp(`/bg-attach ${id}`));
+  assert.match(started.content[0].text, new RegExp(`/bg attach ${id}`));
   assert.equal(ptys[0].cols, 40);
   assert.equal(ptys[0].rows, 8);
 
@@ -3146,7 +3297,7 @@ test("PTY tasks preserve terminal state and use terminal input semantics", async
   } as unknown as ExtensionContext;
 
   try {
-    await commands.get("bg-attach").handler(id, attachCtx);
+    await commands.get("bg").handler(`attach ${id}`, attachCtx);
   } finally {
     terminalOutput.writeHandler = originalWriteHandler;
     terminalOutput.columns = originalColumns;

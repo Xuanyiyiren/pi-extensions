@@ -152,11 +152,15 @@ before work can continue, use foreground `bash` with an appropriate timeout.
 | `bg_send` | Send text, terminal keys, EOF, or an execution-environment signal |
 | `bg_kill` | Terminate a running or disconnected adapter-owned task |
 
-User commands:
+Type `/bg` followed by a space to see subcommands. Press Enter on `/bg` or
+`/bg attach` for the same task list. To stay in the editor, type `/bg a`,
+press Tab to complete `attach`, then Tab again to complete the task ID.
+Press Enter to attach directly.
 
-- `/bg-attach <id>` attaches to a PTY or follows new pipe output. Press
-  `Ctrl+]` to detach.
-- `/bg-kill` selects and terminates a running task.
+- `/bg` or `/bg attach [id or name]` opens a PTY, follows pipe output or shows
+  a retained snapshot. Press `Ctrl+]` to detach.
+- `/bg kill [id or name]` force-stops a running or disconnected task.
+  Omit the target to choose from a list.
 
 Task names can be used anywhere an ID is accepted. Same-task calls emitted in
 one model response execute in source order, while independent task chains run
