@@ -550,7 +550,7 @@ test("Fast/detail hooks cover modern and legacy subscriptions, not API-key or th
   assert.equal(await handlers.get("before_provider_request")?.({ payload }, ctx), undefined);
 });
 
-test("modern-only OAuth keeps legacy commands/status hidden; adding legacy auth enables only its own usage", async (t) => {
+test("modern-only OAuth keeps /codex and status hidden; adding legacy auth enables only its own usage", async (t) => {
   const temporary = await mkdtemp(join(tmpdir(), "pi-codex-auth-status-"));
   const authPath = join(temporary, "auth.json");
   await writeFile(authPath, "{}");
@@ -595,8 +595,7 @@ test("modern-only OAuth keeps legacy commands/status hidden; adding legacy auth 
   ctx.modelRegistry.getModelsOfType = () => [ctx.model, legacy];
   ctx.modelRegistry.isUsingOAuth = () => true;
   await handlers.get("model_select")?.({}, ctx);
-  assert.equal(commands.has("codex-usage"), true);
-  assert.equal(commands.has("codex-redeem"), true);
+  assert.deepEqual([...commands.keys()], ["codex"]);
   assert.ok(statuses.some((value) => value?.includes("Codex 5h 80%")));
   assert.ok(requests.length > 0);
   assert.ok(requests.every((url) => url === "https://chatgpt.com/backend-api/wham/usage"));
@@ -604,8 +603,12 @@ test("modern-only OAuth keeps legacy commands/status hidden; adding legacy auth 
   ctx.modelRegistry.getModelsOfType = () => [ctx.model];
   ctx.modelRegistry.isUsingOAuth = (model: Model<Api>) => model.provider === "openai";
   await handlers.get("model_select")?.({}, ctx);
-  await commands.get("codex-usage").handler("", ctx);
-  assert.match(notices.at(-1) ?? "", /separate Codex login/);
+  const before = requests.length;
+  for (const args of ["", "usage", "redeem"]) {
+    await commands.get("codex").handler(args, ctx);
+    assert.match(notices.at(-1) ?? "", /separate Codex login/);
+  }
+  assert.equal(requests.length, before, "a registered command must recheck OAuth after logout");
   assert.equal(statuses.at(-1), undefined);
 });
 

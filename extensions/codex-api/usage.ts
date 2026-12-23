@@ -500,7 +500,7 @@ export function formatCodexUsage(
   extras: CodexUsageExtras = {},
 ): string {
   if (snapshots.length === 0) {
-    return "No Codex usage data is available. Run /codex-usage with an active Codex subscription model to refresh it.";
+    return "No Codex usage data is available. Run /codex usage with an active Codex subscription model to refresh it.";
   }
   const lines = ["Codex usage"];
   if (extras.account) {
@@ -1046,7 +1046,7 @@ export function registerCodexUsageAndFast(
         return;
       }
       if (!accountObserverActive || !isCurrentResolution(ctx, resolved)) return;
-      registerCodexCommands(ctx);
+      registerCodexCommand(ctx);
       const { accountChanged } = resolved;
       if (
         usageAvailable
@@ -1139,9 +1139,9 @@ export function registerCodexUsageAndFast(
     };
   };
 
-  const codexUsageCommand: Parameters<ExtensionAPI["registerCommand"]>[1] = {
-    description: "Refresh and show Codex subscription usage, plan, and rate limit redeems",
-    handler: async (_args, ctx) => {
+  const usage = {
+    description: "Refresh quota, plan, and reset cards",
+    async run(ctx: ExtensionContext) {
       if (!adoptContext(ctx)) return;
       const invocationLifecycle = lifecycleRevision;
       try {
@@ -1182,9 +1182,9 @@ export function registerCodexUsageAndFast(
     },
   };
 
-  const codexRedeemCommand: Parameters<ExtensionAPI["registerCommand"]>[1] = {
-    description: "Preview and redeem an earned Codex rate limit reset credit (confirmation required)",
-    handler: async (_args, ctx) => {
+  const redeem = {
+    description: "Redeem a reset card after confirmation",
+    async run(ctx: ExtensionContext) {
       if (!adoptContext(ctx)) return;
       const invocationLifecycle = lifecycleRevision;
       const config = controller.getConfig();
@@ -1268,7 +1268,7 @@ export function registerCodexUsageAndFast(
         const confirmed = await resolveActiveClient(ctx, config);
         if (!isCurrentResolution(ctx, resolved)) {
           if (isCurrentContext(ctx, invocationLifecycle)) {
-            ctx.ui.notify("Codex account changed during confirmation. Run /codex-redeem again.", "warning");
+            ctx.ui.notify("Codex account changed during confirmation. Run /codex redeem again.", "warning");
           }
           return;
         }
@@ -1297,7 +1297,7 @@ export function registerCodexUsageAndFast(
           // No dialog UI: preview now and require a second run within the window.
           ctx.ui.notify(
             `${availableCredits.length} rate limit reset redeem available: ${options[selectedIndex]}. `
-              + `Run /codex-redeem again within ${REDEEM_CONFIRM_WINDOW_MS / 1000}s to confirm.`,
+              + `Run /codex redeem again within ${REDEEM_CONFIRM_WINDOW_MS / 1000}s to confirm.`,
             "warning",
           );
           return;
@@ -1313,7 +1313,7 @@ export function registerCodexUsageAndFast(
           // have consumed the credit, so preserve the request ID for a retry.
           const code = response?.code;
           if (code !== "reset" && code !== "nothing_to_reset" && code !== "no_credit" && code !== "already_redeemed") {
-            throw new Error("Unconfirmed redemption result. Check /codex-usage before retrying");
+            throw new Error("Unconfirmed redemption result. Check /codex usage before retrying");
           }
           pendingRedeemByAccount.delete(resolved.accountId);
           state.redeemCredits = undefined;
@@ -1347,7 +1347,7 @@ export function registerCodexUsageAndFast(
           const message = error instanceof Error ? error.message : String(error);
           ctx.ui.notify(
             `Failed to redeem a rate limit reset: ${message}. `
-              + "Run /codex-redeem again to retry with the same request ID.",
+              + "Run /codex redeem again to retry with the same request ID.",
             "error",
           );
         }
@@ -1359,18 +1359,35 @@ export function registerCodexUsageAndFast(
     },
   };
 
-  let commandsRegistered = false;
-  const registerCodexCommands = (ctx?: ExtensionContext): void => {
-    if (commandsRegistered) return;
-    pi.registerCommand("codex-usage", codexUsageCommand);
-    pi.registerCommand("codex-redeem", codexRedeemCommand);
-    commandsRegistered = true;
+  const subcommands = { usage, redeem };
+  let commandRegistered = false;
+  const registerCodexCommand = (ctx?: ExtensionContext): void => {
+    if (commandRegistered) return;
+    pi.registerCommand("codex", {
+      description: "Show Codex usage or redeem a reset card",
+      getArgumentCompletions(prefix) {
+        const input = prefix.trimStart();
+        const items = Object.entries(subcommands)
+          .filter(([name]) => name.startsWith(input) && name !== input)
+          .map(([value, { description }]) => ({ value, label: value, description }));
+        return items.length ? items : null;
+      },
+      async handler(args, ctx) {
+        const name = args.trim() || "usage";
+        if (name !== "usage" && name !== "redeem") {
+          ctx.ui.notify("Usage: /codex [usage|redeem]", "warning");
+          return;
+        }
+        await subcommands[name].run(ctx);
+      },
+    });
+    commandRegistered = true;
 
     // Autocomplete is best-effort; an unavailable UI must not block usage sync.
     safeEvaluate(() => ctx?.ui.addAutocompleteProvider?.((current) => current), undefined);
   };
 
-  if (options.registerCommandsImmediately) registerCodexCommands();
+  if (options.registerCommandsImmediately) registerCodexCommand();
 
   let providerObserver: CodexUsageObserver | undefined;
   pi.on("before_provider_request", (event, ctx) => {

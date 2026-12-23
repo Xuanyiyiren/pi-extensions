@@ -33,9 +33,9 @@ monitoring — **no OpenAI API key required**.
 - **Fast mode** — requests the priority service tier on both subscription text
   transports, subject to model/account support; API-key traffic is not modified.
 - **Usage at a glance** — the status bar shows remaining Codex quota and
-  reset time; `/codex-usage` shows your plan, masked account, limits, credits,
+  reset time; `/codex usage` shows your plan, masked account, limits, credits,
   and earned rate-limit reset cards.
-- **Reset cards** — when you run out of messages, `/codex-redeem` redeems an
+- **Reset cards** — when you run out of messages, `/codex redeem` redeems an
   earned reset card safely: pick a card, confirm, done.
 
 ## Demo
@@ -70,7 +70,7 @@ still depends on your account and workspace.
 An active subscription model can use the tools without **Other providers**.
 To invoke them while a third-party or API-key model is active, enable **Other
 providers** in `/99settings`; this does not remove each tool's OAuth requirement.
-With only `openai` OAuth, `codex_ask` works, quota commands and status stay
+With only `openai` OAuth, `codex_ask` works, `/codex` and the quota status stay
 hidden, and search/image calls explain the missing `openai-codex` login.
 
 ## Ask Codex
@@ -264,14 +264,17 @@ accepts paths outside the remote working directory, such as `../assets/ref.jpg`,
 
 ## Commands
 
-The commands below describe **Codex** usage and reset cards, not the public
-Responses API's quota. They are registered only after Pi confirms an
-`openai-codex` OAuth login. An `openai` OAuth login alone does not show them; login
-and model/auth changes are detected during the session. Pi currently has no
-command-unregister API, so after logging out in the same running session use
-`/reload` (or open another session) to remove commands registered earlier.
+`/codex` manages **Codex** usage and reset cards, not the public Responses API's
+quota. Type `/codex` followed by a space to see both subcommands. Start typing
+`us` or `re` to filter the list, then press Tab to complete. Suggestions are local.
 
-### `/codex-usage`
+Pi registers `/codex` only after confirming an `openai-codex` OAuth login, not
+an `openai` login alone. The extension detects login and model changes during
+the session. After logout, the command rechecks authentication when run. Use
+`/reload` or open a new session to remove it from the list, as Pi has no
+command-unregister API.
+
+### `/codex usage` (or `/codex`)
 
 Shows a fresh snapshot of your subscription in one block:
 
@@ -305,10 +308,10 @@ With monitoring enabled, Pi reads a WHAM snapshot on session start and model
 changes. Normal `openai-codex` replies and delegated Codex calls update quota
 from `codex.rate_limits` events over SSE or WebSocket, supplemented by HTTP
 headers. They do not issue a usage request for every reply. Polling refreshes
-stale data; `/codex-usage` forces a fresh read. The countdown updates locally
+stale data; `/codex usage` forces a fresh read. The countdown updates locally
 each minute. Usage requests time out after 15 seconds.
 
-### `/codex-redeem`
+### `/codex redeem`
 
 Redeems an earned rate-limit reset card when you're out of messages:
 
@@ -339,7 +342,7 @@ Redeem Full reset (expires 2026-08-12) [2]? (30s)
 - Only `reset` confirms a new reset. The notification reports the number of
   windows reset. `nothing_to_reset`, `no_credit` and `already_redeemed` are
   separate outcomes, even on HTTP 200.
-- After a network failure or unknown response, check `/codex-usage` before
+- After a network failure or unknown response, check `/codex usage` before
   retrying. A retry for the same account and card within five minutes reuses
   the request ID.
 
@@ -354,7 +357,7 @@ Configure under **Codex API** in `/99settings`:
 - **Fast mode** requests the priority service tier for normal ChatGPT OAuth
   replies and `codex_ask`, on both supported text transports.
 - **Usage monitor** controls background Codex status updates. Turning it off
-  leaves `/codex-usage` and `/codex-redeem` available when signed into
+  leaves `/codex usage` and `/codex redeem` available when signed into
   `openai-codex`. Replies from `openai` do not update Codex quota.
 - **Answer detail** selects provider default, Low, Medium, or High verbosity for
   normal subscription replies and `codex_ask` unless a call overrides it.

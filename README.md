@@ -251,8 +251,8 @@ Use a ChatGPT Codex subscription from Pi without an API key.
 | `codex_ask` | Delegate a standalone text or vision request, optionally with a strict JSON output schema |
 | `codex_image` | Generate or edit images with AI-selected backgrounds and PNG or short GIF output, without overwriting files |
 | `codex_search` | Search the web, papers or images, filter sources, navigate pages, capture PDFs, and query finance, weather, sports or time |
-| `/codex-usage` | Show quota, plan information, and reset cards |
-| `/codex-redeem` | Confirm and redeem an available reset card |
+| `/codex` or `/codex usage` | Refresh quota, plan information, and reset cards |
+| `/codex redeem` | Confirm and redeem an available reset card |
 
 Codex API **0.7.0 requires Pi 1.11.0 or newer**. `codex_ask` supports both
 `/login openai` → **Sign in with ChatGPT** and `/login openai-codex` → **OpenAI Codex**.
@@ -261,6 +261,7 @@ levels, and asks for an exact model ID if selection is ambiguous. It never falls
 back to API-key billing.
 
 **Search, images, quota, and reset cards require `/login openai-codex`.**
+After login, type `/codex` followed by a space to see subcommands and use Tab to complete one.
 The `openai` token is never sent to those endpoints. Codex quota updates from
 stream events and response headers, with optional polling for stale data.
 Enable **Other providers** to use the tools from a third-party or API-key model.

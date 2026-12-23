@@ -22,7 +22,7 @@ import {
   type Theme,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
-import { Markdown, visibleWidth, type Component, type TUI } from "@earendil-works/pi-tui";
+import { CombinedAutocompleteProvider, Markdown, visibleWidth, type Component, type TUI } from "@earendil-works/pi-tui";
 import xterm from "@xterm/headless";
 import {
   collectWorkspaceFile,
@@ -3023,7 +3023,7 @@ test("Codex status shows the longest window only when that limit is reached, reg
     "Codex daily limit reached 15m");
 });
 
-test("Codex commands stay hidden until OAuth login becomes available", async () => {
+test("/codex stays hidden until OAuth login becomes available", async () => {
   const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => unknown>();
   const commands = new Map<string, unknown>();
   const temporary = await mkdtemp(join(tmpdir(), "pi-codex-command-auth-"));
@@ -3066,13 +3066,11 @@ test("Codex commands stay hidden until OAuth login becomes available", async () 
   globalThis.fetch = async () => new Response(JSON.stringify({ rate_limit: {} }));
   try {
     await handlers.get("session_start")?.({}, ctx);
-    assert.equal(commands.has("codex-usage"), false);
-    assert.equal(commands.has("codex-redeem"), false);
+    assert.equal(commands.size, 0);
 
     loggedIn = true;
     await handlers.get("model_select")?.({}, ctx);
-    assert.equal(commands.has("codex-usage"), true);
-    assert.equal(commands.has("codex-redeem"), true);
+    assert.deepEqual([...commands.keys()], ["codex"]);
     assert.equal(autocompleteRefreshes, 1);
 
     await handlers.get("session_shutdown")?.({}, ctx);
@@ -3082,7 +3080,50 @@ test("Codex commands stay hidden until OAuth login becomes available", async () 
   }
 });
 
-test("Codex usage refreshes directly from the official WHAM endpoint", async () => {
+function codexCommand() {
+  const commands = new Map<string, Parameters<ExtensionAPI["registerCommand"]>[1]>();
+  registerCodexUsageAndFast({
+    registerCommand: (name: string, command: Parameters<ExtensionAPI["registerCommand"]>[1]) => commands.set(name, command),
+    on() {},
+  } as unknown as ExtensionAPI, {
+    getConfig: () => DEFAULT_CODEX_API_CONFIG,
+    updateConfig: () => {},
+  }, { registerCommandsImmediately: true });
+  assert.deepEqual([...commands.keys()], ["codex"]);
+  return commands.get("codex")!;
+}
+
+test("/codex completes subcommands and rejects invalid arguments without contacting Codex", async t => {
+  const network = t.mock.method(globalThis, "fetch", async () => assert.fail("unexpected Codex request"));
+  const command = codexCommand();
+  const ctx = context("/local/workspace") as any;
+  const credentials = t.mock.method(ctx.modelRegistry, "getApiKeyAndHeaders");
+  const notices: string[] = [];
+  ctx.ui = { notify: (message: string) => notices.push(message) };
+  const provider = new CombinedAutocompleteProvider([{ name: "codex", ...command }], ctx.cwd);
+  const suggest = (line: string) => provider.getSuggestions([line], 0, line.length, { signal: t.signal });
+  const menu = await suggest("/codex ");
+  assert.deepEqual(menu?.items.map(item => item.label), ["usage", "redeem"]);
+  assert.ok(menu?.items.every(item => item.description));
+  for (const name of ["usage", "redeem"]) {
+    const line = `/codex ${name.slice(0, 2)}`;
+    const result = await suggest(line);
+    assert.ok(result);
+    assert.deepEqual(result.items.map(item => item.label), [name]);
+    const applied = provider.applyCompletion([line], 0, line.length, result.items[0], result.prefix);
+    assert.deepEqual(applied.lines, [`/codex ${name}`]);
+    assert.equal(await suggest(applied.lines[0]), null, "Enter should submit a complete command");
+  }
+  for (const args of ["unknown", "usage extra", "redeem yes"]) {
+    assert.equal(await suggest(`/codex ${args}`), null);
+    await command.handler(args, ctx);
+    assert.equal(notices.at(-1), "Usage: /codex [usage|redeem]");
+  }
+  assert.equal(credentials.mock.callCount(), 0);
+  assert.equal(network.mock.callCount(), 0);
+});
+
+test("/codex usage refreshes directly from the official WHAM endpoint", async () => {
   const resetAt = Math.floor(Date.now() / 1000) + 7 * 24 * 60 * 60;
   const payload = {
     plan_type: "pro",
@@ -3117,24 +3158,7 @@ test("Codex usage refreshes directly from the official WHAM endpoint", async () 
   assert.equal(parsed[1].limitId, "codex_spark");
   assert.equal(parsed[1].limitName, "gpt-5.6-luna");
 
-  let command: { handler: (args: string, ctx: ExtensionContext) => Promise<void> } | undefined;
-  let redeemCommand: { handler: (args: string, ctx: ExtensionContext) => Promise<void> } | undefined;
-  const commands: string[] = [];
-  const pi = {
-    registerCommand(name: string, definition: any) {
-      commands.push(name);
-      if (name === "codex-usage") command = definition;
-      if (name === "codex-redeem") redeemCommand = definition;
-    },
-    on() {},
-  } as unknown as ExtensionAPI;
-  registerCodexUsageAndFast(pi, {
-    getConfig: () => DEFAULT_CODEX_API_CONFIG,
-    updateConfig: () => {},
-  }, { registerCommandsImmediately: true });
-  assert.ok(command);
-  assert.ok(redeemCommand);
-  assert.deepEqual(commands, ["codex-usage", "codex-redeem"]);
+  const command = codexCommand();
 
   const originalFetch = globalThis.fetch;
   const requests: Array<{ url: string; init?: RequestInit }> = [];
@@ -3154,7 +3178,7 @@ test("Codex usage refreshes directly from the official WHAM endpoint", async () 
     },
   };
   try {
-    await command.handler("", ctx);
+    await command.handler("usage", ctx);
     assert.ok(requests.some((request) => request.url === "https://chatgpt.com/backend-api/wham/usage"
       && request.init?.method === "GET"));
     assert.ok(requests.some((request) => request.url === "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits"
@@ -3252,23 +3276,8 @@ test("Codex redeem credits sort by expiry and skip non-available cards", () => {
   assert.ok(text.indexOf(`expires ${formatLocalDateTime(now + 3 * day)}`) < text.indexOf(`expires ${formatLocalDateTime(now + 12 * day)}`));
 });
 
-test("Codex usage redeem command previews then confirms before consuming", async () => {
-  const handlers = new Map<string, (event: any, ctx: ExtensionContext) => unknown>();
-  const commands = new Map<string, { handler: (args: string, ctx: ExtensionContext) => Promise<void> }>();
-  const pi = {
-    registerCommand(name: string, definition: any) {
-      commands.set(name, definition);
-    },
-    on(name: string, handler: (event: any, ctx: ExtensionContext) => unknown) {
-      handlers.set(name, handler);
-    },
-  } as unknown as ExtensionAPI;
-  registerCodexUsageAndFast(pi, {
-    getConfig: () => DEFAULT_CODEX_API_CONFIG,
-    updateConfig: () => {},
-  }, { registerCommandsImmediately: true });
-  const redeemCommand = commands.get("codex-redeem");
-  assert.ok(redeemCommand);
+test("/codex redeem previews then confirms before consuming", async () => {
+  const command = codexCommand();
 
   const originalFetch = globalThis.fetch;
   const requests: Array<{ url: string; method?: string; body?: unknown }> = [];
@@ -3327,15 +3336,20 @@ test("Codex usage redeem command previews then confirms before consuming", async
   };
   try {
     // First run: preview only, no consume request, and a pending redeem is armed.
-    await redeemCommand.handler("", ctx);
+    await command.handler("redeem", ctx);
     assert.equal(requests.filter((request) => request.url.endsWith("/consume")).length, 0);
     const preview = notifications.at(-1);
     assert.equal(preview?.level, "warning");
     assert.match(preview?.message ?? "", /2 rate limit reset redeem available: Full reset/);
-    assert.match(preview?.message ?? "", /Run \/codex-redeem again within 10s to confirm/);
+    assert.match(preview?.message ?? "", /Run \/codex redeem again within 10s to confirm/);
+
+    // A malformed command must not confirm the pending redemption.
+    const before = requests.length;
+    await command.handler("redeem yes", ctx);
+    assert.equal(requests.length, before);
 
     // Second run within the window: consumes with the same redeem_request_id.
-    await redeemCommand.handler("", ctx);
+    await command.handler("redeem", ctx);
     const consumeRequests = requests.filter((request) => request.url.endsWith("/consume"));
     assert.equal(consumeRequests.length, 1);
     assert.equal(consumeRequests[0].method, "POST");
@@ -3348,29 +3362,17 @@ test("Codex usage redeem command previews then confirms before consuming", async
     assert.match(success?.message ?? "", /✓ Rate limit reset redeemed — usage reset \(2 windows\)/);
 
     // Third run: a fresh preview with a new redeem_request_id.
-    await redeemCommand.handler("", ctx);
+    await command.handler("redeem", ctx);
     const after = notifications.at(-1);
     assert.equal(after?.level, "warning");
-    assert.match(after?.message ?? "", /Run \/codex-redeem again/);
+    assert.match(after?.message ?? "", /Run \/codex redeem again/);
   } finally {
     globalThis.fetch = originalFetch;
   }
 });
 
-test("Codex usage command wraps the notify output in muted styling", async () => {
-  const commands = new Map<string, { handler: (args: string, ctx: ExtensionContext) => Promise<void> }>();
-  const pi = {
-    registerCommand(name: string, definition: any) {
-      commands.set(name, definition);
-    },
-    on() {},
-  } as unknown as ExtensionAPI;
-  registerCodexUsageAndFast(pi, {
-    getConfig: () => DEFAULT_CODEX_API_CONFIG,
-    updateConfig: () => {},
-  }, { registerCommandsImmediately: true });
-  const usageCommand = commands.get("codex-usage");
-  assert.ok(usageCommand);
+test("/codex defaults to usage and wraps the notify output in muted styling", async () => {
+  const command = codexCommand();
 
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async () => new Response(JSON.stringify({
@@ -3397,7 +3399,7 @@ test("Codex usage command wraps the notify output in muted styling", async () =>
     },
   };
   try {
-    await usageCommand.handler("", ctx);
+    await command.handler("", ctx);
     assert.equal(notifications.length, 1);
     assert.equal(notifications[0].level, "info");
     assert.match(notifications[0].message, /^\[muted\]Codex usage\n\naccount · Plus/);
@@ -3407,20 +3409,8 @@ test("Codex usage command wraps the notify output in muted styling", async () =>
   }
 });
 
-test("Codex usage redeem confirms via dialog when UI is available", async () => {
-  const commands = new Map<string, { handler: (args: string, ctx: ExtensionContext) => Promise<void> }>();
-  const pi = {
-    registerCommand(name: string, definition: any) {
-      commands.set(name, definition);
-    },
-    on() {},
-  } as unknown as ExtensionAPI;
-  registerCodexUsageAndFast(pi, {
-    getConfig: () => DEFAULT_CODEX_API_CONFIG,
-    updateConfig: () => {},
-  }, { registerCommandsImmediately: true });
-  const redeemCommand = commands.get("codex-redeem");
-  assert.ok(redeemCommand);
+test("/codex redeem confirms via dialog when UI is available", async () => {
+  const command = codexCommand();
 
   const originalFetch = globalThis.fetch;
   const consumeRequests: Array<{ redeemRequestId?: string; creditId?: string; failed: boolean }> = [];
@@ -3497,7 +3487,7 @@ test("Codex usage redeem confirms via dialog when UI is available", async () => 
   try {
     // Escaping the card list cancels without consuming or confirming.
     selectResult = undefined;
-    await redeemCommand.handler("", ctx);
+    await command.handler("redeem", ctx);
     assert.equal(selects.length, 1);
     assert.equal(consumeRequests.length, 0);
     assert.match(notifications.at(-1)?.message ?? "", /Redeem cancelled — no reset credit was consumed/);
@@ -3511,7 +3501,7 @@ test("Codex usage redeem confirms via dialog when UI is available", async () => 
     // Picking "No" on the confirmation selector cancels without consuming.
     selectResult = "auto-first";
     confirmResult = false;
-    await redeemCommand.handler("", ctx);
+    await command.handler("redeem", ctx);
     assert.equal(selects.length, 3);
     const confirmSelector = selects[2];
     // The card details are in the title, matching the earlier dialog design.
@@ -3526,7 +3516,7 @@ test("Codex usage redeem confirms via dialog when UI is available", async () => 
     // Picking "Yes" redeems the card chosen earlier in a single run.
     selectResult = "auto-last";
     confirmResult = true;
-    await redeemCommand.handler("", ctx);
+    await command.handler("redeem", ctx);
     assert.equal(consumeRequests.length, 1);
     assert.ok(consumeRequests[0].redeemRequestId);
     assert.equal(consumeRequests[0].creditId, "late-credit");
@@ -3536,12 +3526,12 @@ test("Codex usage redeem confirms via dialog when UI is available", async () => 
     // A network failure keeps the redeem_request_id; the retry reuses it for the same card.
     consumeFails = 1;
     selectResult = "auto-first";
-    await redeemCommand.handler("", ctx);
+    await command.handler("redeem", ctx);
     assert.equal(notifications.at(-1)?.level, "error");
-    assert.match(notifications.at(-1)?.message ?? "", /retry with the same request ID/);
+    assert.match(notifications.at(-1)?.message ?? "", /Run \/codex redeem again to retry with the same request ID/);
     assert.equal(consumeRequests.at(-1)?.failed, true);
     const failedRequestId = consumeRequests.at(-1)?.redeemRequestId;
-    await redeemCommand.handler("", ctx);
+    await command.handler("redeem", ctx);
     assert.equal(consumeRequests.at(-1)?.failed, false);
     // The retry reuses the failed attempt's idempotency key.
     assert.equal(consumeRequests.at(-1)?.redeemRequestId, failedRequestId);
@@ -3589,7 +3579,7 @@ test("Codex redeem distinguishes duplicate cards and HTTP 200 outcomes, reusing 
   };
   try {
     await h.handlers.get("session_start")!({}, ctx);
-    const redeem = () => h.commands.get("codex-redeem")!.handler("", ctx as any);
+    const redeem = () => h.commands.get("codex")!.handler("redeem", ctx as any);
     for (const [code, message] of [
       ["nothing_to_reset", /Nothing to reset/],
       ["no_credit", /No reset credit/],
@@ -3608,7 +3598,7 @@ test("Codex redeem distinguishes duplicate cards and HTTP 200 outcomes, reusing 
     for (response of [{ code: "unexpected" }, {}, null]) {
       await redeem();
       assert.equal(notices.at(-1)?.level, "error");
-      assert.match(notices.at(-1)!.text, /Unconfirmed redemption result.*same request ID/);
+      assert.match(notices.at(-1)!.text, /Unconfirmed redemption result.*Check \/codex usage.*same request ID/);
       assert.doesNotMatch(notices.at(-1)!.text, /✓|usage reset/);
     }
     assert.equal(h.state.usageFetches, 1, "non-reset results do not trigger a success refresh");
@@ -3628,20 +3618,8 @@ test("Codex redeem distinguishes duplicate cards and HTTP 200 outcomes, reusing 
   }
 });
 
-test("Codex usage redeem reports when no credits are available", async () => {
-  const commands = new Map<string, { handler: (args: string, ctx: ExtensionContext) => Promise<void> }>();
-  const pi = {
-    registerCommand(name: string, definition: any) {
-      commands.set(name, definition);
-    },
-    on() {},
-  } as unknown as ExtensionAPI;
-  registerCodexUsageAndFast(pi, {
-    getConfig: () => DEFAULT_CODEX_API_CONFIG,
-    updateConfig: () => {},
-  }, { registerCommandsImmediately: true });
-  const redeemCommand = commands.get("codex-redeem");
-  assert.ok(redeemCommand);
+test("/codex redeem reports when no credits are available", async () => {
+  const command = codexCommand();
 
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async () => new Response(JSON.stringify({
@@ -3660,7 +3638,7 @@ test("Codex usage redeem reports when no credits are available", async () => {
     },
   };
   try {
-    await redeemCommand.handler("", ctx);
+    await command.handler("redeem", ctx);
     assert.equal(notifications.at(-1)?.level, "info");
     assert.match(notifications.at(-1)?.message ?? "", /No Codex rate limit reset credits are available to redeem/);
   } finally {
@@ -4969,7 +4947,7 @@ test("Codex redeem does not consume a credit after the account changes during co
     await h.handlers.get("session_start")!({}, old.ctx);
     (old.ctx as any).hasUI = true;
     old.ctx.ui.select = async () => { confirming.resolve(); return choice.promise; };
-    redeem = h.commands.get("codex-redeem")!.handler("", old.ctx as any);
+    redeem = h.commands.get("codex")!.handler("redeem", old.ctx as any);
     await confirming.promise;
     const fresh = h.makeContext();
     fresh.ctx.modelRegistry.getApiKeyAndHeaders = async () => ({ ok: true, apiKey: jwt("acct-b") });
@@ -5003,7 +4981,7 @@ test("Codex redeem rechecks credentials after confirmation even before the auth 
   };
   try {
     await h.handlers.get("session_start")!({}, ctx);
-    await h.commands.get("codex-redeem")!.handler("", ctx as any);
+    await h.commands.get("codex")!.handler("redeem", ctx as any);
     assert.equal(consumed, 0, "an old account confirmation must not survive a credential switch");
   } finally {
     await h.close();
