@@ -193,10 +193,10 @@ these pairs are equivalent.
 
 | Start Pi | Inside Pi |
 | --- | --- |
-| `pi --ssh devbox:/srv/project` | `/ssh devbox:/srv/project` |
-| `pi --ssh paxri/devbox:~/project` | `/ssh paxri/devbox:~/project` |
-| `pi --ssh devbox:~/project --rsh-channel paxri` | `/ssh devbox:~/project --rsh-channel paxri` |
-| `pi --ssh devbox --rsh 'paxri exec --pipe'` | `/ssh devbox --rsh 'paxri exec --pipe'` |
+| `pi --ssh devbox:/srv/project` | `/ssh connect devbox:/srv/project` |
+| `pi --ssh paxri/devbox:~/project` | `/ssh connect paxri/devbox:~/project` |
+| `pi --ssh devbox:~/project --rsh-channel paxri` | `/ssh connect devbox:~/project --rsh-channel paxri` |
+| `pi --ssh devbox --rsh 'paxri exec --pipe'` | `/ssh connect devbox --rsh 'paxri exec --pipe'` |
 
 The last pair uses a one-off launcher and needs no saved channel.
 Add `--rsh-pty 'paxri exec'` to enable background PTYs.
@@ -208,14 +208,17 @@ Session state records the target, channel identity, remote platform, shell, and 
 branch navigation restore that state transactionally, while failures block
 remote tools instead of falling back to Pi's local workspace.
 
+Type `/ssh` followed by a space for subcommands. `/ssh <target>` still works
+as a shortcut. For a host named like a subcommand, use `/ssh connect status`.
+
 | Command | Purpose |
 | --- | --- |
-| `/ssh <target> [options]` | Connect or switch directly. Also available as `/ssh-connect` |
-| `/ssh-cd <path>` | Change the persistent remote cwd without reconnecting |
-| `/ssh` or `/ssh-status` | Check and show the current local or remote environment |
-| `/ssh-reconnect` | Reconnect the active target |
-| `/ssh-exit` | Return explicitly to the local workspace |
-| `/ssh-forget-password [all]` | Remove cached password entries |
+| `/ssh` or `/ssh status` | Check the current local or remote environment |
+| `/ssh connect <target> [options]` | Connect or switch directly |
+| `/ssh cd <path>` | Change the persistent remote cwd without reconnecting |
+| `/ssh reconnect` | Reconnect the active target |
+| `/ssh exit` | Return explicitly to the local workspace |
+| `/ssh forget-password [all]` | Forget cached passwords for this session or all sessions |
 
 Model-facing environment controls are disabled by default. When enabled,
 `ssh_status` lists configured channels and `ssh_connect` accepts targets such

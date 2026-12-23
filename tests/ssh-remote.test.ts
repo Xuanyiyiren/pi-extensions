@@ -22,9 +22,10 @@ import {
   type ExtensionAPI,
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
-import type {
-  AutocompleteProvider,
-  AutocompleteProviderFactory,
+import {
+  CombinedAutocompleteProvider,
+  type AutocompleteProvider,
+  type AutocompleteProviderFactory,
 } from "@earendil-works/pi-tui";
 import {
   selectRemoteAdapter,
@@ -2492,7 +2493,7 @@ test("selectRemoteAdapter aborts on password cancellation instead of repeating i
   const originalRunChecked = client.runChecked.bind(client);
   (client as any).runChecked = async (command: string, options?: SshRunOptions) => {
     if (command.includes("PI_SSH_UNIX_ENV")) {
-      throw new Error("password authentication was cancelled; reconnect with /ssh-reconnect to try again");
+      throw new Error("password authentication was cancelled; reconnect with /ssh reconnect to try again");
     }
     return originalRunChecked(command, options);
   };
@@ -4626,7 +4627,7 @@ test("channel connection failures report one cause without probing other shells"
   assert.equal(attempts, 1);
   assert.deepEqual(harness.notifications.filter((n) => n.level === "error"), [{ message: unknown, level: "error" }]);
   assert.equal(harness.statuses.get("ssh-remote"), "RSH: Disconnected");
-  await harness.commands.get("ssh-status").handler("", harness.ctx);
+  await harness.ssh("status");
   assert.ok(harness.notifications.at(-1)!.message.endsWith("error: " + unknown));
   assert.equal(findSshSessionState(harness.entries), undefined);
 });
@@ -5149,6 +5150,7 @@ function createExtensionHarness(options: HarnessOptions = {}) {
     ctx,
     tools,
     commands,
+    ssh: (args: string) => commands.get("ssh").handler(args, ctx),
     events,
     entries,
     notifications,
@@ -5225,7 +5227,7 @@ test("extension routes @ completion to SSH and restores Pi completion on exit", 
   assert.equal(remote?.items[0]?.value, "@remote.ts");
   assert.equal(localCalls, 0);
 
-  await harness.commands.get("ssh-exit").handler("", harness.ctx);
+  await harness.ssh("exit");
   const local = await provider.getSuggestions(["@loc"], 0, 4, { signal });
   assert.equal(local?.items[0]?.value, "@local.ts");
   assert.equal(localCalls, 1);
@@ -5234,7 +5236,7 @@ test("extension routes @ completion to SSH and restores Pi completion on exit", 
   assert.equal(harness.autocompleteFactories.length, 1, "session changes must not stack wrappers");
 });
 
-test("SSH commands stay available while local sessions keep AI controls disabled", async () => {
+test("/ssh is the only SSH command and stays available with AI controls disabled", async () => {
   const harness = createExtensionHarness();
   createSshRemoteExtension({ platform: "linux" })(harness.pi);
 
@@ -5242,27 +5244,69 @@ test("SSH commands stay available while local sessions keep AI controls disabled
   assert.equal(harness.tools.has("grep"), false);
   assert.equal(harness.tools.has("find"), false);
   assert.equal(harness.tools.has("ls"), false);
-  for (const name of [
-    "ssh",
-    "ssh-connect",
-    "ssh-exit",
-    "ssh-cd",
-    "ssh-status",
-    "ssh-reconnect",
-    "ssh-forget-password",
-  ]) {
-    assert.equal(harness.commands.has(name), true, `${name} should be registered`);
-  }
+  assert.deepEqual([...harness.commands.keys()].filter(name => name.startsWith("ssh")), ["ssh"]);
   await harness.emit("session_start", { reason: "startup" });
   assert.deepEqual(harness.getActiveTools(), ["read", "bash", "edit", "write"]);
   for (const name of ["ssh_connect", "ssh_exit", "ssh_cd", "ssh_status"]) {
     assert.equal(harness.tools.has(name), false);
   }
-  await harness.commands.get("ssh-status").handler("", harness.ctx);
+  await harness.ssh("status");
   assert.match(harness.notifications.at(-1)?.message ?? "", /Workspace: local/);
+  assert.equal(harness.getIdleWaits(), 0);
 });
 
-test("ssh-forget-password scopes deletion to this session unless all is requested", async () => {
+test("/ssh completes subcommands and channel prefixes without contacting a target", async t => {
+  const harness = createExtensionHarness();
+  createSshRemoteExtension({
+    loadConfig: () => ({ ...DEFAULT_SSH_REMOTE_CONFIG, channels: { example: { command: "bridge run" } } }),
+    createClient: () => assert.fail("completion must not connect"),
+  })(harness.pi);
+  const provider = new CombinedAutocompleteProvider([{ name: "ssh", ...harness.commands.get("ssh") }], harness.ctx.cwd);
+  const suggest = (line: string) => provider.getSuggestions([line], 0, line.length, { signal: t.signal });
+  const menu = await suggest("/ssh ");
+  assert.deepEqual(menu?.items.map(item => item.label).sort(), ["cd", "connect", "exit", "forget-password", "reconnect", "status"]);
+  assert.ok(menu?.items.every(item => item.description));
+  assert.deepEqual((await suggest("/ssh c"))?.items.map(item => item.label).sort(), ["cd", "connect"]);
+  assert.equal(await suggest("/ssh exit"), null);
+  assert.equal(await suggest("/ssh forget-password "), null, "don't preselect all sessions");
+  assert.equal((await suggest("/ssh forget-password a"))?.items[0].value, "forget-password all");
+  for (const head of ["/ssh ", "/ssh connect "]) {
+    const line = `${head}exa`;
+    const result = await suggest(line);
+    assert.ok(result);
+    assert.deepEqual(result.items.map(item => item.label), ["example/"]);
+    assert.deepEqual(provider.applyCompletion([line], 0, line.length, result.items[0], result.prefix).lines, [`${head}example/`]);
+    assert.equal(await suggest(`${head}example/`), null);
+  }
+  assert.equal(await suggest("/ssh cd exa"), null);
+  assert.equal(harness.getIdleWaits(), 0);
+  assert.deepEqual(harness.inputCalls, []);
+});
+
+test("/ssh validates reserved subcommands without switching; connect can target a host named exit", async () => {
+  const harness = createExtensionHarness();
+  const clients: FakeSshClient[] = [];
+  createSshRemoteExtension({ createClient: options => {
+    const client = new FakeSshClient(options);
+    clients.push(client);
+    return client;
+  } })(harness.pi);
+  await harness.emit("session_start", { reason: "startup" });
+  await harness.ssh("connect exit");
+  assert.equal(findSshSessionState(harness.entries)?.target, "exit");
+  for (const args of ["connect", "cd", "status extra", "reconnect extra", "exit extra"]) {
+    await harness.ssh(args);
+    assert.match(harness.notifications.at(-1)!.message, /^Usage: \/ssh /);
+  }
+  assert.equal(clients.length, 1);
+  assert.equal(clients[0].disposed, false);
+  assert.equal(harness.getIdleWaits(), 1);
+  await harness.ssh("status:/srv/project");
+  assert.equal(findSshSessionState(harness.entries)?.target, "status");
+  await harness.emit("session_shutdown", { reason: "quit" });
+});
+
+test("/ssh forget-password scopes deletion to this session unless all is requested", async () => {
   const directory = mkdtempSync(join(tmpdir(), "pi-ssh-forget-command-test-"));
   const secretsPath = join(directory, "secrets.json");
   const currentEndpoint = {
@@ -5287,21 +5331,16 @@ test("ssh-forget-password scopes deletion to this session unless all is requeste
         return new FakeSshClient(options);
       },
     })(harness.pi);
-    assert.equal(harness.commands.has("ssh-forget-password"), true);
-    assert.equal(harness.commands.has("ssh-forget-passwords"), false);
     await harness.emit("session_start", { reason: "startup" });
 
-    await harness.commands.get("ssh-forget-password").handler(
-      "unexpected",
-      harness.ctx,
-    );
+    await harness.ssh("forget-password unexpected");
     assert.deepEqual(JSON.parse(readFileSync(secretsPath, "utf8")), initialSecrets);
     assert.match(
       harness.notifications.at(-1)?.message ?? "",
-      /Usage: \/ssh-forget-password \[all\]/,
+      /Usage: \/ssh forget-password \[all\]/,
     );
 
-    await harness.commands.get("ssh-forget-password").handler("", harness.ctx);
+    await harness.ssh("forget-password");
     assert.deepEqual(JSON.parse(readFileSync(secretsPath, "utf8")), {
       "admin@other-host:22": "other-pw",
     });
@@ -5310,7 +5349,7 @@ test("ssh-forget-password scopes deletion to this session unless all is requeste
       /Forgot 1 cached SSH password used by this session/,
     );
 
-    await harness.commands.get("ssh-forget-password").handler("all", harness.ctx);
+    await harness.ssh("forget-password all");
     assert.deepEqual(JSON.parse(readFileSync(secretsPath, "utf8")), {});
     assert.match(
       harness.notifications.at(-1)?.message ?? "",
@@ -5602,9 +5641,9 @@ test("a generic remote shell routes workspace tools, binary files, cwd and cance
     assert.deepEqual(readFileSync(path), bytes);
     assert.equal(existsSync(join(local, "../shared")), false);
 
-    await harness.commands.get("ssh-cd").handler("nested", harness.ctx);
-    await harness.commands.get("ssh-cd").handler("missing", harness.ctx);
-    await harness.commands.get("ssh-reconnect").handler("", harness.ctx);
+    await harness.ssh("cd nested");
+    await harness.ssh("cd missing");
+    await harness.ssh("reconnect");
     const cwd = join(remote, "project dir", "nested");
     assert.equal(findSshSessionState(harness.entries)?.remoteCwd, cwd);
     const userBash = await harness.emit("user_bash", {}) as { operations: any };
@@ -5632,7 +5671,7 @@ test("a generic remote shell routes workspace tools, binary files, cwd and cance
   }
 });
 
-test("startup and /ssh share channel, shell, transport and config handling", async () => {
+test("startup, /ssh connect and /ssh shorthand share channel, shell, transport and config handling", async () => {
   const config = {
     ...DEFAULT_SSH_REMOTE_CONFIG,
     channels: { example: { command: "bridge run --pipe", pty: "bridge run" } },
@@ -5657,12 +5696,9 @@ test("startup and /ssh share channel, shell, transport and config handling", asy
   const cli = await setup({ flag: "example/Demo Phone:~/work area", shellFlag: "zsh" });
   const editor = await setup({});
   const { harness, clients, preferences } = editor;
-  const command = harness.commands.get("ssh");
-  assert.deepEqual(command.getArgumentCompletions("exa"), [{ value: "example/", label: "example/" }]);
-  assert.equal(command.getArgumentCompletions("example/"), null);
-  await command.handler("", harness.ctx);
+  await harness.ssh("");
   assert.match(harness.notifications.at(-1)!.message, /Workspace: local/);
-  await command.handler("'example/Demo Phone:~/work area' --ssh-shell zsh", harness.ctx);
+  await harness.ssh("connect 'example/Demo Phone:~/work area' --ssh-shell zsh");
   const session = findSshSessionState(harness.entries)!;
   assert.equal(session.channel, "example");
   assert.equal(session.remoteShell, "zsh");
@@ -5672,32 +5708,32 @@ test("startup and /ssh share channel, shell, transport and config handling", asy
   assert.equal(clients[0].options.target, "Demo Phone");
   assert.match(harness.getSessionName()!, /example\/Demo Phone/);
   const calls = clients[0].calls.length;
-  await command.handler("", harness.ctx);
+  await harness.ssh("");
   assert.ok(clients[0].calls.length > calls);
   assert.match(harness.notifications.at(-1)!.message, /connection: reachable.*channel: example/s);
-  await command.handler("'Demo Phone:~/work area' --rsh-channel example --ssh-shell zsh", harness.ctx);
+  await harness.ssh("'Demo Phone:~/work area' --rsh-channel example --ssh-shell zsh");
   assert.deepEqual(findSshSessionState(harness.entries), session);
   const named = await setup({ flag: "Demo Phone:~/work area", channel: "example", shellFlag: "zsh" });
   assert.deepEqual(findSshSessionState(named.harness.entries), session);
   const direct = await setup({ flag: "Demo Phone", rsh: "bridge run --pipe", rshPty: "bridge run" });
-  await command.handler("'Demo Phone' --rsh 'bridge run --pipe' --rsh-pty 'bridge run'", harness.ctx);
+  await harness.ssh("'Demo Phone' --rsh 'bridge run --pipe' --rsh-pty 'bridge run'");
   assert.deepEqual(clients.at(-1)!.options.rsh, clients[0].options.rsh);
   assert.deepEqual(clients.at(-1)!.options, direct.clients[0].options);
-  await harness.commands.get("ssh-connect").handler("-e 'bridge run --pipe' devbox", harness.ctx);
+  await harness.ssh("connect -e 'bridge run --pipe' devbox");
   assert.deepEqual(clients.at(-1)!.options.rsh?.command, ["bridge", "run", "--pipe"]);
 
   const normal = await setup({
     flag: "devbox:2201:/srv/project", shellFlag: "zsh", transportFlag: "ssh2", configFlag: "work config",
   });
-  await command.handler("devbox:2201:/srv/project --ssh-config 'work config' --ssh-shell=zsh --ssh-transport ssh2", harness.ctx);
+  await harness.ssh("connect devbox:2201:/srv/project --ssh-config 'work config' --ssh-shell=zsh --ssh-transport ssh2");
   assert.equal(preferences.at(-1), "ssh2");
   assert.deepEqual(clients.at(-1)!.options, normal.clients[0].options);
   assert.deepEqual(findSshSessionState(harness.entries), findSshSessionState(normal.harness.entries));
-  await harness.commands.get("ssh-reconnect").handler("", harness.ctx);
+  await harness.ssh("reconnect");
   assert.equal(preferences.at(-1), "ssh2");
   assert.deepEqual(clients.at(-1)!.options, normal.clients[0].options);
 
-  await cli.harness.commands.get("ssh").handler("devbox", cli.harness.ctx);
+  await cli.harness.ssh("devbox");
   assert.equal(cli.clients.length, 2);
   assert.equal(cli.clients.at(-1)!.options.rsh, undefined);
   assert.equal(findSshSessionState(cli.harness.entries)?.channel, undefined);
@@ -5715,19 +5751,18 @@ test("invalid /ssh switches do not run a client or replace the active workspace"
     },
   })(harness.pi);
   await harness.emit("session_start", { reason: "startup" });
-  const command = harness.commands.get("ssh");
-  await command.handler("missing/devbox", harness.ctx);
+  await harness.ssh("connect missing/devbox");
   assert.match(harness.notifications.at(-1)!.message, /Unknown remote shell channel/);
   assert.match(String(harness.statuses.get("ssh-remote")), /Disconnected/);
   assert.equal(clients.length, 0);
-  await command.handler("example/devbox", harness.ctx);
+  await harness.ssh("example/devbox");
   const entries = [...harness.entries];
   for (const input of [
     "missing/devbox", "example/other --rsh-channel example", "example/other --rsh bridge",
     "other --rsh-pty bridge", "example/other --ssh-config file", "example/other --ssh-transport ssh2",
     "other --ssh-transport bad", "other --ssh-shell bad", "other --rsh",
   ]) {
-    await command.handler(input, harness.ctx);
+    await harness.ssh(input);
     assert.equal(harness.notifications.at(-1)!.level, "error", input);
     assert.equal(clients.length, 1, input);
     assert.equal(clients[0].disposed, false, input);
@@ -5789,10 +5824,10 @@ test("AI ssh_connect uses a single explicit /ssh target for each connection", as
   assert.equal(clients.at(-1)?.options.rsh, undefined);
   assert.equal(findSshSessionState(harness.entries)?.channel, undefined);
   const plain = clients.at(-1)?.options;
-  await harness.commands.get("ssh").handler("devbox:/srv/project", harness.ctx);
+  await harness.ssh("devbox:/srv/project");
   assert.deepEqual(clients.at(-1)?.options, plain);
 
-  await harness.commands.get("ssh").handler("devbox --ssh-config work --ssh-transport ssh2", harness.ctx);
+  await harness.ssh("devbox --ssh-config work --ssh-transport ssh2");
   assert.ok(clients.at(-1)?.options.configFile);
   await connect("paxri/Demo Phone:/srv/project");
   assert.deepEqual(clients.at(-1)?.options, clients[0].options);
@@ -5819,7 +5854,7 @@ test("manual channels restore only from a matching trusted local definition", as
   const harness = setup({ flag: "devbox:/srv/project" });
   await harness.emit("session_start", { reason: "startup" });
   const sshBranch = [...harness.entries];
-  await harness.commands.get("ssh-connect").handler("--rsh-channel example 'Demo Phone:/srv/project'", harness.ctx);
+  await harness.ssh("connect --rsh-channel example 'Demo Phone:/srv/project'");
   const remoteBranch = [...harness.entries];
   assert.deepEqual(clients.at(-1)?.options.rsh?.command, ["bridge", "run", "--pipe"]);
   assert.doesNotMatch(JSON.stringify(remoteBranch), /bridge/);
@@ -5992,13 +6027,13 @@ test("unified --ssh targets carry their port into clients, status, and reconnect
   assert.equal(stored?.target, "deploy@devbox");
   assert.equal(stored?.port, 2201);
 
-  await harness.commands.get("ssh-status").handler("", harness.ctx);
+  await harness.ssh("status");
   assert.match(
     harness.notifications.at(-1)?.message ?? "",
     /target: deploy@devbox.*port: 2201/s,
   );
 
-  await harness.commands.get("ssh-reconnect").handler("", harness.ctx);
+  await harness.ssh("reconnect");
   assert.equal(clients.length, 2);
   assert.equal(clients[1].options.target, "deploy@devbox");
   assert.equal(clients[1].options.port, 2201);
@@ -6091,16 +6126,16 @@ test("SSH commands appear for remote sessions and reconnect the active target", 
   })(harness.pi);
 
   await harness.emit("session_start", { reason: "startup" });
-  await harness.commands.get("ssh-status").handler("", harness.ctx);
+  await harness.ssh("status");
   assert.match(harness.notifications.at(-1)?.message ?? "", /target: devbox/);
 
-  await harness.commands.get("ssh-reconnect").handler("", harness.ctx);
+  await harness.ssh("reconnect");
   assert.equal(clients.length, 2);
   assert.equal(clients[0].disposed, true);
   assert.equal(clients[1].options.target, "devbox");
 });
 
-test("ssh-status live-checks reachability and fails closed after a reboot", async () => {
+test("/ssh status live-checks reachability and fails closed after a reboot", async () => {
   const client = new ReachabilitySshClient({ target: "router" }, false);
   const harness = createExtensionHarness({ flag: "router:/etc" });
   createSshRemoteExtension({
@@ -6110,7 +6145,7 @@ test("ssh-status live-checks reachability and fails closed after a reboot", asyn
 
   await harness.emit("session_start", { reason: "startup" });
   client.reachable = false;
-  await harness.commands.get("ssh-status").handler("", harness.ctx);
+  await harness.ssh("status");
 
   assert.equal(harness.statuses.get("ssh-remote"), "SSH: Disconnected");
   assert.match(
@@ -6195,16 +6230,13 @@ test("local sessions can connect and explicitly exit without resuming the old SS
   })(harness.pi);
   await harness.emit("session_start", { reason: "startup" });
 
-  await harness.commands.get("ssh-connect").handler(
-    "devbox:/srv/project",
-    harness.ctx,
-  );
+  await harness.ssh("connect devbox:/srv/project");
   assert.equal(harness.getIdleWaits(), 1);
   assert.equal(clients.length, 1);
   assert.equal(findSshSessionState(harness.entries)?.target, "devbox");
   assert.equal(harness.statuses.get("ssh-remote"), "SSH: Connected");
 
-  await harness.commands.get("ssh-exit").handler("", harness.ctx);
+  await harness.ssh("exit");
   assert.equal(harness.getIdleWaits(), 2);
   assert.equal(clients[0].disposed, true);
   assert.deepEqual(clients[0].disposeOptions, [{
@@ -6467,7 +6499,7 @@ test("AI control setting exposes sequential SSH environment tools without built-
   ));
 });
 
-test("ssh-connect switches active hosts directly and preserves the old host on failure", async () => {
+test("/ssh connect switches active hosts directly and preserves the old host on failure", async () => {
   const clients: FakeSshClient[] = [];
   const harness = createExtensionHarness({ flag: "host-a:/srv/a" });
   createSshRemoteExtension({
@@ -6518,10 +6550,7 @@ test("ssh-connect switches active hosts directly and preserves the old host on f
   assert.equal(findSshSessionState(harness.entries)?.target, "host-b");
   assert.equal(findSshSessionState(harness.entries)?.remoteCwd, "/srv/b");
 
-  await harness.commands.get("ssh-connect").handler(
-    "host-c:/srv/c",
-    harness.ctx,
-  );
+  await harness.ssh("connect host-c:/srv/c");
   assert.equal(clients.length, 3);
   assert.equal(clients[1].disposed, true);
   assert.deepEqual(clients[1].disposeOptions, [{
@@ -6641,10 +6670,7 @@ test("AI password auth setting fails immediately while manual password prompts r
   assert.equal(findSshEnvironmentState(harness.entries)?.mode, "local");
   assert.equal(harness.statuses.has("ssh-remote"), false);
 
-  await harness.commands.get("ssh-connect").handler(
-    "deploy@devbox:/srv/project",
-    harness.ctx,
-  );
+  await harness.ssh("connect deploy@devbox:/srv/project");
   assert.equal(harness.inputCalls.length, 1);
   assert.equal(harness.inputCalls[0].options, undefined);
   assert.equal(harness.statuses.get("ssh-remote"), "SSH: Connected");
@@ -6743,7 +6769,7 @@ test("AI ssh_connect times password input out and automatically restores local",
   assert.match(status.content[0].text, /Workspace: local/i);
 });
 
-test("manual ssh-connect password prompts have no timeout and stay disconnected on failure", async () => {
+test("manual /ssh connect password prompts have no timeout and stay disconnected on failure", async () => {
   const endpoint = {
     hostLabel: "deploy@password-host:22",
     username: "deploy",
@@ -6778,10 +6804,7 @@ test("manual ssh-connect password prompts have no timeout and stay disconnected 
   })(harness.pi);
   await harness.emit("session_start", { reason: "startup" });
 
-  await harness.commands.get("ssh-connect").handler(
-    "deploy@password-host:/srv/project",
-    harness.ctx,
-  );
+  await harness.ssh("connect deploy@password-host:/srv/project");
 
   assert.equal(harness.inputCalls.length, 1);
   assert.equal(harness.inputCalls[0].options, undefined);
@@ -6799,7 +6822,7 @@ test("manual ssh-connect password prompts have no timeout and stay disconnected 
 
 for (const remotePlatform of ["unix", "windows"] as const) {
   for (const localPlatform of ["linux", "win32"] as const) {
-    test(`remote bash maps the ${localPlatform} session cwd to ${remotePlatform} before and after ssh-cd`, async () => {
+    test(`remote bash maps the ${localPlatform} session cwd to ${remotePlatform} before and after /ssh cd`, async () => {
       const localCwd = localPlatform === "win32" ? "C:\\local\\workspace" : "/local/workspace";
       const remoteCwd = remotePlatform === "windows" ? "D:\\project" : "/srv/project";
       const nextCwd = remotePlatform === "windows" ? "D:\\project\\src" : "/srv/project/src";
@@ -6846,7 +6869,7 @@ for (const remotePlatform of ["unix", "windows"] as const) {
         );
         const first = await execute();
         assert.equal(first.content[0].text, `${remoteCwd}\n`);
-        await harness.commands.get("ssh-cd").handler("src", harness.ctx);
+        await harness.ssh("cd src");
         const second = await execute();
         assert.equal(second.content[0].text, `${nextCwd}\n`);
         assert.deepEqual(shellCalls, [
@@ -6865,7 +6888,7 @@ for (const remotePlatform of ["unix", "windows"] as const) {
   }
 }
 
-test("ssh-cd updates the virtual remote cwd and persists it without reconnecting", async () => {
+test("ssh_cd updates the virtual remote cwd and persists it without reconnecting", async () => {
   const clients: FakeSshClient[] = [];
   const harness = createExtensionHarness({ flag: "devbox:/srv/project" });
   createSshRemoteExtension({
@@ -6952,7 +6975,7 @@ test("ssh-cd updates the virtual remote cwd and persists it without reconnecting
   await harness.emit("session_shutdown", { reason: "quit" });
 });
 
-test("ssh-cd treats absolute paths as remote and preserves cwd on failure", async () => {
+test("ssh_cd treats absolute paths as remote and preserves cwd on failure", async () => {
   const clients: FakeSshClient[] = [];
   const inspectedCwds: string[] = [];
   const harness = createExtensionHarness({
@@ -7056,7 +7079,7 @@ test("ssh-cd treats absolute paths as remote and preserves cwd on failure", asyn
   ));
 });
 
-test("ssh-cd keeps Windows remote absolute paths independent of the local cwd", async () => {
+test("ssh_cd and /ssh cd keep Windows remote absolute paths independent of the local cwd", async () => {
   const inspectedCwds: string[] = [];
   const harness = createExtensionHarness({
     flag: "winbox:C:\\Temp",
@@ -7117,9 +7140,11 @@ test("ssh-cd keeps Windows remote absolute paths independent of the local cwd", 
     findSshSessionState(harness.entries)?.remoteCwd,
     "D:\\Remote\\Example",
   );
+  await harness.ssh("cd   D:\\Remote\\Project  A");
   assert.deepEqual(inspectedCwds, [
     "D:\\Remote\\Example\\Desktop",
     "D:\\Remote\\Example",
+    "D:\\Remote\\Project  A",
   ]);
 });
 
@@ -7201,7 +7226,7 @@ test("optional search tools fail closed when SSH is unavailable", async () => {
 
 test("startup connection failure leaves the session alive for reconnect", async () => {
   // A failed connection during session_start keeps the session running in a
-  // failed state so /ssh-reconnect and /ssh-status stay available.
+  // failed state so /ssh reconnect and /ssh status stay available.
   const clients: FakeSshClient[] = [];
   let failNextProbe = false;
   const harness = createExtensionHarness({ flag: "devbox:/srv/project" });
@@ -7231,7 +7256,7 @@ test("startup connection failure leaves the session alive for reconnect", async 
 
   // A failed reconnect keeps the established connection active.
   failNextProbe = true;
-  await harness.commands.get("ssh-reconnect").handler("", harness.ctx);
+  await harness.ssh("reconnect");
   assert.equal(harness.getShutdowns(), 0);
   assert.equal(clients.length, 2);
   assert.equal(clients[0].disposed, false);
@@ -7243,7 +7268,7 @@ test("startup connection failure leaves the session alive for reconnect", async 
 
   // Recovery works once the remote is reachable again.
   failNextProbe = false;
-  await harness.commands.get("ssh-reconnect").handler("", harness.ctx);
+  await harness.ssh("reconnect");
   assert.equal(harness.getShutdowns(), 0);
   assert.equal(clients.length, 3);
   assert.equal(clients[0].disposed, true);
@@ -7337,22 +7362,19 @@ test("background provider registry follows SSH transitions without last-writer r
   assert.equal(resolve()?.file, "ssh");
   assert.ok(resolve()?.args.includes("host-a"));
 
-  await harness.commands.get("ssh-connect").handler("host-b:/srv/b", harness.ctx);
+  await harness.ssh("connect host-b:/srv/b");
   assert.ok(resolve()?.args.includes("host-b"));
   assert.match(resolve()?.args.at(-1) ?? "", /\/srv\/b/);
   assert.equal(resolve()?.taskEnvironment, "SSH host-b:/srv/b");
 
-  await harness.commands.get("ssh-connect").handler(
-    "broken-host:/srv/broken",
-    harness.ctx,
-  );
+  await harness.ssh("connect broken-host:/srv/broken");
   assert.ok(resolve()?.args.includes("host-b"), "a failed switch must keep the old backend");
   assert.ok(!resolve()?.args.includes("broken-host"));
 
-  await harness.commands.get("ssh-exit").handler("", harness.ctx);
+  await harness.ssh("exit");
   assert.equal(resolve()?.file, "pwsh.exe");
 
-  await harness.commands.get("ssh-connect").handler("host-c:/srv/c", harness.ctx);
+  await harness.ssh("connect host-c:/srv/c");
   assert.equal(resolve()?.file, "ssh");
   assert.ok(resolve()?.args.includes("host-c"));
   assert.match(resolve()?.args.at(-1) ?? "", /\/srv\/c/);
@@ -7526,10 +7548,7 @@ test("extension persists, routes, prompts, and restores an SSH workspace", async
   const harness = createExtensionHarness({ flag: "devbox:/srv/project" });
   extension(harness.pi);
 
-  assert.equal(harness.commands.has("ssh-connect"), true);
-  assert.equal(harness.commands.has("ssh-exit"), true);
-  assert.equal(harness.commands.has("ssh-status"), true);
-  assert.equal(harness.commands.has("ssh-reconnect"), true);
+  assert.equal(harness.commands.has("ssh"), true);
   await harness.emit("session_start", { reason: "startup" });
   assert.equal(clients.length, 1);
   const saved = findSshSessionState(harness.entries);

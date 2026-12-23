@@ -74,7 +74,7 @@ Alternatively, after building the target bridge, load both extensions from the s
 pi -e ./extensions/computer-use/index.ts -e ./extensions/ssh-remote/index.ts
 ```
 
-Connect with `/ssh` and check `/computer status` again. **Windows requires the
+Connect with `/ssh connect <target>` and check `/computer status` again. **Windows requires the
 same unlocked interactive session.** A working SSH shell in Session 0 cannot
 control the signed-in desktop.
 
@@ -1413,8 +1413,8 @@ not the Windows desktop: e.g. a Linux SSH client can reuse a Windows worker.
 
 Use the matching SSH Remote source in this repository. It implements
 `@99percentpeople/pi-ssh-remote/exec-v1`. Older file-only integrations are
-rejected to prevent accidental local input. Connect with `/ssh devbox:~/project`
-or a configured channel such as `/ssh paxri/devbox:~/project`. Startup, restore
+rejected to prevent accidental local input. Connect with `/ssh connect devbox:~/project`
+or a configured channel such as `/ssh connect paxri/devbox:~/project`. Startup, restore
 and successful connections trigger a non-blocking desktop check if the verified
 bridge is already cached remotely. The check is silent on headless hosts.
 It checks keyboard, focus, mouse and capture capabilities without reading the

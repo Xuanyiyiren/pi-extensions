@@ -298,7 +298,7 @@ export class Ssh2Client implements SshRemoteClient {
     for (let attempt = 0; ; attempt++) {
       if (this.passwordPromptCancelled) {
         throw new Ssh2ConnectionError(
-          "password authentication was cancelled; reconnect with /ssh-reconnect to try again",
+          "password authentication was cancelled; reconnect with /ssh reconnect to try again",
         );
       }
       try {

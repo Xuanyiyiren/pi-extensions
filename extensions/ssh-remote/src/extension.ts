@@ -12,11 +12,10 @@ import {
   type BashOperations,
   type EditToolDetails,
   type ExtensionAPI,
-  type ExtensionCommandContext,
   type ExtensionContext,
   type Theme,
 } from "@earendil-works/pi-coding-agent";
-import { Box, Container, Spacer, Text } from "@earendil-works/pi-tui";
+import { Box, Container, Spacer, Text, type AutocompleteItem } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import {
@@ -88,6 +87,14 @@ import {
 import { SshPasswordResolver } from "./transport/password-resolver.ts";
 
 const STATUS_KEY = "ssh-remote";
+const SSH_SUBCOMMANDS = {
+  status: "Check the current workspace and connection",
+  connect: "Connect or switch to <target> [options]",
+  cd: "Change the remote working directory",
+  reconnect: "Reconnect to the current target",
+  exit: "Return to the local workspace",
+  "forget-password": "Clear cached passwords for this session [all]",
+};
 const CONNECT_TIMEOUT_SECONDS = 10;
 const HEALTH_CHECK_TIMEOUT_SECONDS = 5;
 const BACKGROUND_TASK_CONTROL_PROTOCOL_VERSION = 2;
@@ -596,7 +603,7 @@ export function createSshRemoteExtension(
           syncAiControlTools();
           if (previous.transport !== config.transport) {
             ctx.ui.notify(
-              "SSH transport saved; use /ssh-reconnect to apply it to an active workspace",
+              "SSH transport saved; use /ssh reconnect to apply it to an active workspace",
               "info",
             );
           } else if (previous.aiControlTools !== config.aiControlTools) {
@@ -1224,7 +1231,7 @@ export function createSshRemoteExtension(
         if (runtime.kind === "connecting") {
           throw new Error(`SSH is still connecting to ${runtime.intent.target}`);
         }
-        throw new Error("The current workspace is local; use /ssh <target> first");
+        throw new Error("The current workspace is local; use /ssh connect <target> first");
       }
       const active = runtime;
       // ssh_cd receives an explicitly remote path. Do not use mapCwd here:
@@ -1744,136 +1751,96 @@ export function createSshRemoteExtension(
       emitBackgroundBackend(ctx);
     };
 
-    const showStatus = async (ctx: ExtensionContext): Promise<void> => {
-      await refreshConnectionStatus(ctx);
-      ctx.ui.notify(formatStatus(ctx), runtime.kind === "failed" ? "error" : "info");
-    };
-
-    const connectCommand = {
-      description: "Show live status or connect with /ssh [channel/][user@]host[:port][:path] [options]",
-      getArgumentCompletions(prefix: string) {
-        const items = channelNames
-          .filter((name) => name.startsWith(prefix))
-          .map((name) => ({ value: `${name}/`, label: `${name}/` }));
+    pi.registerCommand("ssh", {
+      description: "Manage SSH workspaces or connect with /ssh [channel/][user@]host[:port][:path] [options]",
+      getArgumentCompletions(prefix) {
+        const input = prefix.trimStart();
+        const items: AutocompleteItem[] = Object.entries(SSH_SUBCOMMANDS)
+          .filter(([name]) => name.startsWith(input))
+          .map(([label, description]) => ({
+            label, description, value: label === "connect" || label === "cd" ? `${label} ` : label,
+          }))
+          .filter(item => item.value !== input);
+        // Never make clearing every session's passwords the default selection.
+        if (/^forget-password\s+al?$/.test(input)) {
+          return [{ label: "all", value: "forget-password all", description: "Clear cached passwords for all sessions" }];
+        }
+        if (input && !Object.hasOwn(SSH_SUBCOMMANDS, input)) {
+          // Pi replaces the full argument prefix. Preserve an explicit connect.
+          const head = input.match(/^connect\s+/)?.[0] ?? "";
+          const target = input.slice(head.length);
+          for (const name of channelNames) {
+            if (name.startsWith(target)) items.push({ value: `${head}${name}/`, label: `${name}/` });
+          }
+        }
         return items.length ? items : null;
       },
-      async handler(args: string, ctx: ExtensionCommandContext) {
-        if (!args.trim()) return showStatus(ctx);
+      async handler(args, ctx) {
+        // Only a complete first word is reserved. Keep /ssh <target> and pass
+        // quotes, options and spaces in paths to the existing parsers unchanged.
+        const input = args.trim();
+        const [first] = input.split(/\s+/, 1);
+        const named = Object.hasOwn(SSH_SUBCOMMANDS, first);
+        const command = named ? first : input ? "connect" : "status";
+        const value = named ? input.slice(first.length).trimStart() : input;
+        if (value && ["status", "exit", "reconnect"].includes(command)) {
+          ctx.ui.notify(`Usage: /ssh ${command}`, "warning");
+          return;
+        }
+        if (command === "status") {
+          await refreshConnectionStatus(ctx);
+          ctx.ui.notify(formatStatus(ctx), runtime.kind === "failed" ? "error" : "info");
+          return;
+        }
+        if (command === "forget-password") {
+          const all = value.toLowerCase() === "all";
+          if (value && !all) {
+            ctx.ui.notify("Usage: /ssh forget-password [all]", "warning");
+            return;
+          }
+          await ctx.waitForIdle();
+          const count = all ? passwordResolver.forgetAll() : passwordResolver.forgetCurrentSession();
+          const scope = all ? "across all sessions" : "used by this session";
+          const empty = all ? "No cached SSH passwords to forget" : "No cached SSH passwords were used by this session";
+          ctx.ui.notify(count ? `Forgot ${count} cached SSH password${count === 1 ? "" : "s"} ${scope}` : empty, "info");
+          return;
+        }
+        if (!value && (command === "connect" || command === "cd")) {
+          const usage = command === "connect" ? "connect <target> [options]" : "cd <remote-path>";
+          ctx.ui.notify(`Usage: /ssh ${usage}`, "warning");
+          return;
+        }
         await ctx.waitForIdle();
         if (runtime.kind === "connecting") {
           ctx.ui.notify(`SSH is still connecting to ${runtime.intent.target}`, "warning");
           return;
         }
         try {
-          const { location, ...options } = resolveConnectionOptions(parseConnectArgs(args), ctx.cwd, channels);
-          if (!location) throw new Error("Missing SSH target");
-          ensureRemoteRouting(ctx);
-          await connect({ ...location, ...options, persistOnSuccess: true }, ctx, "command");
+          if (command === "exit") {
+            await disconnect(ctx, "command", { persist: true });
+          } else if (command === "cd") {
+            await changeRemoteCwd(value, ctx, "command");
+          } else if (command === "reconnect") {
+            if (runtime.kind === "disabled" || !runtime.intent) {
+              ctx.ui.notify("This session has no SSH remote target", "warning");
+              return;
+            }
+            ensureRemoteRouting(ctx);
+            await connect(runtime.intent, ctx, "command");
+          } else {
+            const { location, ...options } = resolveConnectionOptions(parseConnectArgs(value), ctx.cwd, channels);
+            if (!location) throw new Error("Missing SSH target");
+            ensureRemoteRouting(ctx);
+            await connect({ ...location, ...options, persistOnSuccess: true }, ctx, "command");
+          }
         } catch (error) {
-          if (runtime.kind === "disabled") {
+          if (command === "connect" && runtime.kind === "disabled") {
             ensureRemoteRouting(ctx);
             fail(ctx, error);
             return;
           }
           ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
         }
-      },
-    };
-    pi.registerCommand("ssh", connectCommand);
-    pi.registerCommand("ssh-connect", { ...connectCommand, description: "Alias for /ssh" });
-
-    pi.registerCommand("ssh-exit", {
-      description: "Exit the SSH workspace and return this session to its local workspace",
-      handler: async (_args, ctx) => {
-        await ctx.waitForIdle();
-        try {
-          await disconnect(ctx, "command", { persist: true });
-        } catch (error) {
-          ctx.ui.notify(
-            error instanceof Error ? error.message : String(error),
-            "error",
-          );
-        }
-      },
-    });
-
-    pi.registerCommand("ssh-cd", {
-      description: "Change the persistent cwd of the current SSH workspace",
-      handler: async (args, ctx) => {
-        await ctx.waitForIdle();
-        const path = args.trim();
-        if (!path) {
-          ctx.ui.notify("Usage: /ssh-cd <remote-path>", "warning");
-          return;
-        }
-        try {
-          await changeRemoteCwd(path, ctx, "command");
-        } catch (error) {
-          ctx.ui.notify(
-            error instanceof Error ? error.message : String(error),
-            "error",
-          );
-        }
-      },
-    });
-
-    pi.registerCommand("ssh-status", {
-      description: "Live-check and show the active local or SSH workspace status",
-      handler: (_args, ctx) => showStatus(ctx),
-    });
-
-    pi.registerCommand("ssh-reconnect", {
-      description: "Reconnect the current SSH remote workspace",
-      handler: async (_args, ctx) => {
-        await ctx.waitForIdle();
-        const intent =
-          runtime.kind === "active" || runtime.kind === "connecting"
-            ? runtime.intent
-            : runtime.kind === "failed"
-              ? runtime.intent
-              : undefined;
-        if (!intent) {
-          ctx.ui.notify("This session has no SSH remote target", "warning");
-          return;
-        }
-        ensureRemoteRouting(ctx);
-        await connect(
-          { ...intent, persistOnSuccess: intent.persistOnSuccess },
-          ctx,
-          "command",
-        );
-      },
-    });
-
-    pi.registerCommand("ssh-forget-password", {
-      description: "Forget SSH passwords used by this session, or all cached passwords with: /ssh-forget-password all",
-      handler: async (args, ctx) => {
-        const scope = args.trim().toLowerCase();
-        if (scope !== "" && scope !== "all") {
-          ctx.ui.notify(
-            "Usage: /ssh-forget-password [all]",
-            "warning",
-          );
-          return;
-        }
-        await ctx.waitForIdle();
-        if (scope === "all") {
-          const count = passwordResolver.forgetAll();
-          ctx.ui.notify(
-            count === 0
-              ? "No cached SSH passwords to forget"
-              : `Forgot ${count} cached SSH password${count === 1 ? "" : "s"} across all sessions`,
-            "info",
-          );
-          return;
-        }
-        const count = passwordResolver.forgetCurrentSession();
-        ctx.ui.notify(
-          count === 0
-            ? "No cached SSH passwords were used by this session"
-            : `Forgot ${count} cached SSH password${count === 1 ? "" : "s"} used by this session`,
-          "info",
-        );
       },
     });
 
@@ -1895,7 +1862,7 @@ export function createSshRemoteExtension(
         promptSnippet: "Connect or switch workspaces over SSH or a configured remote shell channel",
         promptGuidelines: [
           "Use ssh_connect when the user asks to enter an SSH workspace or switch directly from the active SSH target to another one; do not call ssh_exit before switching targets.",
-          "Pass the same target as /ssh. Include the channel/ prefix on every channel connection, even when switching devices. A plain target uses SSH. Never pass a launcher command or CLI options.",
+          "Pass the target from /ssh connect <target>, without the subcommand. Include the channel/ prefix on every channel connection, even when switching devices. A plain target uses SSH. Never pass a launcher command or CLI options.",
           "When using SSH, tell the user that Pi may show one or more SSH password prompts when AI password auth is enabled and that they must enter each password themselves within 60 seconds; never ask the user to send a password in chat.",
           "If AI password auth is disabled and key authentication fails, ssh_connect fails immediately and recommends configuring SSH key-based login; do not retry until the key or setting changes.",
           "If ssh_connect fails from a local workspace, it returns to local automatically; if a target switch fails, the previous SSH workspace remains active. Do not call ssh_exit just to clean up either failure.",

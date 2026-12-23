@@ -441,7 +441,7 @@ class SshpassRetryClient implements SshRemoteClient {
         // The user dismissed the prompt: fail fast so no later candidate
         // (or the ssh2 fallback) prompts again.
         throw new SshPasswordCancelledError(
-          `OpenSSH password authentication for ${this.openSshOptionsValue.target} was cancelled; reconnect with /ssh-reconnect to try again`,
+          `OpenSSH password authentication for ${this.openSshOptionsValue.target} was cancelled; reconnect with /ssh reconnect to try again`,
         );
       }
       const selected = this.delegate;

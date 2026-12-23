@@ -69,13 +69,13 @@ require access to an interactive session on the target.
 shows `2.4.0` locally and `2.3.0` after `/ssh devbox:~/shop`. Select the
 remote file with `@VERSION` and ask Pi to go one patch above the local
 version. Pi remembers `2.4.0` and updates devbox to `2.4.1`. After
-`/ssh-exit`, the same command confirms the local copy is unchanged.
+`/ssh exit`, the same command confirms the local copy is unchanged.
 
 ![Pi updates VERSION on devbox and returns to the unchanged local project](https://raw.githubusercontent.com/99percentpeople/pi-extensions/master/promo/demo/ssh-remote.gif)
 
 **Remote tasks stay on their host.** With Background Tasks installed, start
 `htop` on `devbox`, open it with `/bg-attach` and detach with `Ctrl+]`.
-After `/ssh-exit`, use `/bg-attach` again to return to the same running
+After `/ssh exit`, use `/bg-attach` again to return to the same running
 process from your local workspace.
 
 ![Pi reattaches to the same remote htop process after switching back to local](https://raw.githubusercontent.com/99percentpeople/pi-extensions/master/promo/demo/ssh-remote-htop.gif)
@@ -135,17 +135,22 @@ The default transport is `auto`:
 - Linux/macOS clients start with multiplexed OpenSSH.
 - Windows clients start with a persistent `ssh2` connection.
 
-Inside Pi, replace `pi --ssh` with `/ssh` and keep the target and options.
-Use `/ssh` on its own to check the current connection.
+Inside Pi, type `/ssh` followed by a space to see subcommands. Use ↑/↓ and
+Tab to complete one. `/ssh` alone checks the current connection.
 
 ```text
-/ssh                                Check the current local or remote environment
-/ssh devbox:/srv/project            Connect to the same workspace as above
-/ssh-cd /srv/another-project        Change the remote cwd without reconnecting
-/ssh staging:2201:/srv              Switch directly to another host
-/ssh-reconnect                      Reconnect or apply a transport change
-/ssh-exit                           Return this conversation to its local workspace
+/ssh status                         Check the local or remote environment
+/ssh connect devbox:/srv/project    Connect with the same target and options as pi --ssh
+/ssh cd /srv/another-project        Change the remote cwd without reconnecting
+/ssh staging:2201:/srv              Switch directly using the target shorthand
+/ssh reconnect                      Reconnect or apply a transport change
+/ssh exit                           Return this conversation to its local workspace
 ```
+
+**Upgrading:** The separate hyphenated SSH commands have been replaced by
+[space-separated subcommands](#commands). `/ssh <target> [options]` still
+works. For a host named like a subcommand, use the explicit form, for example
+`/ssh connect status` to connect to the host `status`.
 
 ### Remote background TUIs
 
@@ -195,7 +200,7 @@ pi --ssh devbox:22:/srv/project
 
 ## Targets and paths
 
-Both `pi --ssh` and `/ssh` take one target. Use a [named channel](#named-channels-and-resume)
+Both `pi --ssh` and `/ssh connect` take one target. Use a [named channel](#named-channels-and-resume)
 as the optional prefix. Omitting the prefix and launcher options selects SSH
 for a new connection. A slash in the path always belongs to the directory.
 
@@ -269,7 +274,7 @@ Windows paths may be drive-qualified or UNC paths. Relative paths, `~`,
 Drive-relative paths such as `C:folder` and `~other` paths are rejected because
 their meaning is ambiguous.
 
-`/ssh-cd` and `ssh_cd` always interpret their argument in the **remote**
+`/ssh cd` and `ssh_cd` always interpret their argument in the **remote**
 filesystem:
 
 - absolute paths remain remote absolute paths;
@@ -285,7 +290,7 @@ The editor groups quoted arguments without expanding shell expressions.
 
 | Flag | Values | Purpose |
 | --- | --- | --- |
-| `--ssh` | `[channel/][user@]host[:port][:path]` | Start or resume a remote workspace. Use `/ssh` inside Pi |
+| `--ssh` | `[channel/][user@]host[:port][:path]` | Start or resume a remote workspace. Use `/ssh connect` inside Pi |
 | `--rsh` | command | Run through an external remote shell launcher |
 | `--rsh-pty` | command | Select its interactive launcher for background PTYs |
 | `--rsh-channel` | name | Use a trusted local channel definition |
@@ -315,7 +320,7 @@ Open **SSH Remote** in `/99settings`:
 
 An explicit `--ssh-transport` overrides the saved setting for that connection and its reconnects. Changing **AI control
 tools**, **AI password auth**, or password persistence takes effect immediately;
-a transport change applies on the next connection or `/ssh-reconnect`.
+a transport change applies on the next connection or `/ssh reconnect`.
 
 ## Remote shell channels
 
@@ -336,14 +341,14 @@ pi --ssh devbox:/app --rsh 'kubectl exec -i {target} --'
 The same connections inside Pi use the following commands.
 
 ```text
-/ssh devbox:/srv/project --rsh 'paxri exec --pipe'
-/ssh 'devbox:~/work area' --rsh 'paxri exec --pipe' --rsh-pty 'paxri exec'
-/ssh devbox:/app --rsh 'kubectl exec -i {target} --'
+/ssh connect devbox:/srv/project --rsh 'paxri exec --pipe'
+/ssh connect 'devbox:~/work area' --rsh 'paxri exec --pipe' --rsh-pty 'paxri exec'
+/ssh connect devbox:/app --rsh 'kubectl exec -i {target} --'
 ```
 
-In the editor, `/ssh` and `/ssh-connect` also accept `-e` as shorthand for
-`--rsh`. At startup, Pi uses `-e` to load extensions.
-For example, `/ssh-connect -e 'paxri exec --pipe' devbox:/srv/project`
+In the editor, both connection forms accept `-e` as shorthand for `--rsh`.
+At startup, Pi uses `-e` to load extensions.
+For example, `/ssh connect -e 'paxri exec --pipe' devbox:/srv/project`
 connects through the same launcher as the first example.
 
 For a device name with spaces, quote the whole target at startup and in
@@ -352,7 +357,7 @@ names and ordinary SSH hosts still exclude spaces.
 
 ```text
 pi --ssh "Demo Phone:~/work area" --rsh "paxri exec --pipe"
-/ssh "Demo Phone:~/work area" --rsh "paxri exec --pipe"
+/ssh connect "Demo Phone:~/work area" --rsh "paxri exec --pipe"
 ```
 
 The path still belongs to the target. Pi inspects the remote program's
@@ -379,7 +384,7 @@ with an encoded script. These optional placeholders occupy whole arguments.
 The launcher must support noninteractive authentication, binary stdin/stdout,
 separate stderr and remote exit codes. Keep stdout free of local banners.
 SSH configuration, password prompts, multiplexing and fallback are bypassed.
-Omit `--ssh-config` and explicit `openssh` or `ssh2` overrides. Use `/ssh-status`
+Omit `--ssh-config` and explicit `openssh` or `ssh2` overrides. Use `/ssh status`
 to check reachability on demand.
 
 | Launcher | `command` for the workspace | `pty` for interactive jobs |
@@ -437,12 +442,12 @@ Use the channel name before the first slash. The `pty` field is optional.
 
 | Start Pi | Inside Pi |
 | --- | --- |
-| `pi --ssh paxri/devbox` | `/ssh paxri/devbox` |
-| `pi --ssh paxri/devbox:~/project` | `/ssh paxri/devbox:~/project` |
-| `pi --ssh devbox:/srv/project --rsh-channel paxri` | `/ssh devbox:/srv/project --rsh-channel paxri` |
+| `pi --ssh paxri/devbox` | `/ssh connect paxri/devbox` |
+| `pi --ssh paxri/devbox:~/project` | `/ssh connect paxri/devbox:~/project` |
+| `pi --ssh devbox:/srv/project --rsh-channel paxri` | `/ssh connect devbox:/srv/project --rsh-channel paxri` |
 
-Type `/ssh pax` and press Tab to complete `paxri/`. Add the target and an
-optional directory, then press Enter. Use `/ssh-cd src` to change directory
+Type `/ssh connect pax` or `/ssh pax` and press Tab to complete `paxri/`. Add the target and an
+optional directory, then press Enter. Use `/ssh cd src` to change directory
 without reconnecting. An unknown channel stops the request. Choose one of
 the prefix, `--rsh-channel` or `--rsh` per connection.
 
@@ -461,7 +466,7 @@ program. Use trusted launchers and keep credentials out of their arguments.
 | Linux / macOS | OpenSSH | Supervised foreground `ControlMaster` |
 | Windows | `ssh2` | One persistent TCP/authentication connection; one exec channel per operation |
 
-Use `/ssh-status` to run a live reachability check and see the effective
+Use `/ssh status` to run a live reachability check and see the effective
 transport and whether its connection is reused.
 
 ### Automatic fallback
@@ -604,13 +609,13 @@ and `-r` resumes can reuse them. The file uses mode `0600` on POSIX; Windows
 relies on the inherited user-profile ACL.
 
 ```text
-/ssh-forget-password        Forget target and ProxyJump passwords used by this Pi session
-/ssh-forget-password all    Forget all cached and persisted SSH passwords
+/ssh forget-password        Forget target and ProxyJump passwords used by this Pi session
+/ssh forget-password all    Forget all cached and persisted SSH passwords
 ```
 
 Disabling **Password prompt** prevents both user- and model-triggered prompts.
 Disabling **Persist passwords** stops future reads and writes of the secrets
-file but does not erase existing entries; use `/ssh-forget-password` to remove
+file but does not erase existing entries; use `/ssh forget-password` to remove
 them. Passwords already cached by the current process remain available.
 
 ### Model-triggered password authentication
@@ -624,7 +629,7 @@ them. Passwords already cached by the current process remain available.
   opens a prompt; an authentication failure recommends configuring SSH keys or
   re-enabling the setting.
 
-Manual `/ssh`, `/ssh-connect`, `/ssh-reconnect`, and startup `--ssh` actions are not
+Manual connections (`/ssh connect`, its shorthand, `/ssh reconnect`, and startup `--ssh`) are not
 subject to the 60-second AI timeout. They may wait until the user submits or
 cancels the prompt.
 
@@ -702,15 +707,14 @@ Known POSIX-control-script limits:
 
 | Command | Effect |
 | --- | --- |
-| `/ssh <[channel/][user@]host[:port][:path]> [options]` | Connect or switch directly from the active target |
-| `/ssh-connect` | Alias for `/ssh` |
-| `/ssh-exit` | Return this conversation to its local workspace |
-| `/ssh-cd <remote-path>` | Change the persistent remote cwd without reconnecting |
-| `/ssh` or `/ssh-status` | Live-check and show target, port, platform, shell, transport, cwd, and home |
-| `/ssh-reconnect` | Retry the stored target or apply a transport change |
-| `/ssh-forget-password [all]` | Clear session-scoped or all cached passwords |
+| `/ssh` or `/ssh status` | Live-check and show target, port, platform, shell, transport, cwd, and home |
+| `/ssh connect <target> [options]` | Connect or switch directly. Shorthand: `/ssh <target> [options]` |
+| `/ssh cd <remote-path>` | Change the persistent remote cwd without reconnecting |
+| `/ssh reconnect` | Retry the stored target or apply a transport change |
+| `/ssh exit` | Return this conversation to its local workspace |
+| `/ssh forget-password [all]` | Clear session-scoped or all cached passwords |
 
-These commands are always registered, including in ordinary local sessions.
+The `/ssh` command is always available, including in ordinary local sessions.
 Environment-changing commands wait for the current agent run to settle before
 switching backends.
 
@@ -718,10 +722,10 @@ switching backends.
 
 Host and cwd changes are validated before they are committed:
 
-- `/ssh` can switch directly between hosts or channels.
+- `/ssh connect` can switch directly between hosts or channels.
 - A failed host switch keeps the previous target, cwd, session name, persisted
   state, and connection active.
-- A failed `/ssh-cd` keeps the previous cwd and connection unchanged.
+- A failed `/ssh cd` keeps the previous cwd and connection unchanged.
 - Existing background tasks remain on the host and cwd where they started.
   Only later launches follow the new environment.
 
@@ -729,14 +733,14 @@ Initial failures are handled by source:
 
 | Action | Result on failure |
 | --- | --- |
-| Manual `/ssh` or `/ssh-connect`, startup `--ssh`, or restore | Session remains **Disconnected** and workspace tools fail closed |
+| Manual `/ssh connect` or its shorthand, startup `--ssh`, or restore | Session remains **Disconnected** and workspace tools fail closed |
 | Model `ssh_connect` from local | Session automatically returns to its local workspace |
 | Manual or model switch from active SSH | Previous SSH workspace remains active |
 | `/tree` restoration to another branch environment | Fails closed; the previous branch's host is not reused |
 
 While SSH is connecting or disconnected after failure, routed tools and
 `bg_start` report the SSH error instead of operating on Pi's local cwd. Use
-`/ssh-reconnect` to retry or `/ssh-exit` to explicitly return local.
+`/ssh reconnect` to retry or `/ssh exit` to explicitly return local.
 
 ### Resume and branch state
 
@@ -755,7 +759,7 @@ memory.
 
 The selected local or SSH environment is restored after `/resume`, `pi -r`,
 `pi -c`, reload, fork, clone, and `/tree`. `/new` inherits the previous remote
-target. `/ssh-exit` writes an explicit local marker, so later resume stays local
+target. `/ssh exit` writes an explicit local marker, so later resume stays local
 instead of finding an older SSH entry. Passing a conflicting target, channel, port,
 config, cwd, or explicit shell while resuming is rejected to prevent an old
 conversation from modifying another machine.
@@ -771,7 +775,7 @@ The footer shows Connecting, Connected or Disconnected with the prefix
 `SSH:` for SSH and `RSH:` for external channels. Persistent OpenSSH and `ssh2`
 transports publish close events directly without periodic remote commands. Any foreground operation
 that observes a transport failure also updates the footer immediately.
-`/ssh` and `/ssh-status` run an explicit live probe, while single-use OpenSSH
+`/ssh` and `/ssh status` run an explicit live probe, while single-use OpenSSH
 connections are checked only on demand because there is no persistent
 transport to observe.
 
@@ -794,12 +798,12 @@ A user-assigned `/name` is never overwritten.
 
 | Tool | Purpose |
 | --- | --- |
-| `ssh_connect { target }` | Connect or switch using the same target syntax as `/ssh` |
+| `ssh_connect { target }` | Connect or switch using the same target syntax as `/ssh connect` |
 | `ssh_exit {}` | Return to the local workspace |
 | `ssh_cd { path }` | Change the active remote cwd |
 | `ssh_status {}` | Inspect the current environment and list configured channel names |
 
-For example, `/ssh paxri/devbox:~/project` corresponds to this `ssh_connect` call.
+For example, `/ssh connect paxri/devbox:~/project` corresponds to this `ssh_connect` call.
 
 ```json
 { "target": "paxri/devbox:~/project" }
@@ -854,7 +858,7 @@ behavior, including paths containing spaces:
 @"docs/release notes.md"
 ```
 
-`/ssh-cd` and host switches update the completion root immediately. Returning
+`/ssh cd` and host switches update the completion root immediately. Returning
 to local mode restores Pi's built-in local provider. A connecting or unavailable
 SSH workspace returns no `@` paths instead of falling back to local files. This
 is an interactive TUI feature; print and RPC modes do not display completion
@@ -934,8 +938,8 @@ immutable remote record, requests `SIGTERM`, escalates to `SIGKILL` when needed,
 and only then finalizes the task. If connectivity prevents confirmation,
 Background Tasks reports `disconnected` and preserves signal control for a
 later retry instead of claiming that the remote process exited. Running jobs
-stay on their original host and cwd across `/ssh-connect`, `/ssh-exit`, and
-`/ssh-cd`; resume does not reattach running jobs. Native Windows `ssh.exe` pipe
+stay on their original host and cwd across `/ssh connect`, `/ssh exit`, and
+`/ssh cd`; resume does not reattach running jobs. Native Windows `ssh.exe` pipe
 launches use `-n` to avoid the OpenSSH stdio deadlock and therefore require PTY
 mode when later interactive stdin is needed.
 
@@ -948,7 +952,7 @@ for that tool name:
 - active SSH sessions run the delegated shell remotely;
 - connecting or failed SSH sessions fail closed;
 - local sessions use the normal local PowerShell backend;
-- after `/ssh-exit`, the named SSH provider falls through to the registered
+- after `/ssh exit`, the named SSH provider falls through to the registered
   local PowerShell background provider.
 
 Use compatible versions of both packages.
@@ -957,7 +961,7 @@ Use compatible versions of both packages.
 
 - Use SSH Remote 0.6.2 or newer with Pi 0.85.x. This fixes model-facing `bash`
   calls passing Pi's local session cwd to the remote shell. The cwd is mapped
-  to the active remote workspace, including after `ssh-cd`, on both older and
+  to the active remote workspace, including after `/ssh cd`, on both older and
   newer Pi versions.
 - `ssh2` implements the documented compatibility subset only. Use explicit
   OpenSSH for certificates, hardware keys, arbitrary routing, GSSAPI, or

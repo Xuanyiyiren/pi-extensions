@@ -18,7 +18,7 @@ chat, and the status widget tracks it:
 ![background-tasks demo](https://raw.githubusercontent.com/99percentpeople/pi-extensions/master/promo/demo/background-tasks.gif)
 
 With SSH Remote, start `htop` on `devbox` and attach with `/bg-attach`.
-Detach with `Ctrl+]`, return to your local workspace with `/ssh-exit`, and
+Detach with `Ctrl+]`, return to your local workspace with `/ssh exit`, and
 run `/bg-attach` again to pick up the same remote process.
 
 ![background-tasks SSH Remote htop demo](https://raw.githubusercontent.com/99percentpeople/pi-extensions/master/promo/demo/ssh-remote-htop.gif)
@@ -162,7 +162,7 @@ With both packages installed, remote TUI execution uses the same Pi conversation
 and the same Background Tasks UI:
 
 ```text
-/ssh-connect devbox:/srv/project
+/ssh connect devbox:/srv/project
 ```
 
 Then ask Pi:
