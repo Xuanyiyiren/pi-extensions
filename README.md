@@ -288,7 +288,8 @@ Ask Pi to **operate a desktop and show what changed** on Windows, Linux
 - **Queue and verify.** Pi can work while [actions and sequences](extensions/computer-use/REFERENCE.md#queue-and-results)
   run in order. It receives combined results and screenshots automatically (Pi 1.5.0+).
   Send up to 128 steps in one request and compare up to 16 screen regions.
-  Register a [watch](extensions/computer-use/REFERENCE.md#watch-a-transition) before input to observe a transition, or [use `waitUntil` inside a sequence](extensions/computer-use/REFERENCE.md#cross-window-sequences) to bind a new window as `$dialog` and continue in it.
+  A compatible persistent helper compares pixels on the target and can return only the changed crop.
+  Register a [watch](extensions/computer-use/REFERENCE.md#watch-a-transition) before input to observe a transition, or [use `waitUntil` inside a sequence](extensions/computer-use/REFERENCE.md#cross-window-sequences) to bind a window and a control for later input.
 - **Operate windows and controls.** Arrange windows, find accessible controls
   using UIA, AX or AT-SPI, and insert long text. Pi can use desktop input or
   optional browser operations. Clipboard access and foreground CDP input are

@@ -14,7 +14,7 @@ import { PNG } from "pngjs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { validateToolArguments } from "@earendil-works/pi-ai";
 import { initTheme, ToolExecutionComponent, type ExtensionAPI, type ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import { getKeybindings, visibleWidth, type TUI } from "@earendil-works/pi-tui";
+import { CombinedAutocompleteProvider, getKeybindings, visibleWidth, type TUI } from "@earendil-works/pi-tui";
 import xterm from "@xterm/headless";
 import computer from "../extensions/computer-use/index.ts";
 import { Takeover } from "../extensions/computer-use/overlay.ts";
@@ -321,6 +321,14 @@ w.show_all(); entry.grab_focus(); Gtk.main()
   await assert.rejects(run({ action: "sequence", window, element: (await find("Preview")).element,
     steps: [point, { action: "wait", ms: 150 }, point] }), /Step 3: .*Stale|Step 3: .*changed/);
   assert.equal((await find("Preview")).toggle, "Off");
+  const bound = await run({ action: "sequence", window, steps: [
+    { action: "waitUntil", condition: "controlState", window, control: { name: "Preview", toggle: "Off" }, as: "$preview" },
+    { ...point, element: "$preview", x: "$element.left + 10" },
+    { action: "waitUntil", condition: "controlState", window, control: state },
+  ] });
+  assert.match(bound.bindings.$preview, /^atspi:[0-9a-f]{24}$/);
+  assert.equal(bound.verification, "matched");
+  assert.equal((await find("Preview")).toggle, "On");
   await run({ action: "control", operation: "invoke", element: (await find("Switch")).element, window });
   await observe(async () => (await run({ action: "focus" })).focusId !== focus.focusId);
   await assert.rejects(run({ action: "type", text: "rejected", method: "native" }), /non-password|protected/);
@@ -1030,6 +1038,7 @@ function harness(resolve = resolveMock) {
       throw new Error(data.error);
     },
     command: (mode: string) => command.handler(mode, ctx),
+    computerCommand: { name: "computer", ...command },
     shutdown: async () => { await Promise.all(hooks.listeners("session_shutdown").map(listener => listener())); },
   };
 }
@@ -1959,6 +1968,29 @@ test("/99settings groups Computer Use permissions and updates defaults without c
   assert.match((await h.run(read)).content[0].text, /fixture clipboard/);
 });
 
+test("/computer suggests subcommands and completes one session grant without replacing earlier ones", async t => {
+  const h = harness(() => assert.fail("completion must not probe the desktop"));
+  t.after(h.shutdown);
+  const provider = new CombinedAutocompleteProvider([h.computerCommand], h.ctx.cwd);
+  const suggest = (line: string) => provider.getSuggestions([line], 0, line.length, { signal: t.signal });
+  const all = await suggest("/computer ");
+  assert.deepEqual(all?.items.map(item => item.value).sort(), ["control", "features", "preview", "start", "status", "stop", "view"]);
+  assert.ok(all?.items.every(item => item.label === item.value && item.description));
+  assert.deepEqual((await suggest("/computer st"))?.items.map(item => item.value).sort(), ["start", "status", "stop"]);
+  assert.equal(await suggest("/computer stop"), null, "Enter must submit stop immediately");
+  assert.equal(await suggest("/computer view +"), null);
+  assert.equal(await suggest("/computer start +unknown +"), null);
+  const line = "/computer start +paste +clipboardR";
+  const grants = await suggest(line);
+  assert.ok(grants);
+  assert.deepEqual(grants.items.map(item => item.label), ["+clipboardRead"]);
+  const applied = provider.applyCompletion([line], 0, line.length, grants.items[0], grants.prefix);
+  assert.deepEqual(applied.lines, ["/computer start +paste +clipboardRead"]);
+  const more = await suggest(applied.lines[0] + " +");
+  assert.ok(more?.items.some(item => item.label === "+clipboardWrite"));
+  assert.ok(!more?.items.some(item => ["+paste", "+clipboardRead"].includes(item.label)));
+});
+
 test("session capabilities are user-only, immutable and revoked on stop, target changes and agent end", async t => {
   const h = harness();
   t.after(h.shutdown);
@@ -2310,6 +2342,119 @@ test("sequence preflight rejects invalid variables, missing grants, gestures, sy
   assert.throws(() => authorize(needsControls, restricted), /controls is disabled/);
   await assert.rejects(perform(target, needsControls, t.signal, undefined, { access: { features: restricted, session: "control", readOnly: false } }), /unavailable/);
   assert.equal(inputs().length, 0);
+});
+
+const bindButton = { action: "waitUntil", condition: "controlAppeared", window: "$dialog", as: "$cancel",
+  control: { name: "Cancel", role: "Button" }, timeoutMs: 300 } as const;
+const hitButton = { action: "click", window: "$dialog", element: "$cancel", x: "$element.centerX", y: "$element.centerY" } as const;
+function controlGateFixture() {
+  const h = gateFixture();
+  const bounds = { x: 430, y: 222, width: 76, height: 32 };
+  const button = { name: "Cancel", role: "ControlType.Button", enabled: true, element: "uia:" + "a".repeat(24), bounds };
+  const tree = { elements: [button] as any[], truncated: false };
+  const fresh = { ...bounds, x: 510 };
+  const invoke = h.target.invoke;
+  h.controls.onInput = () => { if (h.inputs().length === 1) h.controls.windows.push(chooser); };
+  h.target.invoke = async (req: any, signal) => {
+    if (req.action !== "inspect" && req.action !== "elementBounds") return invoke(req, signal);
+    h.requests.push(req);
+    assert.equal(req.guard.id, chooser.id);
+    if (req.action === "inspect") {
+      assert.deepEqual(req.control, { name: "Cancel", role: "ControlType.Button" });
+      return Buffer.from(JSON.stringify(tree));
+    }
+    assert.equal(req.element, button.element);
+    if (!fresh.width) throw new Error("Stale control");
+    return Buffer.from(JSON.stringify(fresh));
+  };
+  return { ...h, tree, button, fresh, lookups: () => h.requests.filter(r => r.action === "elementBounds") };
+}
+
+test("computer keeps a bounded standing prompt and limits control variables to sequence steps", t => {
+  const h = harness();
+  t.after(h.shutdown);
+  const { parameters, promptGuidelines, promptSnippet, description } = h.tool;
+  const size = Buffer.byteLength(JSON.stringify(parameters) + promptGuidelines.join("\n") + promptSnippet + description);
+  assert.ok(size < 15 * 1024, `Review repeated instructions: ${size} bytes`);
+  const validate = (args: Args) => validateToolArguments(h.tool, { name: "computer", id: "scope", arguments: args });
+  assert.throws(() => validate({ ...hitButton, window: "123" }));
+  assert.throws(() => validate({ action: "click", x: 5, y: 8, captureAfter: { window: "123", element: "$cancel" } }));
+  assert.throws(() => validate({ action: "sequence", steps: [{ ...hitButton, element: "$cancel.x" }] }));
+  assert.doesNotThrow(() => validate({ action: "sequence", steps: [chooserStep, bindButton, hitButton] }));
+});
+
+test("sequence control bindings use the matched token, not the label or old bounds, and refresh across gates", async t => {
+  const { target, controls, requests, inputs, button, fresh, lookups } = controlGateFixture();
+  const h = harness();
+  t.after(h.shutdown);
+  const steps = [openStep, chooserStep, bindButton, hitButton,
+    { action: "waitUntil", condition: "window", window: "$dialog", timeoutMs: 300 },
+    { ...hitButton, action: "drag", toX: "$element.right - 1", toY: "$element.bottom - 1" }];
+  const args = validateToolArguments(h.tool, { name: "computer", id: "binding", arguments: { action: "sequence", window: "123", steps } });
+  const open = controls.onInput;
+  controls.onInput = req => { open(req); if (inputs().length === 2) fresh.x += 20; };
+  const result = (await perform(target, args, t.signal, undefined, { lease: "test" })).data as any;
+  assert.deepEqual(result.bindings, { $dialog: chooser.id, $cancel: button.element });
+  assert.equal(result.completed, 6);
+  assert.equal(result.verification, "matched");
+  assert.equal(lookups().length, 2);
+  assert.ok(lookups().every(r => r.lease === "test"));
+  assert.ok(!JSON.stringify(requests).includes("$cancel"));
+  assert.deepEqual(inputs().map(r => r.guard.id), ["123", "456", "456"]);
+  assert.deepEqual(inputs()[1].steps[0].anchor, { element: button.element, bounds: { ...fresh, x: 510 } });
+  assert.equal(inputs()[1].steps[0].x, 548);
+  const [press, move] = inputs()[2].steps;
+  assert.deepEqual(press.anchor, { element: button.element, bounds: fresh });
+  assert.deepEqual([press.x, press.y, move.x, move.y], [568, 238, 605, 253]);
+  assert.throws(() => authorize(args, featureDefaults({ controls: false })), /controls is disabled/);
+  assert.throws(() => authorize(args, featureDefaults({ pointer: false })), /pointer is disabled/);
+});
+
+test("sequence control bindings fail malformed, forward, conflicting and cross-window uses before input", async t => {
+  const { target, inputs, lookups } = controlGateFixture();
+  const run = (...steps: NonNullable<Args["steps"]>) => perform(target, { action: "sequence", window: "123", steps: [openStep, chooserStep, ...steps] }, t.signal);
+  await assert.rejects(run(hitButton, bindButton), /Step 3: Unknown or forward control/);
+  await assert.rejects(run({ ...bindButton, as: "$dialog" }), /non-reserved/);
+  await assert.rejects(run({ ...bindButton, as: "$element" }), /non-reserved/);
+  await assert.rejects(run({ ...bindButton, condition: "controlGone" }), /Only window/);
+  await assert.rejects(run(bindButton, { ...chooserStep, as: "$cancel" }), /non-reserved/);
+  await assert.rejects(run(bindButton, { ...hitButton, window: "$cancel" }), /forward window/);
+  await assert.rejects(run(bindButton, { ...hitButton, element: "$dialog" }), /forward control/);
+  await assert.rejects(run(bindButton, { ...hitButton, window: "123" }), /same window/);
+  await assert.rejects(run(bindButton, { ...hitButton, x: "$element.zz" }), /Invalid x/);
+  await assert.rejects(run(bindButton, { ...hitButton, x: "$element.x / 0" }), /Invalid x/);
+  await assert.rejects(run(bindButton, { ...hitButton, x: 1, y: 1 }), /Use element/);
+  await assert.rejects(run(bindButton, goneStep, hitButton), /closed window/);
+  assert.equal(inputs().length + lookups().length, 0);
+});
+
+test("control bindings reject unreliable scans, expired or wrong references and unconfirmed segments without replay", async t => {
+  for (const mode of ["duplicate", "hidden duplicate", "truncated", "scanIncomplete", "resultsLimited", "virtualizationPossible", "missing", "foreign", "stale", "outside", "gone", "lost"]) {
+    const { target, controls, inputs, tree, fresh, button } = controlGateFixture();
+    if (mode === "duplicate") tree.elements.push(button);
+    if (mode === "hidden duplicate") tree.elements.push({ ...button, bounds: undefined });
+    if (["truncated", "scanIncomplete", "resultsLimited", "virtualizationPossible"].includes(mode)) Object.assign(tree, { [mode]: true });
+    if (mode === "missing") button.element = "";
+    if (mode === "foreign") button.element = "ax:" + "a".repeat(24);
+    if (mode === "stale") fresh.width = 0;
+    if (mode === "outside") fresh.x = 900;
+    let gates = 0;
+    if (mode === "gone") controls.onGate = () => { if (++gates === 2) tree.elements = []; };
+    if (mode === "lost") controls.onInput = () => { if (inputs().length === 1) controls.windows.push(chooser); else throw new Error("Connection lost"); };
+    const steps: Args["steps"] = [openStep, chooserStep, { ...bindButton, condition: "controlState", control: { ...bindButton.control, enabled: true } }];
+    if (mode === "gone") steps.push({ action: "waitUntil", condition: "controlGone", window: "$dialog", control: bindButton.control, timeoutMs: 300 });
+    steps.push(hitButton, dismissStep);
+    await assert.rejects(perform(target, { action: "sequence", window: "123", steps }, t.signal), (e: any) => {
+      const bound = ["stale", "outside", "gone", "lost"].includes(mode);
+      assert.equal(e.progress.completed, mode === "gone" ? 4 : bound ? 3 : 2, mode);
+      assert.equal(e.progress.mayHaveRun, mode === "lost", mode);
+      if (mode === "lost") { assert.equal(e.progress.failedStep, undefined); assert.match(e.message, /Steps 4–5 unconfirmed/); }
+      if (mode === "gone") assert.match(e.message, /closed or unbound/);
+      assert.equal(e.observation.data.bindings.$cancel, bound ? button.element : undefined, mode);
+      return true;
+    });
+    assert.equal(inputs().length, mode === "lost" ? 2 : 1, mode);
+  }
 });
 
 test("a dialog binding rejects ambiguity, stale candidates, different owners, truncation and replacement without replay", async t => {
@@ -3260,6 +3405,86 @@ test("verifyChange compares RGB not compressed bytes, reports global bounds and 
   assert.equal(inputs.length, 5);
 });
 
+test("target RGB comparisons: metadata-only baseline, strict bounds, full/cropped inline or separate after-image", async t => {
+  const { target, area, makePng } = pixelFixture();
+  const first = { ...area, width: 1, height: 1 };
+  const png = PNG.sync.write(new PNG({ width: 1, height: 1 }));
+  for (const inlineRegion of [false, true]) {
+    const ops: string[] = [];
+    let id = "", bad = "";
+    const worker = { ...target, remote: true, persistent: true, pixelComparison: true, inlineRegion, async invoke(req: any) {
+      const p = req.pixels ?? req.afterRegion?.pixels;
+      if (req.action === "sequence") ops.push("input");
+      if (!p) return target.invoke(req);
+      ops.push(p.op);
+      if (p.op === "begin") {
+        assert.equal(p.tolerance, 5);
+        assert.deepEqual(p.regions, [first]);
+        id = p.id;
+        return Buffer.from(bad === "ack" ? "wrong" : id);
+      }
+      assert.equal(p.id, id);
+      if (p.op === "discard") return Buffer.alloc(0);
+      assert.equal(p.op, "finish");
+      const metric = { changedPixels: 1, changeBounds: first };
+      const metrics = [metric, bad === "bounds" ? { ...metric, changeBounds: { ...first, x: area.x + 1 } } : metric];
+      const prefix = inlineRegion ? JSON.stringify({ completed: 1, cursor: { x: 5, y: 6 } }) + "\n" : "";
+      return Buffer.concat([Buffer.from(prefix + JSON.stringify(metrics) + "\n"), p.crop ? png : makePng()]);
+    } };
+    const run = (diffOnly = true) => perform(worker, { action: "sequence", steps: [{ action: "click", x: 5, y: 6 }],
+      verifyChange: true, diffOnly, captureAfter: area, tolerance: 5, minChangedPixels: 2, settleMs: 0,
+      verifyRegions: [{ ...first, minChangedWidth: 1 }] }, t.signal);
+    const small = await run();
+    assert.deepEqual(ops.splice(0), ["begin", "input", "finish"]);
+    assert.deepEqual(small.png, png);
+    assert.deepEqual((small.data as any).area, first);
+    assert.deepEqual((small.data as any).comparedArea, area);
+    assert.equal((small.data as any).verification, "unmatched");
+    assert.equal((small.data as any).regions[0].changed, true);
+    assert.deepEqual((await run(false)).png, makePng());
+    ops.length = 0;
+    bad = "bounds";
+    await assert.rejects(run(), /pixel measurements/);
+    assert.deepEqual(ops.splice(0), ["begin", "input", "finish"]);
+    bad = "ack";
+    await assert.rejects(run(), /baseline not confirmed/);
+    assert.deepEqual(ops, ["begin", "discard"]);
+  }
+});
+
+test("target-side stable waits advance only on a significant change; cancelled watches discard their own baseline", async t => {
+  const { target, area, makePng } = pixelFixture();
+  const events: string[] = [];
+  const ids = new Set<string>();
+  const worker = { ...target, persistent: true, pixelComparison: true, async invoke(req: any) {
+    if (req.action === "status") return target.invoke(req);
+    const { op, id, advance } = req.pixels;
+    events.push(advance ? "advance" : op);
+    if (op === "begin") { ids.add(id); return Buffer.from(id); }
+    assert.ok(ids.has(id));
+    if (op === "sample") {
+      const changed = !advance && events.length === 2;
+      return Buffer.from(JSON.stringify([{ changedPixels: changed ? 48 : 0, changeBounds: changed ? area : null }]) + "\n");
+    }
+    ids.delete(id);
+    return op === "image" ? makePng(8) : Buffer.alloc(0);
+  } };
+  const wait = await perform(worker, { action: "waitUntil", condition: "stable", captureAfter: area,
+    stableMs: 50, intervalMs: 60, timeoutMs: 2000 }, t.signal);
+  assert.equal((wait.data as any).matched, true);
+  assert.deepEqual(events.splice(0), ["begin", "sample", "advance", "image"]);
+  assert.deepEqual(wait.png, makePng(8));
+  const cancel = new AbortController();
+  const ready = Promise.withResolvers<void>();
+  const watch = perform(worker, { action: "watch", event: "changed", captureAfter: area }, t.signal,
+    undefined, { watch: { signal: cancel.signal, ready: ready.resolve } });
+  await ready.promise;
+  cancel.abort(new Error("watch stopped"));
+  await assert.rejects(watch, /watch stopped/);
+  assert.deepEqual(events, ["begin", "discard"]);
+  assert.equal(ids.size, 0);
+});
+
 test("batch checks validate all rectangles before input and reject isolated endpoint changes", async t => {
   const { target, area, inputs, replies, makePng } = pixelFixture();
   const steps = Array(128).fill({ action: "wait", ms: 0 });
@@ -3334,6 +3559,71 @@ test("waitUntil fixes verifyRegions to the first sample even if the cursor moves
   assert.deepEqual((result.data as any).regions[0].changeBounds, { x: -378, y: 111, width: 1, height: 1 });
   assert.equal(samples, 2);
   assert.deepEqual(inputs, []);
+});
+
+test("short sampled waits recheck before timeout without overriding an explicit interval", async t => {
+  const { target, area, replies, makePng } = pixelFixture();
+  const args = { action: "waitUntil", condition: "changed", captureAfter: area, timeoutMs: 200 } as const;
+  replies.push(makePng(), makePng(5));
+  const change = await perform(target, args, t.signal);
+  assert.ok(change.data.matched && change.data.samples === 2);
+  const quiet = await perform(target, { ...args, condition: "stable", stableMs: 60 }, t.signal);
+  assert.ok(quiet.data.matched && quiet.data.waitedMs >= 60);
+  const explicit = await perform(target, { ...args, timeoutMs: 90, intervalMs: 500 }, t.signal);
+  assert.ok(explicit.data.timedOut && explicit.data.samples === 1);
+});
+
+test("diffOnly crops the final changed sample on the PNG path and omits an unchanged image", async t => {
+  const { target, area, replies, makePng, inputs } = pixelFixture();
+  const args = { action: "waitUntil", condition: "changed", captureAfter: area, tolerance: 2, diffOnly: true } as const;
+  replies.push(makePng(), makePng(2), makePng(8));
+  const result = await perform(target, { ...args, intervalMs: 50 }, t.signal);
+  const info = result.data as any;
+  assert.ok(info.matched && info.samples === 3);
+  assert.deepEqual(info.comparedArea, area);
+  assert.deepEqual(info.area, { x: -108, y: 11, width: 3, height: 3 });
+  assert.deepEqual(info.area, info.changeBounds);
+  const crop = PNG.sync.read(result.png!);
+  assert.deepEqual([crop.width, crop.height, crop.data[0], crop.data[34]], [3, 3, 247, 247]);
+  const same = await perform(target, { ...args, timeoutMs: 100 }, t.signal);
+  assert.ok(same.data.timedOut && same.data.imageOmitted && !same.png);
+  await assert.rejects(perform(target, { ...args, condition: "stable" }, t.signal), /Unexpected stable wait field: diffOnly/);
+  assert.deepEqual(inputs, []);
+});
+
+test("diffOnly watches request a cropped last frame from the helper, never a new screenshot", async t => {
+  const { target, area, makePng } = pixelFixture();
+  const changeBounds = { ...area, width: 2, height: 1 };
+  const crop = PNG.sync.write(new PNG({ ...changeBounds }));
+  const ops: string[] = [];
+  let image = crop;
+  const worker = { ...target, persistent: true, pixelComparison: true, async invoke(req: any) {
+    if (req.action === "status") return target.invoke(req);
+    const p = req.pixels;
+    ops.push(p.op);
+    if (p.op === "begin") return Buffer.from(p.id);
+    if (p.op === "sample") return Buffer.from(JSON.stringify([{ changedPixels: 2, changeBounds }]) + "\n");
+    if (p.op === "discard") return Buffer.alloc(0);
+    assert.equal(p.crop, true);
+    return image;
+  } };
+  const args = { action: "watch", event: "changed", captureAfter: area, diffOnly: true } as const;
+  const result = await perform(worker, args, t.signal);
+  assert.ok(result.data.matched);
+  assert.deepEqual(result.data.area, changeBounds);
+  assert.deepEqual(result.data.comparedArea, area);
+  assert.deepEqual(result.png, crop);
+  assert.deepEqual(ops.splice(0), ["begin", "sample", "image"]);
+  const timeout = await perform(worker, { ...args, minChangedPixels: 3, timeoutMs: 200 }, t.signal);
+  assert.ok(timeout.data.timedOut && !timeout.data.matched && !timeout.data.changed);
+  assert.deepEqual(timeout.png, crop, "keep evidence even when the threshold was not reached");
+  ops.length = 0;
+  const baseline = await perform(worker, { ...args, intervalMs: 500, timeoutMs: 90 }, t.signal);
+  assert.ok(baseline.data.imageOmitted && !baseline.png);
+  assert.deepEqual(ops.splice(0), ["begin", "discard"]);
+  image = makePng();
+  await assert.rejects(perform(worker, args, t.signal), /Capture dimensions/);
+  assert.deepEqual(ops, ["begin", "sample", "image"]);
 });
 
 test("visual waits use a fixed baseline, reset quiet time on change and return only the last sample", async t => {
@@ -4188,7 +4478,7 @@ test("live isolated X11: native cancellation releases a held pointer and modifie
     if (mode === "once") child.stdin.end(line(request));
     else {
       const [hello] = await once(child.stdout, "data");
-      assert.equal(hello.toString(), "PI2 0 result 0\n");
+      assert.equal(hello.toString(), "PI2 0 result 9\npixels-v1");
       child.stdin.write("1 call " + line(request));
     }
     for (let i = 0; i < 60 && !held(); i++) await delay(20);
@@ -4276,6 +4566,15 @@ test("live isolated X11: one remote process serves timed motion, clicks and bina
   assert.ok(performance.now() - start >= 235);
   assert.equal(result.png?.readUInt32BE(16), 90);
   assert.equal((result.data as any).area.x, 53);
+  assert.equal(target.pixelComparison, true);
+  const captureAfter = { x: 1, y: 1, width: 128, height: 80 };
+  const same = await invoke({ action: "move", mode: "instant", x: 53, y: 90, captureAfter,
+    verifyChange: true, diffOnly: true, settleMs: 0, verifyRegions: [captureAfter] });
+  assert.equal((same.data as any).regions[0].changedPixels, 0);
+  assert.ok((same.data as any).imageOmitted && !same.png);
+  const quiet = await invoke({ action: "waitUntil", condition: "stable", captureAfter, stableMs: 50, intervalMs: 60 });
+  assert.ok((quiet.data as any).matched && quiet.png);
+  assert.equal(PNG.sync.read(quiet.png).width, 128);
   // Observe the actual X pointer during the flight, not only the final reply.
   const flight = invoke({ action: "move", x: 453, y: 90, durationMs: 600, trajectory: "curve" });
   let bent = false;
@@ -4529,7 +4828,7 @@ test("native Windows SSH routes controls through the worker, keeps HUD separate 
           if (opts.onStdin) {
             const end = Promise.withResolvers<void>();
             opts.onStdin(chunk => chunk ? request(chunk) : end.resolve());
-            write("PI2 0 result 9\nregion-v1");
+            write("PI2 0 result 19\nregion-v1 pixels-v1");
             await end.promise;
           } else request(opts.input!);
         }
@@ -4542,6 +4841,7 @@ test("native Windows SSH routes controls through the worker, keeps HUD separate 
     t.after(() => target.close?.());
     await perform(target, { action: "status" }, t.signal);
     assert.equal(target.inlineRegion, duplex);
+    assert.equal(target.pixelComparison, duplex);
     await target.invoke({ action: "tabs", port: 9222 }, t.signal);
     await target.invoke({ action: "browserFind", port: 9222, tab: "fixture", control: { role: "button" } }, t.signal);
     for (const action of ["overlay", "renew"]) await target.invoke({ action, lease }, t.signal);

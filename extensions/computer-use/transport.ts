@@ -14,6 +14,7 @@ export interface Target {
   remote: boolean;
   /** Negotiated with the current worker, never inferred from the OS alone. */
   readonly inlineRegion?: boolean;
+  readonly pixelComparison?: boolean;
   readonly persistent?: boolean;
   readonly duplex?: boolean;
   readonly windowsEvents?: boolean;
@@ -90,6 +91,7 @@ export function createTarget(remote?: Remote, reuse = false, options: TargetOpti
   let duplex = reuse && (!remote || remote.duplex === true);
   let closed = false;
   let inlineRegion = false;
+  let pixelComparison = false;
   let sharing = false;
   let windowsSessionId: number | undefined;
   const encode = (request: Request, browser = false) => Buffer.from(JSON.stringify({ ...request, remote: !!remote,
@@ -110,6 +112,7 @@ export function createTarget(remote?: Remote, reuse = false, options: TargetOpti
       windowsSessionId = id;
     } : undefined,
     get inlineRegion() { return !!worker && inlineRegion; },
+    get pixelComparison() { return !!worker && pixelComparison; },
     get persistent() { return !!worker; },
     get duplex() { return reuse ? duplex : !remote || remote.duplex === true; },
     async close() {
@@ -147,6 +150,7 @@ export function createTarget(remote?: Remote, reuse = false, options: TargetOpti
       check();
       const payload = encode(request, browser);
       if (probe && !worker) throw new Error("Desktop observer disconnected");
+      if (request.pixels && (!worker || !pixelComparison)) throw new Error("Desktop pixel worker disconnected");
       if (duplex && !overlay) {
         if (!worker) {
           const launch = remote ? native.command("serve") : await native.local(signal);
@@ -154,8 +158,10 @@ export function createTarget(remote?: Remote, reuse = false, options: TargetOpti
           worker = new DesktopWorker(launch, signal, remote);
           try {
             const hello = await worker.ready;
-            inlineRegion = hello.toString() === "region-v1";
-            if (hello.length && !inlineRegion) throw new Error("Invalid desktop worker greeting");
+            const features = hello.length ? hello.toString().split(" ") : [];
+            if (features.some(f => f !== "region-v1" && f !== "pixels-v1")) throw new Error("Invalid desktop worker greeting");
+            inlineRegion = features.includes("region-v1");
+            pixelComparison = features.includes("pixels-v1");
           } catch (error) {
             await worker.close();
             worker = undefined;

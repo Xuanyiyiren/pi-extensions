@@ -90,7 +90,11 @@ pub fn run(
         &out,
         0,
         "result",
-        if cfg!(windows) { b"region-v1" } else { b"" },
+        if cfg!(windows) {
+            b"region-v1 pixels-v1"
+        } else {
+            b"pixels-v1"
+        },
     )?;
     let listeners = Mutex::new(HashMap::<u32, std::sync::Arc<Credit>>::new());
     let probes = AtomicUsize::new(0);

@@ -107,7 +107,7 @@ function documentPin(win: DesktopWindow, step: Step, next: Step | undefined) {
 export class SequenceFailure extends Error {
   observation?: Result;
   constructor(message: string, readonly progress: {
-    phase: "preflight" | "dispatch"; completed: number; total: number; failedStep: number; mayHaveRun: boolean;
+    phase: "preflight" | "dispatch"; completed: number; total: number; failedStep?: number; mayHaveRun: boolean;
   }) { super(message); }
 }
 
@@ -199,8 +199,9 @@ async function buildSequence(args: Args, d: Desktop, animated: boolean, resolve?
       // only by the endpoint must be checked before the initial press.
       const original = args.steps![source[index] - 1];
       const unbound = deferred && !!window?.startsWith("$");
-      if (unbound && references(original, "element")) throw new Error("Use an observed window ID for a native element");
-      const anchor = action !== "mouseup" && references(original, "element")
+      const unboundElement = deferred && !!original.element?.startsWith("$");
+      if (unbound && !unboundElement && references(original, "element")) throw new Error("Use an observed window ID for a native element");
+      const anchor = action !== "mouseup" && !unboundElement && references(original, "element")
         ? await resolve?.(d, window, original.element ?? args.element) : undefined;
       const context = geometry({ ...d, cursor }, { x, y, window: unbound ? undefined : window, monitor: step.monitor ?? args.monitor }, anchor?.bounds);
       stepGuards.push(window === defaultWindow ? null : context.win ?? null);
@@ -233,7 +234,7 @@ async function buildSequence(args: Args, d: Desktop, animated: boolean, resolve?
       }
       const positioned = x !== undefined || y !== undefined || action === "move";
       if (step.monitor !== undefined && !positioned) throw new Error("Step monitor requires x and y");
-      const point = positioned ? context.point(deferred ? { unbound } : undefined) : undefined;
+      const point = positioned ? context.point(deferred ? { unbound, unboundElement } : undefined) : undefined;
       const inherit = point && mode !== "instant";
       const command = pointerCommand({
         ...step, mode: mode ?? (point && (timing(step) || step.trajectory ? "smooth" : args.mode)),

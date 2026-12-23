@@ -66,7 +66,7 @@ function desktop() {
         }
         if (state.error) throw new Error(state.error);
         for (const s of req.steps ?? [req]) if (s.x !== undefined) cursor = { x: s.x, y: s.y };
-        const result = json({ cursor, completed: req.steps?.length });
+        const result = json({ cursor, completed: req.steps?.length, ...(state.badCapture && req.afterRegion && { captureError: "Desktop capture failed" }) });
         return req.afterRegion ? Buffer.concat([result, Buffer.of(10), png]) : result;
       } finally { busy = false; }
     },
@@ -298,6 +298,23 @@ test("desktop FIFO: adjacent guarded clicks share a probe, input and inline imag
   assert.equal(await h.turn(), undefined);
 });
 
+test("model context shortens only repetitive dispatches, retaining the final observation and full saved receipts", async t => {
+  const h = fixture(t);
+  for (let i = 0; i < 32; i++) await h.call({ ...click, x: 50 + i });
+  const [entry] = (await h.turn()).entries;
+  const original = receipts(entry);
+  const messages = [structuredClone({ ...entry, role: "custom" })];
+  h.emit("context", { messages });
+  const text = (m: any) => m.content.map((b: any) => b.text).join("");
+  const brief = text(messages[0]);
+  assert.ok(brief.length < text(entry).length / 3);
+  for (const r of original) assert.ok(brief.includes(r.taskId));
+  assert.match(brief, /click sent \(unchecked\)/);
+  assert.deepEqual(JSON.parse(messages[0].content.at(-1).text), original.at(-1));
+  assert.deepEqual(receipts(entry), original);
+  assert.deepEqual((await h.collect(original[0].taskId)).details.batch, original[0].batch);
+});
+
 test("desktop FIFO: do not batch across state-dependent boundaries, guards or the native time budget", async t => {
   const h = fixture(t);
   for (const args of [click, { ...click, x: "$cursor.x + 1" }, { ...click, window: "456" }, click,
@@ -315,12 +332,13 @@ test("desktop FIFO: do not batch across state-dependent boundaries, guards or th
 });
 
 test("desktop FIFO: map failures to the dispatched prefix, never split lost replies or run dependent input", async t => {
-  for (const mode of ["partial", "preflight", "lost", "capture"]) {
+  for (const mode of ["partial", "preflight", "lost", "capture", "inline"]) {
     const h = fixture(t);
     h.state.error = mode === "partial" ? "Step 2: Window changed" : mode === "lost" ? "Connection lost" : "";
-    h.state.badCapture = mode === "capture";
+    h.state.badCapture = mode === "capture" || mode === "inline";
+    if (mode === "inline") Object.assign(h.target, { inlineRegion: true });
     for (let i = 1; i <= 3; i++) await h.call({ ...click, x: i === 2 && mode === "preflight" ? 900 : i * 40,
-      ...(mode === "capture" && i === 3 && { captureAfter: crop, settleMs: 0 }) });
+      ...(h.state.badCapture && i === 3 && { captureAfter: crop, settleMs: 0 }) });
     await h.call(sequence);
     await h.call({ action: "windows" });
     await assert.rejects(h.call(click), /Check computer task/);
@@ -330,7 +348,7 @@ test("desktop FIFO: map failures to the dispatched prefix, never split lost repl
       mode === "lost" ? ["failed", "failed", "failed", "cancelled"] : ["completed", "completed", "failed", "cancelled"]);
     assert.equal(h.actions().filter(a => a === "sequence").length, mode === "preflight" ? 0 : 1);
     assert.equal(h.actions().at(-1), "windows");
-    if (mode === "capture") assert.ok(r[2].sent && /capture failed/.test(r[2].error));
+    if (h.state.badCapture) assert.ok(r[2].sent && /capture failed/.test(r[2].error));
     if (mode === "lost") assert.ok(!r.some((v: any) => v.sent || v.progress));
     if (mode === "partial") assert.deepEqual(r[1].progress, { phase: "dispatch", completed: 1, failedStep: 2, total: 3, mayHaveRun: true });
     assert.equal(await h.turn(), undefined);
@@ -521,6 +539,7 @@ test("receipt boundary: mixed results, steering, requested continuations and pla
 test("receipt boundary: failed checks and cancelled dependents arrive once without polling or replay", async t => {
   for (const args of [
     { ...click, captureAfter: crop, verifyChange: true, diffOnly: true, settleMs: 0 },
+    { action: "waitUntil", condition: "changed", captureAfter: crop, diffOnly: true, timeoutMs: 100 },
     { action: "waitUntil", condition: "window", title: "Missing", timeoutMs: 50 },
     { action: "type", window, verifyText: true, text: "example" },
   ] satisfies Args[]) {

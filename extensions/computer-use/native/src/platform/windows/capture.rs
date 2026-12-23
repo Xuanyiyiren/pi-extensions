@@ -96,7 +96,7 @@ pub(super) fn check_area(area: Rect) -> Result<()> {
     Ok(())
 }
 impl Desktop {
-    pub(super) fn capture(&self, area: Rect, bytes: Vec<u8>) -> Result<Vec<u8>> {
+    pub(super) fn capture(&self, area: Rect, bytes: Vec<u8>, raw: bool) -> Result<Vec<u8>> {
         check_area(area)?;
         let (w, h) = (area.width.into(), area.height.into());
         let mut surface = Surface::new(w, h)?;
@@ -125,18 +125,21 @@ impl Desktop {
             ensure!(ok != 0, "Desktop capture failed");
         }
         self.live()?;
-        let result = encode(&mut surface, w, h, bytes)?;
+        let result = encode(&mut surface, w, h, bytes, raw)?;
         self.live()?;
         Ok(result)
     }
 }
 
-fn encode(surface: &mut Surface, w: u32, h: u32, mut bytes: Vec<u8>) -> Result<Vec<u8>> {
+fn encode(surface: &mut Surface, w: u32, h: u32, mut bytes: Vec<u8>, raw: bool) -> Result<Vec<u8>> {
     let pixels = surface.bytes()?;
     // BGRX -> RGB in place. The fourth byte is not a valid alpha channel.
     for i in 0..pixels.len() / 4 {
         let (b, g, r) = (pixels[4 * i], pixels[4 * i + 1], pixels[4 * i + 2]);
         pixels[3 * i..3 * i + 3].copy_from_slice(&[r, g, b]);
+    }
+    if raw {
+        return Ok(pixels[..(w * h * 3) as usize].to_vec());
     }
     let mut encoder = png::Encoder::new(&mut bytes, w, h);
     encoder.set_color(png::ColorType::Rgb);
@@ -155,12 +158,16 @@ fn offscreen_capture_ignores_alpha_and_preserves_inline_prefix() -> Result<()> {
         surface
             .bytes()?
             .copy_from_slice(&[3, 2, 1, 0, 6, 5, 4, 128, 9, 8, 7, 255]);
-        let bytes = encode(&mut surface, 3, 1, prefix.to_vec())?;
+        let bytes = encode(&mut surface, 3, 1, prefix.to_vec(), false)?;
         let data = bytes.strip_prefix(prefix).unwrap();
         let mut reader = png::Decoder::new(std::io::Cursor::new(data)).read_info()?;
         let mut rgb = [0; 9];
         assert_eq!(reader.next_frame(&mut rgb)?.color_type, png::ColorType::Rgb);
         assert_eq!(rgb, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        surface
+            .bytes()?
+            .copy_from_slice(&[3, 2, 1, 0, 6, 5, 4, 128, 9, 8, 7, 255]);
+        assert_eq!(encode(&mut surface, 3, 1, vec![], true)?, rgb);
     }
     Ok(())
 }

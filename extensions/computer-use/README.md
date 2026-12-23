@@ -8,9 +8,10 @@ Let Pi operate your desktop and show you what changed.
 
 - Pi can keep working while the desktop runs [queued actions](https://github.com/99percentpeople/pi-extensions/blob/master/extensions/computer-use/REFERENCE.md#queue-and-results). Inputs, sequences and waits return task IDs immediately. When only a screenshot or check is needed, Pi collects it before the next model request without a separate `tasks` call. Independent work can continue. Desktop reads wait for earlier actions; stop interrupts them.
 - Watch the animated pointer while Pi clicks, drags and types. Pi can choose curved travel or precise straight segments, including continuous polylines.
-- Capture a window or region and compare before-and-after screenshots. `verifyRegions` accepts expressions like `$window.left + 20` to check specific parts of the image. `status.capabilities` shows what the current session can use. Register a [one-shot `watch`](https://github.com/99percentpeople/pi-extensions/blob/master/extensions/computer-use/REFERENCE.md#watch-a-transition) before an action to observe a transition, even during a sequence. Use `waitUntil` instead to gate subsequent actions on a condition. Check `matched`; a timeout never replays input.
+- [Compare pixels](https://github.com/99percentpeople/pi-extensions/blob/master/extensions/computer-use/REFERENCE.md#verify-changes-and-wait-for-conditions) in a window or region. Use `diffOnly:true` with `verifyChange` or a `changed` wait or watch to see just the changed area. A compatible persistent worker keeps the baseline on the target and sends only that crop, or no image if identical. `verifyRegions` checks up to 16 areas in one capture.
+- Register a [one-shot `watch`](https://github.com/99percentpeople/pi-extensions/blob/master/extensions/computer-use/REFERENCE.md#watch-a-transition) before an action to observe a transition, even during a sequence. Use `waitUntil` instead to gate subsequent actions on a condition. Check `matched`; a timeout never replays input.
 - Use `$element.centerX`, `$element.bottom + 10` and other [control coordinates](https://github.com/99percentpeople/pi-extensions/blob/master/extensions/computer-use/REFERENCE.md#native-control-coordinates) for pointer input, captures and verification with a native control reference and its window (Windows, macOS and X11).
-- [Switch windows in one sequence](https://github.com/99percentpeople/pi-extensions/blob/master/extensions/computer-use/REFERENCE.md#cross-window-sequences). A `waitUntil` step can bind a window with `as:"$dialog"`. Use `window:"$dialog"` on later steps. A title alone selects a unique newly visible window after targeted input. After `windowGone`, bind a reopened window with a new name, even if its ID stays the same. A rename, move or resize keeps the same binding. After `waitUntil`, `$window.*` uses the latest bounds. Pointer hits and keyboard targets are still checked.
+- [Bind windows and controls in one sequence](https://github.com/99percentpeople/pi-extensions/blob/master/extensions/computer-use/REFERENCE.md#cross-window-sequences). A `waitUntil` step can name a window `$dialog`, then `controlAppeared` or `controlState` can name a unique control `$cancel`. Use `window:"$dialog"`, `element:"$cancel"` and `$element.*` on a later pointer step. The helper checks the reference again. Closing the window expires both bindings.
 - Focus the editor before typing. One `type` targets one field and never transfers remaining characters to another receiver. If focus changes, inspect what arrived before continuing.
 - Manage windows and operate inspected UIA, AX or AT-SPI controls without bringing the window to the front. On Windows, `Button` and `ControlType.Button` match the same role. Control waits search as far as `find`. A search marked `scanIncomplete` cannot establish that an item is missing.
 - Type long text or use direct editor insertion with optional target-side verification.
@@ -28,8 +29,11 @@ Requires Pi 1.5.0 or newer for completion notifications. Run `/reload` in Pi, th
 
 **Upgrading from 0.2:** Inputs and waits now return a task ID. Use the automatic completion receipt to check the outcome. Replace an attached `waitFor` with a separate `watch` before the triggering action, or use `waitUntil` to block later input until a condition holds. Prefix coordinate variables with `$` (for example, `$window.centerX` instead of `window.centerX`).
 
+Type `/computer` followed by a space to see subcommands. Use ↑/↓ and Tab to complete one. For a new session, type `/computer start +` to see temporary permissions.
+
 | Command | What it does |
 | --- | --- |
+| `/computer` or `/computer status` | Check desktop availability without starting a session |
 | `/computer preview` | Preview the indicator without sending input |
 | `/computer view` | Observe only |
 | `/computer start` | Start or resume control |

@@ -79,6 +79,7 @@ impl Wayland {
         req: Request,
         cancelled: &AtomicBool,
         serve: bool,
+        frames: &crate::pixels::Store,
     ) -> Result<Vec<u8>> {
         ensure!(
             req.lease.is_none(),
@@ -145,7 +146,13 @@ impl Wayland {
                 status["focused"] = receiver.summary(access)?;
                 status
             }
-            Action::Screenshot(area) => return portal.capture(*area, cancelled),
+            Action::Screenshot(area) => {
+                let bytes = frames.capture(&req, *area, req.pixels.as_ref(), |raw| {
+                    portal.capture(*area, cancelled, raw)
+                })?;
+                portal.live(cancelled)?;
+                return Ok(bytes);
+            }
             Action::Input(_) | Action::Sequence { .. } => portal.input(&req, cancelled)?,
             Action::Insert {
                 text,
@@ -201,14 +208,14 @@ impl Portal {
         status
     }
 
-    fn capture(&self, area: Rect, cancelled: &AtomicBool) -> Result<Vec<u8>> {
+    fn capture(&self, area: Rect, cancelled: &AtomicBool, raw: bool) -> Result<Vec<u8>> {
         capture::check_area(self.screen, area)?;
         let png = self.frame(cancelled)?;
         ensure!(
             capture::dimensions(&png)? == self.screen,
             "Wayland portal stopped: stream size changed. Observe again after restarting."
         );
-        let image = capture::crop(png, self.screen, area).context("Invalid Wayland frame")?;
+        let image = capture::crop(png, self.screen, area, raw).context("Invalid Wayland frame")?;
         self.live(cancelled)?;
         Ok(image)
     }

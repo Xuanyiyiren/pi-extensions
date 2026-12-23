@@ -183,14 +183,16 @@ export function geometry(d: Desktop, args: Selection, element?: Rect) {
     vars.set("$cursor.x", d.cursor.x);
     vars.set("$cursor.y", d.cursor.y);
   }
-  function point(preflight?: { unbound: boolean }): Point {
+  function point(preflight?: { unbound: boolean; unboundElement?: boolean }): Point {
     const deferred = preflight && new Set<string>();
     if (deferred) {
       if (d.cursor) { deferred.add("$cursor.x"); deferred.add("$cursor.y"); }
       // A known ID can move just as far as a not-yet-bound window. Only
       // the real post-gate plan knows the coordinates for either one.
-      if (preflight.unbound || win) for (const key of vars.keys()) {
-        if (key.startsWith("$screen.")) deferred.add(key.replace("$screen.", "$window."));
+      for (const key of vars.keys()) {
+        if (!key.startsWith("$screen.")) continue;
+        if (preflight.unbound || win) deferred.add(key.replace("$screen.", "$window."));
+        if (preflight.unboundElement) deferred.add(key.replace("$screen.", "$element."));
       }
     }
     const p = { x: coordinate(args.x, vars, "x", deferred), y: coordinate(args.y, vars, "y", deferred) };

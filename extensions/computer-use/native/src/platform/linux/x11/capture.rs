@@ -14,7 +14,7 @@ use x11rb::{
 };
 
 impl Desktop<'_> {
-    pub(super) fn capture(&self, area: Rect) -> Result<Vec<u8>> {
+    pub(super) fn capture(&self, area: Rect, raw: bool) -> Result<Vec<u8>> {
         let Rect {
             x,
             y,
@@ -52,6 +52,9 @@ impl Desktop<'_> {
                 let (r, g, b) = layout.decode(image.get_pixel(x, y));
                 rgb.extend_from_slice(&[(r >> 8) as u8, (g >> 8) as u8, (b >> 8) as u8]);
             }
+        }
+        if raw {
+            return Ok(rgb);
         }
         let mut bytes = Vec::new();
         let mut encoder = png::Encoder::new(&mut bytes, width.into(), height.into());

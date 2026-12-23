@@ -83,6 +83,7 @@ pub struct Request {
     #[serde(rename = "accessibleWindow")]
     pub accessible_window: Option<String>,
     pub control: Option<crate::controls::Selector>,
+    pub pixels: Option<crate::pixels::Plan>,
     #[serde(default)]
     pub monitors: Vec<Rect>,
     #[serde(flatten)]
@@ -97,6 +98,7 @@ pub struct AfterRegion {
     pub area: Rect,
     pub monitors: Vec<Rect>,
     pub settle_ms: u16,
+    pub pixels: Option<crate::pixels::Plan>,
 }
 
 #[derive(Deserialize)]
@@ -488,9 +490,9 @@ mod tests {
         )
         .unwrap();
         let hello = if cfg!(windows) {
-            &b"PI2 0 result 9\nregion-v1"[..]
+            &b"PI2 0 result 19\nregion-v1 pixels-v1"[..]
         } else {
-            &b"PI2 0 result 0\n"[..]
+            &b"PI2 0 result 9\npixels-v1"[..]
         };
         assert_eq!(
             out.strip_prefix(hello),

@@ -137,6 +137,9 @@ Interpreting the receipts:
   literal coordinates in the same guarded window may share a native sequence.
   Each gets a receipt with `batch.id`, `batch.step`, `batch.size` and
   `requestedPoint`. Only the last can report the final cursor, focus and PNG.
+  The model sees shorter lines for successful, unchecked intermediate steps.
+  Expanded history and `tasks` retain the full receipts. A confirmed batch
+  can still have a failed final capture; check `sent` before continuing.
   A fixed final crop may be included. Observations, expressions, modifiers,
   verification, keyboard input and explicit sequences keep their own boundaries.
   Do not rely on a delay between clicks; specify a `wait` step if needed.
@@ -522,7 +525,9 @@ pi -e ./extensions/computer-use/index.ts
   desktop work and groups compatible actions; `notifications.ts` delivers
   receipts at Pi turn boundaries. `computer.ts` plans actions and interprets results.
 - `native/src/main.rs` handles the CLI, `protocol.rs` the command schema and
-  `pipe.rs` the PI2 connection. `observe.ts` checks events and pixel conditions.
+  `pipe.rs` the PI2 connection. `pixels.rs` measures RGB changes and encodes
+  requested images. `pixels.ts` validates measurements and applies thresholds;
+  `observe.ts` handles waits and the compatibility path for older helpers.
   `platform/mod.rs` selects the OS worker. The platform modules own native
   capture, input, target rechecks and release on cancellation.
 - `platform/linux/` selects `x11/` or `wayland/` once per worker. Both use
@@ -606,10 +611,11 @@ checking the destination. Replace both IDs with observed values.
   name its own `window` and `element`; `verifyRegions` uses the crop's
   selectors first, then those of the input. Pass explicit coordinates;
   a reference alone does not click or crop anything.
-- The helper resolves each reference against the named window. The host
-  fixes these bounds for one call, including the after-image and all wait
-  samples. This lets a checkbox change state without moving the comparison
-  region. For an element-relative press or scroll, the helper rechecks the
+- The helper resolves each reference against the named window. Comparison
+  regions stay fixed through the after-image or all wait samples, even if a
+  checkbox changes state. A [sequence gate](#cross-window-sequences) refreshes
+  control coordinates for the next input segment, not the comparison area.
+  For an element-relative press or scroll, the helper rechecks the
   reference and bounds after approaching the point. A stale or ambiguous
   reference stops the action. Reinspect after changes.
 - This is coordinate input, not `control` invocation. Ordinary window hit
@@ -689,23 +695,34 @@ are both `false`. The cropped image still shows the marks that were made.
   [expressions](#screen-coordinates), for example
   `{"x":"$window.left + 20","y":"$window.top + 40","width":"$window.width / 2","height":24}`.
   The window and monitor IDs in `captureAfter` take precedence over the input
-  IDs. Regions are fixed before input, or at the first `waitUntil` sample;
+  IDs. Regions are fixed before input or at the first wait or watch sample;
   `$cursor.x` and `$cursor.y` do not follow later movement. Each region has its
   own integer pixel/width/height minimums (default 1), using the same `tolerance`
   and before/after frames. `regions`
   returns per-rectangle results in order, indexed from zero. `changed` requires
   the whole capture and **all** rectangles to meet their thresholds. Changes
   are measured at the end, not between steps. Nothing is retried.
-- `diffOnly: true` returns the after-image cropped to those bounds. Use `area`
-  for mapping this PNG and `comparedArea` for the original crop. With no
-  differing pixels there is no PNG (`imageOmitted: true`). Omit `path` in
-  this mode. Otherwise, the full requested after-image is returned.
+- Use `diffOnly: true` with `verifyChange`, `waitUntil` on `changed` or
+  `watch` on `changed` (not `stable`). It crops the final sample to
+  `changeBounds`, even when a threshold was missed. `area` maps the PNG to
+  the screen; `comparedArea` is the original region. If nothing differs or
+  only the baseline was captured, there is no PNG (`imageOmitted: true`).
+  Omit `path` in this mode. The default is the full requested image.
 - A change does not prove the desired effect. No change does not prove that
   input failed. **No input is retried.** If the baseline is invalid no input
   is sent; if comparison fails after dispatch, observe before deciding what
   to do. Moving or resizing the comparison area invalidates the comparison.
-- Comparisons are limited to 9 megapixels per non-interlaced PNG. Decoding
-  happens on the Pi host; on remote desktops each sample crosses the pipe.
+- Comparisons are limited to 9 megapixels. With a persistent helper advertising
+  `pixels-v1` (duplex over SSH), RGB comparisons run on the target. The baseline
+  stays there. `verifyChange` transfers measurements and only the requested
+  after-image. Pixel waits and watches transfer measurements for intermediate
+  samples and retrieve the last sampled PNG without taking another screenshot.
+  Pi applies the same thresholds on both paths. Older helpers and one-shot
+  transports send non-interlaced PNGs to Pi for comparison.
+- The helper holds comparison pixels in memory only, up to 36 MP across
+  pending comparisons (one frame per input check, two per visual wait/watch).
+  Use smaller crops if several watches overlap. Comparisons end on completion,
+  cancellation or worker shutdown. A broken connection never triggers a replay.
 
 Choose the ordering you need. Both requests return a ticket, not a result.
 
@@ -727,10 +744,13 @@ support notifications. Signals wake a fresh state check, not an automatic
 match. By default there are no periodic state reads with an event source;
 a final check near the deadline covers missed signals. A transient state
 can disappear before it is verified. Pixel conditions, missing AX sources
-and `waitUntil` without a persistent connection use bounded sampling
-(`source:"sample"`, default 250 ms). `intervalMs` (50–5000) changes that
-interval or explicitly requests periodic reconciliation. A bounded read
-already in flight may finish later without closing a healthy sharing session.
+and `waitUntil` without a persistent connection use sampling (`source:"sample"`).
+By default the first recheck is after 50 ms, then every 250 ms. For `stable`,
+the next check is due at the end of the quiet period or in 250 ms, whichever
+comes first. Sampling also allows a check just before the deadline. Set
+`intervalMs` (50–5000) for a fixed interval instead, or for periodic checks
+alongside native events. A read already in flight can finish after the deadline
+without closing a healthy sharing session.
 
 | Observation | `waitUntil.condition` | `watch.event` | Desktops |
 | --- | --- | --- | --- |
@@ -745,7 +765,7 @@ already in flight may finish later without closing a healthy sharing session.
 {"action":"waitUntil","condition":"windowGone","window":"123"}
 {"action":"waitUntil","condition":"foreground","title":"Editor"}
 {"action":"waitUntil","condition":"focusChanged","focusId":"PREVIOUS_FOCUS_ID"}
-{"action":"waitUntil","condition":"changed","captureAfter":{"x":100,"y":80,"width":400,"height":200},"minChangedPixels":10}
+{"action":"waitUntil","condition":"changed","captureAfter":{"x":100,"y":80,"width":400,"height":200},"minChangedPixels":10,"diffOnly":true}
 {"action":"waitUntil","condition":"stable","captureAfter":{"window":"123"},"stableMs":500}
 ```
 
@@ -938,8 +958,9 @@ moves through two points and releases once.
   For an identified step error, the receipt includes `progress` with
   `phase` (`preflight` or `dispatch`), `failedStep` (1-based), `completed`,
   `total` and `mayHaveRun` for the failed step. Preflight completes zero
-  steps. An expanded drag counts as one original step. Never infer progress
-  from a lost reply. Success includes `completed` and, where observable,
+  steps. An expanded drag counts as one original step. If a gated segment's
+  reply is lost, `completed` covers only earlier confirmed segments; there
+  is no guessed `failedStep`. Success includes `completed` and, where observable,
   the final cursor. A completed action means events were sent, not
   that the application accepted them. After switching tools, inspect the first
   result before drawing a batch. Do not inject an extra click to force focus.
@@ -991,8 +1012,8 @@ window after it closes. This example opens a known file chooser and cancels it:
   "steps":[
     {"action":"key","key":"Ctrl+O"},
     {"action":"waitUntil","condition":"window","title":"Open document","as":"$dialog"},
-    {"action":"move","window":"$dialog","x":"$window.centerX","y":"$window.centerY"},
-    {"action":"key","window":"$dialog","key":"Escape"},
+    {"action":"waitUntil","condition":"controlAppeared","window":"$dialog","control":{"name":"Cancel"},"as":"$cancel","timeoutMs":2000},
+    {"action":"click","window":"$dialog","element":"$cancel","x":"$element.centerX","y":"$element.centerY"},
     {"action":"waitUntil","condition":"windowGone","window":"$dialog"},
     {"action":"waitUntil","condition":"foreground","window":"123","timeoutMs":2000},
     {"action":"key","key":"Home"}
@@ -1005,19 +1026,28 @@ window after it closes. This example opens a known file chooser and cancels it:
   its own selector, not the sequence default. It supports `window`, `foreground`,
   `windowGone`, `focusChanged` and the three control conditions. For pixels use
   a standalone wait. Do not put a condition inside a held gesture.
-- Only `window` and `foreground` can declare a variable. Start with `$` then a
-  letter or underscore and up to 39 more letters, digits or underscores (ASCII).
-  No duplicate names, built-in names or forward references. Use the variable
-  as a later step's `window`; `$window.*` then means that target's rectangle.
-  Variables are local to this sequence, not substituted in typed text, titles,
-  field IDs or capture options. Wayland has no window-bound sequence input.
+- `window` and `foreground` bind a window for later steps' `window` fields.
+  `controlAppeared` and `controlState` bind a native control for later pointer
+  steps' `element` fields. Use the same window ID or variable as the control
+  wait, explicitly or through the sequence default. Expressions still use
+  `$window.*` and `$element.*`, not `$dialog.*` or `$cancel.*`.
+- Names start with `$`, a letter or underscore and up to 39 more letters,
+  digits or underscores (ASCII). Both kinds share one namespace. No duplicates,
+  built-in names or forward references. Variables are local to the sequence,
+  not substituted in typed text, titles, field IDs or capture options.
+- Binding needs one unique, enabled native control with a reference and
+  bounds. Incomplete, limited or possibly virtualized scans cannot bind.
+  The helper resolves that exact reference again before input, not a new
+  control with the same label. A matching `controlGone` retires the name.
+  Binding does not grant permissions or invoke the control. Normal pointer
+  and visibility checks apply. Not available for `dom:` or Wayland windows.
 - Prefer an observed ID for an existing window. A title-only binding after
   targeted input requires one newly visible window, with matching process
   and direct owner where reported. IDs visible or minimized just before that
   input do not compete. Two new matches are ambiguous. For a generic title,
   confirm a known control on the bound window before acting.
-- `windowGone` with a window ID or variable expires all names bound to that
-  window. A menu can hide and reopen with the same ID. Bind it again with a
+- `windowGone` with a window ID or variable expires all window and control
+  names bound to that window. A menu can hide and reopen with the same ID. Bind it again with a
   fresh name such as `as:"$second"`. The receipt keeps both names for history;
   the old one cannot target the reopened window.
 - Renaming, moving or resizing a window does not invalidate its binding.
@@ -1026,7 +1056,8 @@ window after it closes. This example opens a known file chooser and cancels it:
   If the frame changes again after planning a gesture, the helper stops rather
   than clicking stale coordinates. It never redirects a held drag. Native guards remain
   active and a wait does not grant permission to reactivate the same window
-  over another dialog. Success reports `bindings` (names to IDs), `waits` and
+  over another dialog. Success reports `bindings` (names to window IDs or
+  native control references), `waits` and
   `completed` including the gates. A failure preserves `progress`, earlier
   bindings and gate results. A requested capture of the specified area is
   included when safe and available (not with `diffOnly`). No rollback

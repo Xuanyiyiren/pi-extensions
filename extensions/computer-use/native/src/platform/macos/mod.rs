@@ -135,7 +135,12 @@ fn status(action: &Action) -> Result<Value> {
     Ok(result)
 }
 
-pub(super) fn execute(req: Request, cancelled: &AtomicBool, serve: bool) -> Result<Vec<u8>> {
+pub(super) fn execute(
+    req: Request,
+    cancelled: &AtomicBool,
+    serve: bool,
+    frames: &crate::pixels::Store,
+) -> Result<Vec<u8>> {
     autoreleasepool(|_| {
         let d = Desktop {
             cancelled,
@@ -160,7 +165,15 @@ pub(super) fn execute(req: Request, cancelled: &AtomicBool, serve: bool) -> Resu
             }
             Action::Screenshot(area) => {
                 check_window(req.guard.as_ref(), None)?;
-                return capture::capture(&d, *area, req.guard.as_ref());
+                ensure!(
+                    CGPreflightScreenCaptureAccess(),
+                    "Screen Recording permission required"
+                );
+                let bytes = frames.capture(&req, *area, req.pixels.as_ref(), |raw| {
+                    capture::capture(&d, *area, req.guard.as_ref(), raw)
+                })?;
+                d.live()?;
+                return Ok(bytes);
             }
             Action::Window { op } => {
                 focus::manage(&d, req.guard.as_ref().context("Missing window")?, op)?

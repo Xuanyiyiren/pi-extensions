@@ -4,6 +4,7 @@ mod browser;
 mod controls;
 mod hud;
 mod pipe;
+mod pixels;
 mod plan;
 mod platform;
 mod protocol;

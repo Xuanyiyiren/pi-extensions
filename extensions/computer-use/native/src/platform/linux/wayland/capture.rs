@@ -93,8 +93,8 @@ pub(super) fn check_area(screen: Rect, r: Rect) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn crop(bytes: Vec<u8>, screen: Rect, area: Rect) -> Result<Vec<u8>> {
-    if area == screen {
+pub(super) fn crop(bytes: Vec<u8>, screen: Rect, area: Rect, raw: bool) -> Result<Vec<u8>> {
+    if !raw && area == screen {
         return Ok(bytes);
     }
     let mut reader = png::Decoder::new(Cursor::new(bytes)).read_info()?;
@@ -106,6 +106,9 @@ pub(super) fn crop(bytes: Vec<u8>, screen: Rect, area: Rect) -> Result<Vec<u8>> 
         if y >= area.y as usize {
             rgb.extend_from_slice(row.data().get(x..x + width).context("Short scanline")?);
         }
+    }
+    if raw {
+        return Ok(rgb);
     }
     let mut output = Vec::new();
     let mut encoder = png::Encoder::new(&mut output, area.width.into(), area.height.into());
@@ -150,7 +153,11 @@ mod tests {
         assert!(check_area(screen, Rect { y: 1, ..area }).is_err());
         assert!(check_area(screen, Rect { width: 0, ..area }).is_err());
         assert!(dimensions(&bytes[..12]).is_err());
-        let png = crop(bytes, screen, area)?;
+        assert_eq!(
+            crop(bytes.clone(), screen, area, true)?,
+            [3, 4, 5, 6, 7, 8, 12, 13, 14, 15, 16, 17]
+        );
+        let png = crop(bytes, screen, area, false)?;
         let mut reader = png::Decoder::new(Cursor::new(png)).read_info()?;
         let mut rgb = [0; 12];
         reader.next_frame(&mut rgb)?;

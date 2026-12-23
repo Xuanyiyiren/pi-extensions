@@ -16,13 +16,14 @@ pub fn worker(
     serve: bool,
 ) -> impl Fn(Command, Option<&crate::pipe::Subscription>) -> Result<Vec<u8>> + '_ {
     let wayland = wayland::Wayland::detect();
+    let frames = crate::pixels::Store::default();
     move |command, watch| match command {
         Command::Desktop(req) if let Some(watch) = watch => {
             events::listen(&req, cancelled, wayland.as_ref(), watch)
         }
         Command::Desktop(req) => match &wayland {
-            Some(session) => session.execute(*req, cancelled, serve),
-            None => x11::execute(*req, cancelled, serve),
+            Some(session) => session.execute(*req, cancelled, serve, &frames),
+            None => x11::execute(*req, cancelled, serve, &frames),
         },
         Command::Browser(query) => {
             // Headless queries need no display. A combined session must still

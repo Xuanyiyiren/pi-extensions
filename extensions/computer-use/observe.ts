@@ -3,6 +3,7 @@ import { read as decodePng, write as encodePng } from "pngjs/lib/png-sync.js";
 import type { Args } from "./computer.ts";
 import { isRect, type Rect } from "./coordinates.ts";
 import { checkedFocus, sameWindow, waylandWindow, type Desktop, type DesktopWindow, type WindowInfo } from "./desktop.ts";
+import { assess, type PixelPhase } from "./pixels.ts";
 import type { Target } from "./transport.ts";
 import type { Subscription } from "./worker.ts";
 
@@ -13,7 +14,7 @@ interface Frame { area: Rect; pixels: Buffer }
 export interface Observation {
   readonly persistent?: boolean;
   readonly activeFromWindows: boolean;
-  capture(signal?: AbortSignal): Promise<Result>;
+  capture(signal?: AbortSignal, phase?: PixelPhase): Promise<Result>;
   probe(action: "status" | "windows" | "focus", signal?: AbortSignal): Promise<Desktop>;
   find(window: string, control: NonNullable<Args["control"]>, signal?: AbortSignal): Promise<{
     window?: DesktopWindow; uia: boolean;
@@ -81,7 +82,7 @@ function compare(before: Frame, after: Frame, args: Comparison) {
     throw new Error("Capture area moved or resized; use a fixed region for comparison");
   }
   const a = before.pixels, b = after.pixels, tolerance = args.tolerance ?? 0;
-  function measure(rect: Rect, limits: Thresholds) {
+  function measure(rect: Rect) {
     let count = 0, left = rect.width, top = rect.height, right = -1, bottom = -1;
     for (let row = 0; row < rect.height; row++) {
       let i = ((rect.y - y + row) * width + rect.x - x) * 4;
@@ -96,29 +97,30 @@ function compare(before: Frame, after: Frame, args: Comparison) {
       }
     }
     const changeBounds = count ? { x: rect.x + left, y: rect.y + top, width: right - left + 1, height: bottom - top + 1 } : null;
-    const changed = count >= (limits.minChangedPixels ?? 1) && right - left + 1 >= (limits.minChangedWidth ?? 1)
-      && bottom - top + 1 >= (limits.minChangedHeight ?? 1);
-    return { changed, changedPixels: count, changeBounds };
+    return { changedPixels: count, changeBounds };
   }
-  const full = measure(area, args);
-  if (!args.verifyRegions) return full;
-  const regions = args.verifyRegions.map((rect, index) => ({ index, ...measure(rect, rect) }));
-  return { ...full, regions, changed: full.changed && regions.every(r => r.changed) };
+  return assess(area, args, [area, ...(args.verifyRegions ?? [])].map(measure));
 }
 
 export function verified(before: Frame, result: Result, args: Comparison): Result {
   const after = frame(result, args);
   const diff = compare(before, after, args);
   const data = { ...result.data, ...diff };
-  if (!args.diffOnly) return { data, png: result.png };
-  const area = diff.changeBounds;
+  return args.diffOnly ? changedImage(data, diff.changeBounds, after) : { data, png: result.png };
+}
+
+// Crop only the final sample. A persistent helper still holds its RGB frame
+// and will encode the same bounds when the host asks for the image.
+function changedImage(data: object, area: Rect | null, after?: Frame): Result {
   if (!area) return { data: { ...data, imageOmitted: true } };
+  const info = { ...data, comparedArea: (data as { area: Rect }).area, area };
+  if (!after) return { data: info };
   const crop = { width: area.width, height: area.height, data: Buffer.alloc(area.width * area.height * 4) };
   for (let row = 0; row < area.height; row++) {
     const offset = ((area.y - after.area.y + row) * after.area.width + area.x - after.area.x) * 4;
     after.pixels.copy(crop.data, row * area.width * 4, offset, offset + area.width * 4);
   }
-  return { data: { ...data, comparedArea: after.area, area }, png: encodePng(crop) };
+  return { data: info, png: encodePng(crop) };
 }
 
 // Match the canonical roles returned by windows/focus.rs. A typo must not
@@ -171,6 +173,7 @@ export interface EventWait extends Timing {
   condition: NonNullable<Args["condition"]> | "foregroundChanged";
   // Internal pre-input baseline for a sequence binding, never a tool argument.
   excludeIds?: string[];
+  bindControl?: boolean;
   control?: Args["control"];
   title?: string;
   window?: string;
@@ -197,10 +200,11 @@ export function waitSpec(args: Args, windows: boolean, declared?: ReadonlySet<st
   const pixels = condition === "changed" || condition === "stable";
   const timing = {
     timeoutMs: bounded(args.timeoutMs ?? 5000, 50, 30_000, "timeoutMs"),
-    intervalMs: args.intervalMs === undefined && !pixels ? 0 : bounded(args.intervalMs ?? 250, 50, 5000, "intervalMs"),
+    intervalMs: args.intervalMs === undefined ? 0 : bounded(args.intervalMs, 50, 5000, "intervalMs"),
   };
   if (pixels) {
-    only(condition === "stable" ? "stableMs" : "verifyRegions", "captureAfter", "minChangedPixels", "minChangedWidth", "minChangedHeight", "tolerance");
+    only("captureAfter", "minChangedPixels", "minChangedWidth", "minChangedHeight", "tolerance",
+      ...(condition === "stable" ? ["stableMs"] : ["verifyRegions", "diffOnly"]));
     if (!args.captureAfter) throw new Error("Specify captureAfter for a visual wait");
     return { condition, ...timing, ...(condition === "stable" && { stableMs: bounded(args.stableMs ?? 500, 50, 30_000, "stableMs") }) };
   }
@@ -263,7 +267,8 @@ async function controlSample(spec: EventWait, observe: Observation, prior: Prior
   // UIA also reports collapsed/offscreen nodes to find. A hidden menu item
   // cannot satisfy an appearance wait. Wayland has no screen bounds at all.
   const visible = uia ? data.elements.filter(item => item.bounds) : data.elements;
-  if (visible.length > 1) throw new Error("Ambiguous control selector. Specify a unique name, role or automationId.");
+  if (spec.bindControl && data.virtualizationPossible) throw new Error("Cannot bind a control from a possibly virtualized collection");
+  if ((spec.bindControl ? data.elements : visible).length > 1) throw new Error("Ambiguous control selector. Specify a unique name, role or automationId.");
   const item = visible[0];
   const gone = spec.condition === "controlGone";
   if (gone && !item && data.virtualizationPossible) throw new Error("Control scan incomplete; cannot verify disappearance");
@@ -363,7 +368,9 @@ async function observeSamples(args: Comparison, spec: EventWait, signal: AbortSi
   const start = performance.now();
   const elapsed = () => performance.now() - start;
   let samples = watch && !visual(spec) ? 1 : 0, quietSince = 0;
-  let baseline: Frame | undefined;
+  let baseline: Frame | undefined, lastChanged: Frame | undefined;
+  let bounds: Rect | null = null;
+  let advance = false;
   let capture: Result | undefined;
   let focus: ReturnType<typeof checkedFocus> | undefined;
   let details: object = {};
@@ -374,17 +381,24 @@ async function observeSamples(args: Comparison, spec: EventWait, signal: AbortSi
   const poll = deadline ? AbortSignal.any([signal, deadline]) : signal;
   async function sample() {
     if (visual(spec)) {
-      capture = await observe.capture(poll);
-      // The first capture binds region expressions for a changed wait.
-      const current = frame(capture, args);
-      if (!baseline) {
+      capture = await observe.capture(poll, !samples ? "begin" : advance ? "advance" : "sample");
+      // Native samples carry measurements only. For stable, advance to the
+      // last significant change, not every frame with subthreshold noise.
+      const current = capture.png ? frame(capture, args) : undefined;
+      if (!samples) {
         baseline = current;
         quietSince = elapsed();
       } else {
-        const diff = compare(baseline, current, args);
-        details = diff;
+        const diff = current ? compare(baseline!, current, args) : capture.data as ReturnType<typeof compare>;
+        // Keep measurements on the capture so the original area can't overwrite a final crop.
+        if (current) capture.data = { ...capture.data, ...diff };
+        if (args.diffOnly) {
+          bounds = diff.changeBounds;
+          lastChanged = bounds ? current : undefined;
+        }
+        advance = condition === "stable" && diff.changed;
         if (condition === "changed") matched = diff.changed;
-        else if (diff.changed) {
+        else if (advance) {
           baseline = current;
           quietSince = elapsed();
         } else matched = elapsed() - quietSince >= spec.stableMs!;
@@ -419,13 +433,20 @@ async function observeSamples(args: Comparison, spec: EventWait, signal: AbortSi
   try {
     while (elapsed() < timeoutMs) {
       if (samples) {
-        const left = timeoutMs - elapsed();
+        const now = elapsed(), left = timeoutMs - now;
         if (sub) {
-          const ms = Math.min(intervalMs || left, left, finalRead ? left : Math.max(0, reconcile - elapsed()));
+          const ms = Math.min(intervalMs || left, left, finalRead ? left : Math.max(0, reconcile - now));
           const signalled = await changes.next(ms, stop, sub);
           if (!signalled && !intervalMs && finalRead) break;
           if ((!signalled && !intervalMs) || elapsed() >= reconcile) finalRead = true;
-        } else await delay(Math.ceil(Math.min(intervalMs || 250, left)), undefined, { signal: stop });
+        } else {
+          // Probe once early, then back off. Don't sleep through a short
+          // deadline or the end of a requested quiet period.
+          const next = spec.stableMs ? quietSince + spec.stableMs - now : samples === 1 ? 50 : 250;
+          const ms = intervalMs || Math.min(250, next, now < reconcile ? reconcile - now : left);
+          await delay(Math.ceil(Math.min(ms, left)), undefined, { signal: stop });
+          if (ms >= left) break; // A timer can wake just shy of the deadline.
+        }
         if (elapsed() >= timeoutMs) break;
       }
       stop.throwIfAborted();
@@ -442,6 +463,7 @@ async function observeSamples(args: Comparison, spec: EventWait, signal: AbortSi
     if (!deadline?.aborted) throw error;
   }
   stop.throwIfAborted();
+  if (args.diffOnly && capture) capture = changedImage(capture.data, bounds, lastChanged);
   return { capture, data: { ...details, source: sub?.source ?? "sample", signals: changes.signals,
     condition, matched, timedOut: !matched, waitedMs: Math.round(elapsed()), samples } };
 }

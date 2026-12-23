@@ -97,7 +97,7 @@ pub(super) fn bitmap(w: usize, h: usize, alpha: CGImageAlphaInfo) -> Result<CFRe
     unsafe { CGBitmapContextCreate(ptr::null_mut(), w, h, 8, w * 4, Some(&rgb), alpha.0) }
         .context("Cannot allocate Quartz bitmap")
 }
-fn png(canvas: &CGContext, area: Rect) -> Result<Vec<u8>> {
+fn encode(canvas: &CGContext, area: Rect, raw: bool) -> Result<Vec<u8>> {
     let ptr = CGBitmapContextGetData(Some(canvas));
     let w = usize::from(area.width);
     ensure!(
@@ -109,6 +109,13 @@ fn png(canvas: &CGContext, area: Rect) -> Result<Vec<u8>> {
     // The context owns w*height*4 bytes and is not drawn to during encoding.
     let pixels =
         unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), w * usize::from(area.height) * 4) };
+    if raw {
+        let mut output = Vec::with_capacity(pixels.len() / 4 * 3);
+        for rgba in pixels.as_chunks::<4>().0 {
+            output.extend_from_slice(&rgba[..3]);
+        }
+        return Ok(output);
+    }
     let mut output = Vec::new();
     let mut encoder = png::Encoder::new(&mut output, area.width.into(), area.height.into());
     encoder.set_color(png::ColorType::Rgb);
@@ -136,11 +143,12 @@ fn png(canvas: &CGContext, area: Rect) -> Result<Vec<u8>> {
     Ok(output)
 }
 
-pub(super) fn capture(d: &Desktop, area: Rect, guard: Option<&Window>) -> Result<Vec<u8>> {
-    ensure!(
-        CGPreflightScreenCaptureAccess(),
-        "Screen Recording permission required"
-    );
+pub(super) fn capture(
+    d: &Desktop,
+    area: Rect,
+    guard: Option<&Window>,
+    raw: bool,
+) -> Result<Vec<u8>> {
     ensure!(
         area.width > 0
             && area.height > 0
@@ -218,7 +226,7 @@ pub(super) fn capture(d: &Desktop, area: Rect, guard: Option<&Window>) -> Result
     session()?;
     ensure!(monitors()? == screens, "Displays changed during capture");
     check_window(guard, None)?;
-    let result = png(&canvas, area)?;
+    let result = encode(&canvas, area, raw)?;
     d.live()?;
     Ok(result)
 }
@@ -237,13 +245,14 @@ fn offscreen_rgb_preserves_row_order_and_omits_padding() -> Result<()> {
         CGContext::set_rgb_fill_color(Some(&canvas), red, 0., blue, 1.);
         CGContext::fill_rect(Some(&canvas), cg_rect(0, y, 3, 1));
     }
-    let bytes = png(&canvas, area)?;
+    let bytes = encode(&canvas, area, false)?;
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes)).read_info()?;
     let mut rgb = [0; 18];
     assert_eq!(
         decoder.next_frame(&mut rgb)?.color_type,
         png::ColorType::Rgb
     );
+    assert_eq!(encode(&canvas, area, true)?, rgb);
     assert_eq!(rgb[..9], [255, 0, 0].repeat(3));
     assert_eq!(rgb[9..], [0, 0, 255].repeat(3));
     Ok(())

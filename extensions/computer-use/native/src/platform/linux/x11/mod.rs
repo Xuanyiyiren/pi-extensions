@@ -31,7 +31,12 @@ struct Desktop<'a> {
     watch_pipe: bool,
 }
 
-pub(super) fn execute(req: Request, cancelled: &AtomicBool, serve: bool) -> Result<Vec<u8>> {
+pub(super) fn execute(
+    req: Request,
+    cancelled: &AtomicBool,
+    serve: bool,
+    frames: &crate::pixels::Store,
+) -> Result<Vec<u8>> {
     ensure!(
         req.accessible_window.is_none(),
         "X11 requires a native window guard"
@@ -63,7 +68,11 @@ pub(super) fn execute(req: Request, cancelled: &AtomicBool, serve: bool) -> Resu
         }
         Action::Screenshot(area) => {
             desktop.check_window(req.guard.as_ref())?;
-            return desktop.capture(*area);
+            let bytes = frames.capture(&req, *area, req.pixels.as_ref(), |raw| {
+                desktop.capture(*area, raw)
+            })?;
+            desktop.live()?;
+            return Ok(bytes);
         }
         Action::Window { op } => {
             desktop.manage(req.guard.as_ref().context("Missing window")?, op)?

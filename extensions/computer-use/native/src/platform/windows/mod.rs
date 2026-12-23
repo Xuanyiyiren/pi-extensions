@@ -38,6 +38,7 @@ pub(super) fn execute(
     req: Request,
     cancelled: &Arc<AtomicBool>,
     watch: Option<&crate::pipe::Subscription>,
+    frames: &crate::pixels::Store,
 ) -> Result<Vec<u8>> {
     let session = Session::begin(req.session)?;
     let desktop = Desktop {
@@ -54,6 +55,9 @@ pub(super) fn execute(
         ensure!(after.settle_ms <= 1000, "Invalid settle delay");
         layout(&after.monitors)?;
         capture::check_area(after.area)?;
+        if let Some(plan) = &after.pixels {
+            frames.check_inline(&req, after.area, plan)?;
+        }
         desktop.live()?;
     }
     let mut result = match &req.action {
@@ -67,7 +71,11 @@ pub(super) fn execute(
         }
         Action::Screenshot(area) => {
             check_window(req.guard.as_ref())?;
-            return desktop.capture(*area, vec![]);
+            let bytes = frames.capture(&req, *area, req.pixels.as_ref(), |raw| {
+                desktop.capture(*area, vec![], raw)
+            })?;
+            desktop.live()?;
+            return Ok(bytes);
         }
         Action::ElementBounds { element } => json!(uia::element_bounds(
             &desktop,
@@ -129,17 +137,31 @@ pub(super) fn execute(
         // Foreground alone is not proof of a stable keyboard receiver.
         result["foregroundWindow"] = w.id.into();
     }
-    if let Some(after) = req.after {
-        return (|| -> Result<_> {
+    if let Some(after) = &req.after {
+        // Keep a confirmed dispatch separate from a failed observation. A
+        // broken pipe is still ambiguous and never reaches this reply.
+        let captured = (|| -> Result<_> {
             desktop.wait(after.settle_ms)?;
             layout(&after.monitors)?;
             result["cursor"] = cursor_json()?;
             let mut prefix = serde_json::to_vec(&result)?;
             prefix.push(b'\n');
-            desktop.capture(after.area, prefix)
-        })()
-        .map_err(|e| {
-            anyhow::anyhow!("Action completed but capture failed. Observe before retrying: {e}")
+            if let Some(plan) = &after.pixels {
+                let bytes = frames.capture(&req, after.area, Some(plan), |raw| {
+                    desktop.capture(after.area, vec![], raw)
+                })?;
+                desktop.live()?;
+                prefix.extend(bytes);
+                Ok(prefix)
+            } else {
+                desktop.capture(after.area, prefix, false)
+            }
+        })();
+        return captured.or_else(|error| {
+            result["captureError"] = error.to_string().into();
+            let mut prefix = serde_json::to_vec(&result)?;
+            prefix.push(b'\n');
+            Ok(prefix)
         });
     }
     desktop.live()?;

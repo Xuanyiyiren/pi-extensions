@@ -61,14 +61,15 @@ pub fn worker(
     cancelled: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     _serve: bool,
 ) -> impl Fn(Command, Option<&crate::pipe::Subscription>) -> Result<Vec<u8>> + '_ {
+    let frames = crate::pixels::Store::default();
     move |command, watch| match command {
         #[cfg(target_os = "macos")]
         Command::Desktop(req) => match watch {
             Some(watch) => macos::listen(&req, cancelled, watch),
-            None => macos::execute(*req, cancelled, _serve),
+            None => macos::execute(*req, cancelled, _serve, &frames),
         },
         #[cfg(windows)]
-        Command::Desktop(req) => windows::execute(*req, cancelled, watch),
+        Command::Desktop(req) => windows::execute(*req, cancelled, watch, &frames),
         Command::Browser(query) => crate::browser::execute(query, cancelled),
     }
 }
