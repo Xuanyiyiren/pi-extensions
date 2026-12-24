@@ -1,3 +1,5 @@
+import { createHash, randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import type { ProviderHeaders } from "@earendil-works/pi-ai";
 import { VERSION, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { codexToolsAllowed } from "./auth.ts";
@@ -196,6 +198,62 @@ export class CodexApiClient {
     return parsed as T;
   }
 
+  /** A changed login (even in the same organization) cannot inherit another user's files. */
+  fileScope(): string {
+    return createHash("sha256").update(JSON.stringify([this.rootUrl, this.accountId, this.accessToken])).digest("hex");
+  }
+
+  /** Compare Pi's actual, already resolved Responses request with the current registry login. */
+  matchesRequest(baseUrl: string, apiKey: string | undefined): boolean {
+    return this.rootUrl === resolveCodexApiRoot() && this.rootUrl === resolveCodexApiRoot(baseUrl)
+      && this.accessToken === apiKey && this.accountId === extractCodexAccountId(this.accessToken);
+  }
+
+  /** Codex Files: only create/finalize are authenticated. Never log signed URLs or server bodies. */
+  async uploadFile(bytes: Buffer, extension: string, signal: AbortSignal): Promise<string | undefined> {
+    if (bytes.length > 512 * 1024 * 1024) throw new Error("Codex file exceeds 512 MiB");
+    const deadline = (ms: number) => AbortSignal.any([signal, AbortSignal.timeout(ms)]);
+    let phase = "create";
+    try {
+      const created = await this.post<{
+        file_id: string; upload_url: string; upload_headers?: Record<string, string>;
+      }>("../files", { file_name: `attachment.${extension}`, file_size: bytes.length, use_case: "codex" }, deadline(60_000));
+      const id = created.file_id;
+      if (typeof id !== "string" || !/^[a-zA-Z0-9_-]{1,256}$/.test(id)) throw new Error();
+      phase = "blob upload";
+      const url = new URL(created.upload_url);
+      if (url.protocol !== "https:" || url.username || url.password || url.port || url.hash
+        || !(url.hostname.endsWith(".oaiusercontent.com") || url.hostname.endsWith(".blob.core.windows.net"))) {
+        throw new Error();
+      }
+      const headers = new Headers({ "x-ms-blob-type": "BlockBlob", "x-ms-client-request-id": randomUUID() });
+      for (const [name, value] of Object.entries(created.upload_headers ?? {})) {
+        if (/^(?:x-ms-[\w-]+|content-type|content-md5)$/i.test(name) && typeof value === "string") headers.set(name, value);
+      }
+      signal.throwIfAborted();
+      const response = await this.fetchImpl(url, {
+        method: "PUT", headers, body: bytes as Buffer<ArrayBuffer>,
+        signal: deadline(300_000), credentials: "omit", redirect: "error",
+      });
+      await response.body?.cancel();
+      if (!response.ok) throw new CodexApiError(response.status, "Blob upload failed");
+      phase = "finalize";
+      const finish = deadline(30_000);
+      while (true) {
+        const result = await this.post<{ status: string }>(`../files/${id}/uploaded`, {}, finish);
+        if (result.status === "success") return id;
+        if (result.status !== "retry") throw new Error();
+        await delay(250, undefined, { signal: finish });
+      }
+    } catch (error) {
+      signal.throwIfAborted();
+      const status = error instanceof CodexApiError ? error.status : undefined;
+      // Older deployments without a Files route can still accept inline media.
+      if (phase === "create" && (status === 404 || status === 405 || status === 501)) return undefined;
+      throw new Error(`Codex file ${phase} failed${status ? ` (HTTP ${status})` : ""}.`);
+    }
+  }
+
   async get<T>(path: string, signal?: AbortSignal): Promise<T> {
     return this.request<T>("GET", path, undefined, signal);
   }
@@ -215,8 +273,7 @@ function codexOAuthUnavailable(message?: string): CodexOAuthError {
   return new CodexOAuthError(
     `Codex subscription OAuth is unavailable${message ? `: ${message}` : ""}. `
       + "Run /login openai-codex (OpenAI Codex), then retry. "
-      + "Search, images, usage, and reset credits require this separate Codex login; "
-      + "/login openai supports codex_ask but does not authorize these ChatGPT backend endpoints.",
+      + "These backend endpoints require a separate Codex login; /login openai does not authorize them.",
   );
 }
 
@@ -255,7 +312,9 @@ export async function createCodexApiClient(
   }
   const resolved = await ctx.modelRegistry.getApiKeyAndHeaders(model);
   if (!resolved.ok) throw codexOAuthUnavailable(resolved.error);
-  if (!resolved.apiKey) throw codexOAuthUnavailable();
+  if (!resolved.apiKey || resolved.apiKey.startsWith("sk-") || !ctx.modelRegistry.isUsingOAuth(model)) {
+    throw codexOAuthUnavailable("a current OAuth login is required");
+  }
   const accountId = headerValue(resolved.headers, "chatgpt-account-id")
     ?? extractCodexAccountId(resolved.apiKey);
   const baseUrl = resolved.baseUrl ?? model.baseUrl ?? DEFAULT_CODEX_BASE_URL;

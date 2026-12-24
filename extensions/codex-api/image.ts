@@ -1,13 +1,10 @@
-import type { ImageContent } from "@earendil-works/pi-ai";
-import {
-  collectWorkspaceFile,
-  resolveWorkspaceFiles,
-  type WorkspaceFileSystem,
-} from "@99percentpeople/pi-workspace-files";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { resolveWorkspaceFiles, type WorkspaceFileSystem } from "@99percentpeople/pi-workspace-files";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { stringEnum } from "./schema.ts";
-import { createCodexApiClient } from "./client.ts";
+import { CodexApiError, createCodexApiClient } from "./client.ts";
+import { createFileReferences, shouldUpload } from "./files.ts";
+import { dataUrl, recentConversationImages, workspaceImage, type MediaInput } from "./media.ts";
 import {
   DEFAULT_CODEX_API_CONFIG,
   type CodexApiConfig,
@@ -28,14 +25,6 @@ const ImageQualitySchema = stringEnum(
   ["auto", "low", "medium", "high"],
   "Per-call quality override. Omit to use the /99settings default; override only when the user explicitly asks for a draft or quality level",
 );
-
-const IMAGE_MIME_TYPES: Record<string, string> = {
-  ".gif": "image/gif",
-  ".jpeg": "image/jpeg",
-  ".jpg": "image/jpeg",
-  ".png": "image/png",
-  ".webp": "image/webp",
-};
 
 export type CodexImagePhase =
   | "preparing"
@@ -58,10 +47,6 @@ interface ImageResponse {
   data?: Array<{ b64_json?: unknown }>;
   background?: unknown;
   size?: unknown;
-}
-
-interface ImageReference {
-  image_url: string;
 }
 
 function sanitizeFilePart(value: string): string {
@@ -122,57 +107,6 @@ async function assertDoesNotExist(
   }
 }
 
-async function imageDataUrl(
-  files: WorkspaceFileSystem,
-  path: string,
-  signal?: AbortSignal,
-): Promise<string> {
-  const absolute = files.resolvePath(path);
-  const mimeType = IMAGE_MIME_TYPES[files.extname(absolute).toLowerCase()];
-  if (!mimeType) throw new Error(`Unsupported reference image type: ${path}`);
-  const bytes = await collectWorkspaceFile(
-    await files.readFile(absolute, { signal }),
-    { signal },
-  );
-  return `data:${mimeType};base64,${bytes.toString("base64")}`;
-}
-
-function conversationImageDataUrl(value: ImageContent): string | undefined {
-  if (!value.data || !value.mimeType.toLowerCase().startsWith("image/")) return undefined;
-  if (value.data.startsWith("data:image/")) return value.data;
-  const mimeType = value.mimeType.toLowerCase() === "image/jpg" ? "image/jpeg" : value.mimeType;
-  return `data:${mimeType};base64,${value.data}`;
-}
-
-function imagesFromContent(content: unknown): string[] {
-  if (!Array.isArray(content)) return [];
-  const images: string[] = [];
-  for (const item of content) {
-    if (!item || typeof item !== "object" || (item as { type?: unknown }).type !== "image") continue;
-    const dataUrl = conversationImageDataUrl(item as ImageContent);
-    if (dataUrl) images.push(dataUrl);
-  }
-  return images;
-}
-
-function recentConversationImages(ctx: ExtensionContext, count: number): ImageReference[] {
-  const images: string[] = [];
-  for (const entry of ctx.sessionManager.buildContextEntries()) {
-    if (entry.type === "message" && "content" in entry.message) {
-      images.push(...imagesFromContent(entry.message.content));
-    } else if (entry.type === "custom_message") {
-      images.push(...imagesFromContent(entry.content));
-    }
-  }
-  const selected = images.slice(-count);
-  if (selected.length !== count) {
-    throw new Error(
-      `Requested the last ${count} conversation image${count === 1 ? "" : "s"}, but only ${selected.length} were available`,
-    );
-  }
-  return selected.map((image_url) => ({ image_url }));
-}
-
 function firstImage(response: ImageResponse, format: ImageFormat): Buffer {
   const value = response.data?.[0]?.b64_json;
   if (typeof value !== "string" || !value.trim()) {
@@ -202,6 +136,7 @@ function imagePhaseLabel(phase: CodexImagePhase): string {
 export function registerCodexImageTool(
   pi: ExtensionAPI,
   getConfig: () => CodexApiConfig = () => DEFAULT_CODEX_API_CONFIG,
+  fileReferences = createFileReferences(pi),
 ): void {
   pi.registerTool({
     name: "codex_image",
@@ -282,20 +217,17 @@ export function registerCodexImageTool(
       update("preparing");
       await assertDoesNotExist(files, savedPath, signal);
       update("authenticating");
-      const client = await createCodexApiClient(ctx, {
-        allowOtherProviders: config.allowOtherProviders,
-      });
-      let images: ImageReference[] | undefined;
+      const auth = { allowOtherProviders: config.allowOtherProviders };
+      const client = await createCodexApiClient(ctx, auth);
+      let inputs: MediaInput[] = [];
       if (references.length > 0) {
         update("reading-references");
-        images = await Promise.all(
-          references.map(async (path) => ({ image_url: await imageDataUrl(files, path, signal) })),
-        );
+        inputs = await Promise.all(references.map((path) => workspaceImage(files, path, signal)));
       } else if (recentImageCount !== undefined) {
         update("reading-references");
-        images = recentConversationImages(ctx, recentImageCount);
+        inputs = recentConversationImages(ctx, recentImageCount);
       }
-      if (gif && images?.some(({ image_url }) => /^data:image\/gif[;,]/i.test(image_url))) {
+      if (gif && inputs.some(({ mimeType }) => mimeType === "image/gif")) {
         throw new Error("For GIF edits, provide the frames as a regular still-image sprite sheet, not a GIF reference");
       }
       const background = params.transparent_background === undefined
@@ -312,10 +244,25 @@ export function registerCodexImageTool(
         quality,
         size,
       };
+      const refs = inputs.some(shouldUpload) ? fileReferences.forClient(ctx, client) : undefined;
+      const ids = refs ? await refs.ids(client, "images/edits", inputs, signal) : [];
+      if (refs && fileReferences.forClient(ctx, await createCodexApiClient(ctx, auth)) !== refs) {
+        throw new Error("Codex login or workspace session changed while preparing image references.");
+      }
+      const images = inputs.map((input, i) => ids[i] ? { file_id: ids[i] } : { image_url: dataUrl(input) });
       update("generating");
-      const response = images === undefined
-        ? await client.post<ImageResponse>("images/generations", request, signal)
-        : await client.post<ImageResponse>("images/edits", { ...request, images }, signal);
+      let response: ImageResponse;
+      try {
+        response = operation === "generate"
+          ? await client.post<ImageResponse>("images/generations", request, signal)
+          : await client.post<ImageResponse>("images/edits", { ...request, images }, signal);
+      } catch (error) {
+        if (error instanceof CodexApiError) {
+          const rejection = refs?.rejection("images/edits", ids, error.message);
+          if (rejection) throw new Error(rejection);
+        }
+        throw error;
+      }
       const bytes = firstImage(response, format);
       update("saving");
       await files.mkdir(files.dirname(savedPath), { signal });

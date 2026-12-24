@@ -2,7 +2,7 @@
   "name": "@99percentpeople/pi-codex-api",
   "version": "0.7.0",
   "private": true,
-  "description": "Expose Codex subscription text, vision, image, search, Fast, and usage APIs to Pi",
+  "description": "Add native audio and file references to Pi's Codex model, with subscription search, images, Fast and usage",
   "type": "module",
   "scripts": {
     "build": "bun run ../../scripts/build-package.ts"
@@ -31,8 +31,7 @@
     "coding-agent",
     "codex",
     "chatgpt",
-    "multilingual",
-    "second-opinion",
+    "audio-input",
     "image-generation",
     "web-search"
   ],

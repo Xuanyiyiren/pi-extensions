@@ -6,6 +6,7 @@ import {
   registerCodexCitationRendering,
 } from "../extensions/codex-api/citations.ts";
 import { compactCodexSearchSources } from "../extensions/codex-api/search-display.ts";
+import { createFileReferences } from "../extensions/codex-api/files.ts";
 import { EventEmitter } from "node:events";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -57,12 +58,10 @@ import {
   maskCodexEmail,
   parseCodexAccountInfo,
   parseCodexRedeemCredits,
-  registerCodexAskTool,
   registerCodexImageTool,
   registerCodexSearchTool,
   registerCodexUsageAndFast,
   resolveCodexApiRoot,
-  resolveCodexAskModel,
   resolveSearchMode,
   RESPONSE_VERBOSITY_LABELS,
   saveCodexApiConfig,
@@ -435,62 +434,8 @@ test("codex_image preserves a destination created while generation was in flight
   }
 });
 
-test("codex_ask resolves models from Pi's existing model registry", () => {
-  const first = {
-    id: "gpt-codex-first",
-    name: "Codex First",
-    api: "openai-codex-responses",
-    provider: "openai-codex",
-    baseUrl: "https://chatgpt.com/backend-api",
-    reasoning: true,
-    input: ["text"],
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: 128000,
-    maxTokens: 8192,
-  };
-  const second = { ...first, id: "gpt-codex-second", input: ["text", "image"] };
-  const ctx = context(process.cwd()) as any;
-  ctx.model = { id: "other-model", provider: "anthropic" };
-  ctx.modelRegistry = {
-    getModelsOfType: (type: string) => {
-      assert.equal(type, "chat");
-      return [first, second];
-    },
-    getProvider: () => ({}),
-    isUsingOAuth: () => true,
-  };
-
-  assert.throws(() => resolveCodexAskModel(ctx, true), /Multiple ChatGPT subscription models/);
-  ctx.modelRegistry.getProvider = () => ({ getDefaultModelId: () => second.id });
-  assert.equal(resolveCodexAskModel(ctx, true), second);
-  assert.equal(resolveCodexAskModel(ctx, true, undefined, {
-    defaultProvider: first.provider, defaultModel: first.id,
-  }), first);
-  assert.equal(resolveCodexAskModel(ctx, true, "gpt-codex-second").id, "gpt-codex-second");
-  assert.throws(
-    () => resolveCodexAskModel(ctx, true, "missing-model"),
-    /Pi's model list/,
-  );
-  assert.throws(
-    () => resolveCodexAskModel(ctx, false),
-    /active openai-codex model.*Other providers/,
-  );
-
-  ctx.model = second;
-  assert.equal(resolveCodexAskModel(ctx, false).id, "gpt-codex-second");
-});
-
-test("codex_ask validates the provider's minimum output cap through Pi", () => {
-  const tool = toolRegistry(registerCodexAskTool);
-  const validate = (max_output_tokens: number) => validateToolArguments(tool, {
-    id: "ask-limit", name: tool.name, arguments: { prompt: "Test", max_output_tokens },
-  });
-  assert.throws(() => validate(15), /max_output_tokens/);
-  assert.equal(validate(16).max_output_tokens, 16);
-});
-
 test("Codex tool manager toggles tools and blocks disabled calls", async () => {
-  let activeTools = ["read", "codex_search", "codex_ask"];
+  let activeTools = ["read", "codex_search"];
   const activeToolUpdates: string[][] = [];
   const pi = {
     getActiveTools: () => [...activeTools],
@@ -502,17 +447,15 @@ test("Codex tool manager toggles tools and blocks disabled calls", async () => {
   const toolFeatures = [
     { toolName: "codex_search", isEnabled: (config: typeof DEFAULT_CODEX_API_CONFIG) => config.searchEnabled },
     { toolName: "codex_image", isEnabled: (config: typeof DEFAULT_CODEX_API_CONFIG) => config.imageEnabled },
-    { toolName: "codex_ask", isEnabled: (config: typeof DEFAULT_CODEX_API_CONFIG) => config.askEnabled },
   ];
 
   const initiallyDisabled = {
     ...DEFAULT_CODEX_API_CONFIG,
     searchEnabled: false,
-    askEnabled: true,
   };
   disableUnavailableCodexTools(pi, initiallyDisabled, toolFeatures);
-  assert.deepEqual(activeTools, ["read", "codex_ask"]);
-  assert.deepEqual(activeToolUpdates, [["read", "codex_ask"]]);
+  assert.deepEqual(activeTools, ["read"]);
+  assert.deepEqual(activeToolUpdates, [["read"]]);
 
   // Enabling a tool from settings adds only that tool; startup does not
   // override a user's narrower initial tool selection by adding Image.
@@ -522,13 +465,12 @@ test("Codex tool manager toggles tools and blocks disabled calls", async () => {
     { ...initiallyDisabled, searchEnabled: true },
     toolFeatures,
   );
-  assert.deepEqual(activeTools, ["read", "codex_ask", "codex_search"]);
+  assert.deepEqual(activeTools, ["read", "codex_search"]);
   const searchEnabled = { ...initiallyDisabled, searchEnabled: true };
   const modelToolsDisabled = {
     ...searchEnabled,
     searchEnabled: false,
     imageEnabled: false,
-    askEnabled: false,
   };
   applyCodexToolFeatureChanges(pi, searchEnabled, modelToolsDisabled, toolFeatures);
   assert.deepEqual(activeTools, ["read"]);
@@ -546,20 +488,19 @@ test("Codex tool manager toggles tools and blocks disabled calls", async () => {
     updateConfig: (next) => { config = next; },
   });
   assert.equal(panel.title, "Codex Tools");
-  assert.equal(codexFeatureSummary(config), "2/3 On");
+  assert.equal(codexFeatureSummary(config), "2/2 On");
   assert.deepEqual(
     panel.settings().map((setting) => [setting.label, setting.currentValue]),
     [
       ["Search", "On"],
       ["Image", "On"],
-      ["Ask Codex", "Off"],
     ],
   );
   panel.onChange?.("searchEnabled", "Off", context(process.cwd()));
   panel.onChange?.("fastMode", "On", context(process.cwd()));
   assert.equal(config.searchEnabled, false);
   assert.equal(config.fastMode, false, "non-tool settings are ignored by the tool submenu");
-  assert.equal(panel.currentValue?.(), "1/3 On");
+  assert.equal(panel.currentValue?.(), "1/2 On");
 
   const disabledSearch = toolRegistry((toolPi) => registerCodexSearchTool(
     toolPi,
@@ -590,172 +531,6 @@ test("Codex tool manager toggles tools and blocks disabled calls", async () => {
     ),
     /codex_image is disabled.*Tools/,
   );
-
-  const disabledAsk = toolRegistry((toolPi) => registerCodexAskTool(
-    toolPi,
-    () => ({ ...DEFAULT_CODEX_API_CONFIG, askEnabled: false }),
-  ));
-  await assert.rejects(
-    () => disabledAsk.execute(
-      "disabled-ask",
-      { prompt: "example" },
-      undefined,
-      undefined,
-      context(process.cwd()),
-    ),
-    /codex_ask is disabled.*Tools/,
-  );
-});
-
-test("codex_ask delegates standalone text and vision requests with explicit controls", async () => {
-  const temporary = await mkdtemp(join(tmpdir(), "pi-codex-ask-"));
-  const inputPath = join(temporary, "diagram.png");
-  await writeFile(inputPath, Buffer.from("image bytes"));
-  let completion: { model: any; context: any; options: any } | undefined;
-  const observer = { onResponse() {}, onProviderStreamEvent() {} };
-  const tool = toolRegistry((pi) => registerCodexAskTool(
-    pi,
-    () => ({
-      ...DEFAULT_CODEX_API_CONFIG,
-      askEnabled: true,
-      allowOtherProviders: true,
-      fastMode: true,
-      responseVerbosity: "medium",
-    }),
-    () => observer,
-  ));
-  try {
-    const codexModel = {
-      id: "gpt-5.6-sol",
-      name: "GPT-5.6-Sol",
-      api: "openai-codex-responses",
-      provider: "openai-codex",
-      baseUrl: "https://chatgpt.com/backend-api",
-      reasoning: true,
-      thinkingLevelMap: { xhigh: "xhigh" },
-      input: ["text", "image"],
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      contextWindow: 272000,
-      maxTokens: 128000,
-    };
-    const ctx = otherProviderContext(temporary) as any;
-    ctx.modelRegistry = {
-      getModelsOfType: () => [codexModel],
-      isUsingOAuth: (model: { provider?: string }) => model.provider === "openai-codex",
-      getApiKeyAndHeaders: async () => ({ ok: true, apiKey: jwt() }),
-      complete: async (model: any, requestContext: any, options: any) => {
-        completion = { model, context: requestContext, options };
-        return {
-          role: "assistant",
-          content: [{ type: "text", text: "This is Codex's standalone answer." }],
-          provider: "openai-codex",
-          model: model.id,
-          stopReason: "stop",
-          timestamp: Date.now(),
-          usage: {
-            input: 120,
-            output: 20,
-            cacheRead: 0,
-            cacheWrite: 0,
-            totalTokens: 140,
-            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-          },
-        };
-      },
-    };
-    const updates: any[] = [];
-    const result = await tool.execute(
-      "ask-call",
-      {
-        prompt: "Analyze this image and reply concisely.",
-        model: "gpt-5.6-sol",
-        reasoning: "xhigh",
-        verbosity: "high",
-        image_paths: [inputPath],
-        max_output_tokens: 4096,
-      },
-      undefined,
-      (update) => updates.push(update),
-      ctx,
-    );
-    assert.equal(completion?.model.id, "gpt-5.6-sol");
-    assert.equal(completion?.context.systemPrompt.includes("standalone request"), true);
-    assert.equal(completion?.context.messages[0].content[0].text, "Analyze this image and reply concisely.");
-    assert.equal(completion?.context.messages[0].content[1].mimeType, "image/png");
-    assert.equal(completion?.context.messages[0].content[1].data, Buffer.from("image bytes").toString("base64"));
-    assert.equal(completion?.options.reasoningEffort, "xhigh");
-    assert.equal(completion?.options.textVerbosity, "high");
-    assert.equal(completion?.options.serviceTier, "priority");
-    assert.equal(completion?.options.maxTokens, 4096);
-    assert.equal(completion?.options.cacheRetention, "none");
-    assert.equal(typeof completion?.options.sessionId, "string");
-    assert.deepEqual(result.content, [{ type: "text", text: "This is Codex's standalone answer." }]);
-    assert.equal((result.details as any).model, "gpt-5.6-sol");
-    assert.equal((result.details as any).imageCount, 1);
-    assert.equal("prompt" in (result.details as any), false);
-    assert.equal(result.usage?.totalTokens, 140);
-    assert.equal(completion?.options.onResponse, observer.onResponse);
-    assert.equal(completion?.options.onProviderStreamEvent, observer.onProviderStreamEvent);
-    assert.deepEqual(
-      updates.map((update) => update.details.phase),
-      ["selecting-model", "reading-images", "asking"],
-    );
-
-    const collapsed = render(tool.renderResult!(
-      result,
-      { expanded: false, isPartial: false },
-      plainTheme,
-      renderContext(false),
-    ));
-    assert.match(collapsed, /This is Codex's standalone answer/);
-    assert.match(collapsed, /Codex answered with gpt-5\.6-sol/);
-    assert.doesNotMatch(collapsed, /to expand/);
-
-    const longResult = {
-      ...result,
-      content: [{ type: "text" as const, text: `Preview starts here ${"Long answer content. ".repeat(60)}` }],
-      details: { ...(result.details as any), outputChars: 488 },
-    };
-    initTheme("dark", false);
-    const longCollapsed = render(tool.renderResult!(
-      longResult,
-      { expanded: false, isPartial: false },
-      plainTheme,
-      renderContext(false),
-    ));
-    assert.match(longCollapsed, /^\n?Preview starts here/);
-    assert.match(longCollapsed, /…\nCodex answered with gpt-5\.6-sol · 488 chars/);
-    assert.match(longCollapsed, /configured-key to expand/);
-    assert.ok(Array.from(longCollapsed.split("\n")[0]).length <= 320);
-    const unbound = render(tool.renderResult!(
-      longResult, { expanded: false, isPartial: false }, plainTheme,
-      renderContext(false, { keyText: () => "" }),
-    ));
-    assert.match(unbound, /488 chars/);
-    assert.doesNotMatch(unbound, /to expand|\(\)/);
-
-    const expanded = render(tool.renderResult!(
-      result,
-      { expanded: true, isPartial: false },
-      plainTheme,
-      renderContext(true),
-    ));
-    assert.match(expanded, /This is Codex's standalone answer/);
-
-    const disabled = otherProviderContext(temporary);
-    await assert.rejects(
-      () => toolRegistry((pi) => registerCodexAskTool(pi, () => ({ ...DEFAULT_CODEX_API_CONFIG, askEnabled: true }))).execute(
-        "disabled-ask",
-        { prompt: "Ask Codex" },
-        undefined,
-        undefined,
-        disabled,
-      ),
-      /active openai-codex model.*Other providers/,
-    );
-  } finally {
-    await rm(temporary, { recursive: true, force: true });
-  }
 });
 
 test("codex_image generates, edits, saves PNGs, and returns image content", async () => {
@@ -991,6 +766,201 @@ test("codex_image generates, edits, saves PNGs, and returns image content", asyn
     globalThis.fetch = originalFetch;
     await rm(temporary, { recursive: true, force: true });
   }
+});
+
+test("Codex edits reuse uploaded bytes across paths and recent images, not overwrites, sessions or logins", async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-codex-files-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const raw = Buffer.alloc(1024 * 1024, 5);
+  const path = join(cwd, "private-name.png");
+  await writeFile(path, raw);
+  const ctx = context(cwd);
+  let account = "acct-test";
+  let session = "session-one";
+  ctx.sessionManager.getSessionId = () => session;
+  ctx.modelRegistry.getApiKeyAndHeaders = async () => ({ ok: true, apiKey: jwt(account), headers: { "x-custom": "private" } });
+  const edits: any[] = [];
+  let creates = 0, puts = 0, finalizes = 0;
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    const request = new Request(url, init);
+    assert.equal(request.redirect, "error");
+    if (request.method === "PUT") {
+      assert.equal(request.url, "https://files.oaiusercontent.com/blob?sig=test");
+      assert.equal(request.credentials, "omit");
+      for (const name of ["authorization", "chatgpt-account-id", "x-custom", "cookie"]) assert.ok(!request.headers.has(name));
+      assert.equal(request.headers.get("x-ms-blob-type"), "BlockBlob");
+      assert.equal(request.headers.get("x-ms-version"), "test");
+      const bytes = Buffer.from(await request.arrayBuffer());
+      assert.ok(bytes.equals(raw));
+      puts++;
+      return new Response(null, { status: 201 });
+    }
+    assert.equal(request.headers.get("authorization"), `Bearer ${jwt(account)}`);
+    assert.equal(request.headers.get("chatgpt-account-id"), account);
+    const body = await request.json();
+    if (request.url === "https://chatgpt.com/backend-api/files") {
+      assert.deepEqual(body, { file_name: "attachment.png", file_size: raw.length, use_case: "codex" });
+      return Response.json({
+        file_id: `file-${++creates}`, upload_url: "https://files.oaiusercontent.com/blob?sig=test",
+        upload_headers: { "x-ms-version": "test", authorization: "forbidden", cookie: "forbidden" },
+      });
+    }
+    if (request.url.endsWith("/uploaded")) {
+      assert.equal(request.url, `https://chatgpt.com/backend-api/files/file-${creates}/uploaded`);
+      assert.deepEqual(body, {});
+      return Response.json({ status: ++finalizes === 1 ? "retry" : "success" });
+    }
+    assert.equal(request.url, "https://chatgpt.com/backend-api/codex/images/edits");
+    assert.ok(JSON.stringify(body).length < 512, "no inline megabyte in an edit request");
+    edits.push(body.images);
+    return Response.json({ data: [{ b64_json: PNG_FIXTURE }] });
+  });
+  const tool = toolRegistry(registerCodexImageTool);
+  const edit = (id: string, args: object = { referenced_paths: [path] }) => tool.execute(
+    id, { prompt: "Edit", ...args }, undefined, undefined, ctx,
+  );
+  const result = await edit("one", { referenced_paths: [path, path] });
+  assert.doesNotMatch(JSON.stringify(result), /file-1|private-name|sig=test/);
+  ctx.sessionManager.buildContextEntries = () => [{ type: "custom_message", content: [
+    { type: "image", mimeType: "image/png", data: `data:image/png;base64,${raw.toString("base64")}` },
+  ] }] as any;
+  await edit("recent", { num_last_images_to_include: 1 });
+  raw[raw.length - 1]++;
+  await writeFile(path, raw);
+  await edit("changed");
+  session = "session-two";
+  await edit("session");
+  account = "acct-other";
+  await edit("account");
+  assert.deepEqual(edits.map((images) => images.map((part: any) => part.file_id)), [
+    ["file-1", "file-1"], ["file-1"], ["file-2"], ["file-3"], ["file-4"],
+  ]);
+  assert.deepEqual([creates, puts, finalizes], [4, 4, 5]);
+  await rm(path);
+  await assert.rejects(edit("missing"), /ENOENT/);
+  assert.equal(edits.length, 5, "a cached ID is not permission to read a missing file");
+});
+
+test("Codex file uploads fail closed on unsafe locations, invalid IDs, cancellation or failed storage", async () => {
+  let url = "https://files.oaiusercontent.com/blob?sig=secret";
+  let id = "file-test";
+  let puts = 0;
+  let finalize = false;
+  const client = new CodexApiClient({
+    accessToken: jwt(), accountId: "acct-123",
+    fetch: async (input, init) => {
+      if (String(input).endsWith("/files")) return Response.json({ file_id: id, upload_url: url });
+      if (init?.method === "PUT") {
+        puts++;
+        return new Response("sig=secret", { status: finalize ? 200 : 503 });
+      }
+      return Response.json({ status: "failed", error_message: "sig=secret" });
+    },
+  });
+  const upload = (signal = new AbortController().signal) => client.uploadFile(Buffer.from("test"), "png", signal);
+  await assert.rejects(upload(AbortSignal.abort()), { name: "AbortError" });
+  id = "../other";
+  await assert.rejects(upload(), /^Error: Codex file create failed\.$/);
+  id = "file-test";
+  const withUser = new URL(url);
+  withUser.username = "test";
+  for (url of ["http://files.oaiusercontent.com/", "https://files.oaiusercontent.com.example.com/", "https://files.oaiusercontent.com:8000/",
+    withUser.href, "https://192.0.2.1/", "https://chatgpt.com/backend-api/files"]) {
+    await assert.rejects(upload(), /^Error: Codex file blob upload failed\.$/);
+  }
+  assert.equal(puts, 0);
+  url = "https://files.oaiusercontent.com/blob?sig=secret";
+  await assert.rejects(upload(), /^Error: Codex file blob upload failed \(HTTP 503\)\.$/);
+  finalize = true;
+  await assert.rejects(upload(), /^Error: Codex file finalize failed\.$/);
+  assert.equal(puts, 2);
+});
+
+test("Codex uploads isolate concurrent cancellation, expire, and drop pending files on session shutdown", async (t) => {
+  const events = new EventEmitter();
+  const select = createFileReferences({ on: events.on.bind(events) } as unknown as ExtensionAPI);
+  const client = new CodexApiClient({ accessToken: jwt(), accountId: "acct-123" });
+  const ctx = context("/local/workspace");
+  const input = [{ mimeType: "image/png", data: Buffer.alloc(256 * 1024) }];
+  const jobs: Array<{ signal: AbortSignal; resolve: (id: string) => void }> = [];
+  t.mock.method(client, "uploadFile", async (_bytes, _ext, signal: AbortSignal) => new Promise<string>((resolve, reject) => {
+    jobs.push({ signal, resolve });
+    signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+  }));
+  const load = (signal?: AbortSignal) => select.forClient(ctx, client).ids(client, "responses", input, signal);
+  const caller = new AbortController();
+  const first = load(caller.signal);
+  const second = load();
+  caller.abort();
+  await assert.rejects(first, { name: "AbortError" });
+  assert.equal(jobs.length, 1);
+  assert.equal(jobs[0].signal.aborted, false);
+  jobs[0].resolve("file-1");
+  assert.deepEqual(await second, ["file-1"]);
+  assert.deepEqual(await load(), ["file-1"]);
+  const later = Date.now() + 31 * 60_000;
+  t.mock.method(Date, "now", () => later);
+  const last = new AbortController();
+  const expired = load(last.signal);
+  last.abort();
+  await assert.rejects(expired, { name: "AbortError" });
+  assert.equal(jobs[1].signal.aborted, true);
+  const pending = load();
+  events.emit("session_shutdown");
+  await assert.rejects(pending, { name: "AbortError" });
+  assert.equal(jobs[2].signal.aborted, true);
+  events.emit("session_start");
+  const fresh = load();
+  jobs[3].resolve("file-4");
+  assert.deepEqual(await fresh, ["file-4"]);
+  select.accountChanged(client.accountId);
+  assert.deepEqual(await load(), ["file-4"]);
+  select.accountChanged();
+  const relogin = load();
+  select.accountChanged("another-login");
+  await assert.rejects(relogin, { name: "AbortError" });
+  assert.equal(jobs[4].signal.aborted, true);
+  assert.equal(jobs.length, 5);
+});
+
+test("Codex edits fall back only for a missing Files route or a new call after a rejected reference", async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-reference-errors-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const ctx = context(cwd);
+  const data = Buffer.alloc(300_000, 1).toString("base64");
+  ctx.sessionManager.buildContextEntries = () => [{ type: "custom_message", content: [{ type: "image", mimeType: "image/png", data }] }] as any;
+  let status = 404;
+  const sent: string[] = [];
+  t.mock.method(globalThis, "fetch", async (input, init) => {
+    if (String(input).endsWith("/files")) {
+      sent.push("create");
+      return Response.json({ file_id: "file-test", upload_url: "https://files.oaiusercontent.com/blob" }, { status });
+    }
+    if (init?.method === "PUT") return new Response(null);
+    if (String(input).endsWith("/uploaded")) return Response.json({ status: "success" });
+    const { images } = JSON.parse(String(init?.body));
+    if (images[0].file_id) {
+      sent.push("reference");
+      return Response.json({ error: { message: "Invalid input: Unknown `file_id` in input content." } }, { status: 400 });
+    }
+    sent.push("inline");
+    assert.ok(images[0].image_url === `data:image/png;base64,${data}`);
+    return Response.json({ data: [{ b64_json: PNG_FIXTURE }] });
+  });
+  const tool = toolRegistry(registerCodexImageTool);
+  const run = (id: string) => tool.execute(id, { prompt: "Edit", num_last_images_to_include: 1 }, undefined, undefined, ctx);
+  await run("missing");
+  await run("missing-again");
+  assert.deepEqual(sent.splice(0), ["create", "inline", "inline"]);
+  ctx.sessionManager.getSessionId = () => "new-session";
+  status = 403;
+  await assert.rejects(run("denied"), /file create failed \(HTTP 403\)/);
+  assert.deepEqual(sent.splice(0), ["create"], "no inline bypass of a denied upload");
+  status = 200;
+  await assert.rejects(run("rejected"), /No automatic retry/);
+  assert.deepEqual(sent.splice(0), ["create", "reference"]);
+  await run("manual");
+  assert.deepEqual(sent, ["inline"]);
 });
 
 test("codex_image lets the AI choose background and GIF per call with default settings", async (t) => {
@@ -1508,11 +1478,10 @@ test("codex_search sends official commands and subscription search settings", as
   }
 });
 
-test("all Codex tools expose provider-compatible string enums, including image and ask", () => {
+test("both Codex tools expose provider-compatible string enums", () => {
   const tools = [
     toolRegistry((pi) => registerCodexSearchTool(pi, () => DEFAULT_CODEX_API_CONFIG)),
     toolRegistry((pi) => registerCodexImageTool(pi)),
-    toolRegistry((pi) => registerCodexAskTool(pi)),
   ];
   const inspect = (value: unknown): void => {
     if (!value || typeof value !== "object") return;
@@ -1523,8 +1492,6 @@ test("all Codex tools expose provider-compatible string enums, including image a
   for (const tool of tools) inspect(JSON.parse(JSON.stringify(tool.parameters)));
   for (const [tool, field, values] of [
     [tools[1], "quality", ["auto", "low", "medium", "high"]],
-    [tools[2], "reasoning", ["off", "minimal", "low", "medium", "high", "xhigh", "max"]],
-    [tools[2], "verbosity", ["auto", "low", "medium", "high"]],
   ] as const) {
     for (const parameters of [tool.parameters, JSON.parse(JSON.stringify(tool.parameters))]) {
       const validate = (args: Record<string, unknown>) => validateToolArguments(
@@ -3995,10 +3962,11 @@ test("Codex usage watches auth.json for account switches and ignores stale reque
   const temporary = await mkdtemp(join(tmpdir(), "pi-codex-auth-watch-"));
   const authPath = join(temporary, "auth.json");
   await writeFile(authPath, JSON.stringify({ account: "a" }));
+  const changes: Array<string | undefined> = [];
   const handle = registerCodexUsageAndFast(pi, {
     getConfig: () => DEFAULT_CODEX_API_CONFIG,
     updateConfig: () => {},
-  }, { authPath });
+  }, { authPath, onAccountChange: (id) => changes.push(id) });
 
   const tokenA = jwt("acct-a");
   const tokenB = jwt("acct-b");
@@ -4090,6 +4058,7 @@ test("Codex usage watches auth.json for account switches and ignores stale reque
     }
     assert.deepEqual(handle.getSnapshots(), []);
     assert.equal(statuses.at(-1), undefined);
+    assert.deepEqual(changes, ["acct-a", "acct-b", undefined], "invalidate references on account switch and logout");
 
     handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "quit" }, ctx);
     const refreshesAtShutdown = registryRefreshes;
@@ -4108,7 +4077,7 @@ test("Codex usage watches auth.json for account switches and ignores stale reque
 test("Codex API config normalizes, saves, and reloads", async () => {
   assert.equal(DEFAULT_CODEX_API_CONFIG.searchMode, "auto");
   assert.equal(DEFAULT_CODEX_API_CONFIG.responseVerbosity, "auto");
-  assert.equal(DEFAULT_CODEX_API_CONFIG.askEnabled, false);
+  assert.deepEqual(normalizeCodexApiConfig({ askEnabled: true }), DEFAULT_CODEX_API_CONFIG);
   assert.deepEqual(RESPONSE_VERBOSITY_LABELS, {
     auto: "Model default",
     low: "Low",
@@ -4139,7 +4108,6 @@ test("Codex API config normalizes, saves, and reloads", async () => {
     responseVerbosity: "high",
     searchEnabled: false,
     imageEnabled: false,
-    askEnabled: false,
     allowOtherProviders: true,
     searchMode: "live",
     searchContextSize: "high",
@@ -4150,7 +4118,6 @@ test("Codex API config normalizes, saves, and reloads", async () => {
     responseVerbosity: "high",
     searchEnabled: false,
     imageEnabled: false,
-    askEnabled: false,
     allowOtherProviders: true,
     searchMode: "live",
     searchContextSize: "high",
@@ -4179,7 +4146,6 @@ test("Codex API config normalizes, saves, and reloads", async () => {
       responseVerbosity: "medium",
       searchEnabled: false,
       imageEnabled: true,
-      askEnabled: false,
       allowOtherProviders: true,
       searchMode: "indexed",
       searchContextSize: "low",
@@ -4192,7 +4158,6 @@ test("Codex API config normalizes, saves, and reloads", async () => {
       responseVerbosity: "medium",
       searchEnabled: false,
       imageEnabled: true,
-      askEnabled: false,
       allowOtherProviders: true,
       searchMode: "indexed",
       searchContextSize: "low",

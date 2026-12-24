@@ -59,7 +59,7 @@ export interface CodexSettingsController {
   updateConfig(config: CodexApiConfig, ctx: ExtensionContext): void;
 }
 
-type CodexFeatureId = "searchEnabled" | "imageEnabled" | "askEnabled";
+type CodexFeatureId = "searchEnabled" | "imageEnabled";
 
 interface CodexFeatureDefinition {
   id: CodexFeatureId;
@@ -77,11 +77,6 @@ const CODEX_FEATURES: readonly CodexFeatureDefinition[] = [
     id: "imageEnabled",
     label: "Image",
     description: "Expose codex_image; generation and editing require openai-codex OAuth",
-  },
-  {
-    id: "askEnabled",
-    label: "Ask Codex",
-    description: "Expose codex_ask for standalone text or vision through openai ChatGPT OAuth or openai-codex OAuth",
   },
 ];
 
@@ -150,7 +145,7 @@ export function registerCodexApiSettings(
         {
           id: "responseVerbosity",
           label: "Answer detail",
-          description: "Override ChatGPT subscription verbosity for normal replies and codex_ask",
+          description: "Override ChatGPT subscription verbosity for the current model",
           currentValue: RESPONSE_VERBOSITY_LABELS[config.responseVerbosity],
           values: Object.values(RESPONSE_VERBOSITY_LABELS),
         },

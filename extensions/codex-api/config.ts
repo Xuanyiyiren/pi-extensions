@@ -16,7 +16,6 @@ export interface CodexApiConfig {
   responseVerbosity: CodexResponseVerbosity;
   searchEnabled: boolean;
   imageEnabled: boolean;
-  askEnabled: boolean;
   allowOtherProviders: boolean;
   searchMode: CodexSearchMode;
   searchContextSize: CodexSearchContextSize;
@@ -34,7 +33,6 @@ export const DEFAULT_CODEX_API_CONFIG: CodexApiConfig = {
   responseVerbosity: "auto",
   searchEnabled: true,
   imageEnabled: true,
-  askEnabled: false,
   allowOtherProviders: false,
   searchMode: "auto",
   searchContextSize: "medium",
@@ -66,9 +64,6 @@ export function normalizeCodexApiConfig(value: unknown): CodexApiConfig {
     imageEnabled: typeof input.imageEnabled === "boolean"
       ? input.imageEnabled
       : DEFAULT_CODEX_API_CONFIG.imageEnabled,
-    askEnabled: typeof input.askEnabled === "boolean"
-      ? input.askEnabled
-      : DEFAULT_CODEX_API_CONFIG.askEnabled,
     allowOtherProviders: typeof input.allowOtherProviders === "boolean"
       ? input.allowOtherProviders
       : DEFAULT_CODEX_API_CONFIG.allowOtherProviders,

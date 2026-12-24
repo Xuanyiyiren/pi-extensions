@@ -29,7 +29,7 @@ capabilities you need.
 | Extension | npm | What it adds |
 | --- | --- | --- |
 | [Background Tasks](extensions/background-tasks/README.md) | [![background-tasks](https://img.shields.io/npm/v/%4099percentpeople%2Fpi-background-tasks?label=background-tasks)](https://www.npmjs.com/package/@99percentpeople/pi-background-tasks) | Pipe and PTY background tasks with attach, logs, waits, input, signals, and local or SSH-backed execution |
-| [Codex API](extensions/codex-api/README.md) | [![codex-api](https://img.shields.io/npm/v/%4099percentpeople%2Fpi-codex-api?label=codex-api)](https://www.npmjs.com/package/@99percentpeople/pi-codex-api) | ChatGPT OAuth delegation, image generation, search, live Codex quota, and Fast mode |
+| [Codex API](extensions/codex-api/README.md) | [![codex-api](https://img.shields.io/npm/v/%4099percentpeople%2Fpi-codex-api?label=codex-api)](https://www.npmjs.com/package/@99percentpeople/pi-codex-api) | Native Astra audio, media reuse, image generation, search, live Codex quota, and Fast mode |
 | [Computer Use](extensions/computer-use/README.md) | [![computer-use](https://img.shields.io/npm/v/%4099percentpeople%2Fpi-computer-use?label=computer-use)](https://www.npmjs.com/package/@99percentpeople/pi-computer-use) | Control a local or remote desktop and verify changes with screenshots or Windows UI Automation |
 | [Cursor Effect](extensions/cursor-effect/README.md) | [![cursor-effect](https://img.shields.io/npm/v/%4099percentpeople%2Fpi-cursor-effect?label=cursor-effect)](https://www.npmjs.com/package/@99percentpeople/pi-cursor-effect) | Configurable status cursor effects, elapsed time, output tokens, and throughput metrics |
 | [PowerShell Adapter](extensions/pwsh-adapter/README.md) | [![pwsh-adapter](https://img.shields.io/npm/v/%4099percentpeople%2Fpi-pwsh-adapter?label=pwsh-adapter)](https://www.npmjs.com/package/@99percentpeople/pi-pwsh-adapter) | PowerShell 7 or Windows PowerShell 5.1 for Pi's shell and background tasks on Windows |
@@ -252,29 +252,29 @@ Use a ChatGPT Codex subscription from Pi without an API key.
 
 | Tool or command | Purpose |
 | --- | --- |
-| `codex_ask` | Delegate a standalone text or vision request, optionally with a strict JSON output schema |
+| `read` | Listen to audio files in the current conversation with `openai-codex/gpt-6.3-astra` |
 | `codex_image` | Generate or edit images with AI-selected backgrounds and PNG or short GIF output, without overwriting files |
 | `codex_search` | Search the web, papers or images, filter sources, navigate pages, capture PDFs, and query finance, weather, sports or time |
 | `/codex` or `/codex usage` | Refresh quota, plan information, and reset cards |
 | `/codex redeem` | Confirm and redeem an available reset card |
 
-Codex API **0.7.0 requires Pi 1.11.0 or newer**. `codex_ask` supports both
-`/login openai` → **Sign in with ChatGPT** and `/login openai-codex` → **OpenAI Codex**.
-It uses Pi's active subscription model or saved default, checks the model's reasoning
-levels, and asks for an exact model ID if selection is ambiguous. It never falls
-back to API-key billing.
+Requires **Pi 1.11.0 or newer**. Select `openai-codex/gpt-6.3-astra` with `/model`,
+then ask Pi to listen to a workspace file. The current model gets the audio
+in its normal tool result, without a separate transcription or model call.
+Where supported, Codex chat and `codex_image` edits reuse large media uploads.
+See [media limits and upload behavior](extensions/codex-api/README.md#native-audio-and-file-references).
 
-**Search, images, quota, and reset cards require `/login openai-codex`.**
+**Search, image generation/editing, native audio, quota, and reset cards require `/login openai-codex`.**
 After login, type `/codex` followed by a space to see subcommands and use Tab to complete one.
 The `openai` token is never sent to those endpoints. Codex quota updates from
 stream events and response headers, with optional polling for stale data.
 Enable **Other providers** to use the tools from a third-party or API-key model.
 Any authorized model can call `codex_search` directly, including for papers,
-without switching models, selecting a chat default or enabling `codex_ask`.
+without switching models or selecting a chat default.
 
-The **Tools** submenu in `/99settings` toggles Search, Image, and Ask Codex.
+The **Tools** submenu in `/99settings` toggles Search and Image.
 Fast mode and Answer detail cover both subscription text transports, not normal
-API-key traffic. When SSH Remote is active, generated files and image references
+API-key traffic. When SSH Remote is active, generated files, images and audio
 use the remote binary workspace provider instead of a local staging directory.
 
 [Read the Codex API documentation →](extensions/codex-api/README.md) ·
@@ -388,7 +388,6 @@ Configurable extensions share one atomically written file:
   "codex-api": {
     "searchEnabled": true,
     "imageEnabled": true,
-    "askEnabled": true,
     "fastMode": false,
     "responseVerbosity": "auto",
     "usageStatus": true,

@@ -599,6 +599,8 @@ export interface CodexUsageHandle {
 }
 
 export interface CodexUsageOptions {
+  /** Discard account-scoped attachments on a login change observed by Pi. */
+  onAccountChange?: (accountId?: string) => void;
   /** Internal/test override. Production watches Pi's agent-dir auth.json. */
   authPath?: string;
   /** Internal/test override for command-handler tests without a session lifecycle. */
@@ -717,6 +719,7 @@ export function registerCodexUsageAndFast(
     activeAccountId = undefined;
     usageByAccount.clear();
     pendingRedeemByAccount.clear();
+    options.onAccountChange?.();
   };
 
   /** Missing OAuth is an inactive state, not an expired-credential error. */
@@ -830,6 +833,7 @@ export function registerCodexUsageAndFast(
     if (activeAccountId === accountId) return false;
     credentialRevision += 1;
     activeAccountId = accountId;
+    options.onAccountChange?.(accountId);
     usageByAccount.clear();
     pendingRedeemByAccount.clear();
     showSyncingStatus(ctx);
@@ -1110,7 +1114,6 @@ export function registerCodexUsageAndFast(
   };
 
   // Capture the account before sending, never resolve a new account for old events.
-  // Pi's session hooks and standalone modelRegistry.complete calls share this path.
   const observeRequest = (ctx: ExtensionContext): CodexUsageObserver | undefined => {
     if (sessionClosed || !activeAccountId || !usageEnabled(ctx) || !codexOAuthLoginAvailable(ctx)) return;
     const state = accountState(activeAccountId);

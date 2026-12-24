@@ -1,27 +1,22 @@
 # @99percentpeople/pi-codex-api
 
-Turn your ChatGPT subscription into Pi superpowers — multilingual text and
-vision delegation, image generation, web search, Fast mode, and usage
-monitoring — **no OpenAI API key required**.
+Use your ChatGPT subscription in Pi for text, vision, native audio, image
+generation, web search, Fast mode, and usage monitoring — **no OpenAI API key required**.
 
 [简体中文](README.zh-CN.md)
 
-> **0.7.0 requires Pi 1.11.0 or newer.** Model selection now uses Pi's registry
-> instead of a separate Codex catalog. For file-based image edits, pass
-> `referenced_paths`; the old `referenced_image_paths` alias has been removed.
+> **Requires Pi 1.11.0 or newer.** Upgrading from 0.7.0? `codex_ask` and its
+> settings are removed. Use Pi's current model for chat and media, or your
+> sub-agent extension for independent tasks. Old `askEnabled` values are ignored.
 
 ## Highlights
 
-- **Ask Codex from any model** — `codex_ask` sends a standalone multilingual
-  text or vision request through `openai` ChatGPT OAuth or `openai-codex` OAuth. Use it for an
-  explicit Codex second opinion, translation, rewrite, review, or screenshot
-  analysis while DeepSeek, Google, Claude, or another provider remains active.
-- **Tool manager** — one `/99settings` submenu independently switches Search,
-  Image, and Ask Codex On or Off. Disabled model tools disappear from the
-  active prompt immediately.
-- **Answer detail** — `/99settings` can leave subscription verbosity at the provider
-  default or override normal ChatGPT OAuth replies and `codex_ask` with Low, Medium,
-  or High detail.
+- **[Native audio and file references](#native-audio-and-file-references)** — use `read`
+  to listen with `openai-codex/gpt-6.3-astra` in the current conversation. Reuse
+  large media uploads in Codex chat and image edits where supported.
+- **Tool manager** — switch Search and Image on or off independently in `/99settings`.
+- **Answer detail** — use the provider default or select Low, Medium or High for
+  ChatGPT subscription replies.
 - **Image generation & editing** — `codex_image` creates or edits images via
   your Codex subscription (default `gpt-image-2.5-flare`), and works from **any model**:
   even with a third-party provider active (DeepSeek, Google, …), it reuses Pi's
@@ -59,8 +54,8 @@ are scoped to different services; signing into one does not sign you into the ot
 
 | Feature | Required login | Request destination |
 | --- | --- | --- |
-| `codex_ask` text/vision | `/login openai` → **Sign in with ChatGPT** | OpenAI Responses API (`api.openai.com/v1`) through Pi |
-| `codex_ask` text/vision | `/login openai-codex` → **OpenAI Codex** | ChatGPT Codex backend through Pi |
+| Fast mode and Answer detail on `openai` | `/login openai` → **Sign in with ChatGPT** | OpenAI Responses API (`api.openai.com/v1`) through Pi |
+| Fast mode, Answer detail, file references and Astra audio on `openai-codex` | `/login openai-codex` → **OpenAI Codex** | ChatGPT Codex backend through Pi |
 | Search, image generation/editing, usage, reset cards | `/login openai-codex` | ChatGPT backend (`chatgpt.com/backend-api`) |
 
 An OpenAI API key is not a subscription login. The extension keeps provider
@@ -70,71 +65,49 @@ still depends on your account and workspace.
 An active subscription model can use the tools without **Other providers**.
 To invoke them while a third-party or API-key model is active, enable **Other
 providers** in `/99settings`; this does not remove each tool's OAuth requirement.
-With only `openai` OAuth, `codex_ask` works, `/codex` and the quota status stay
-hidden, and search/image calls explain the missing `openai-codex` login.
+With only `openai` OAuth, `/codex` and the quota status stay hidden. Search and
+image calls explain the missing `openai-codex` login. **Other providers** does
+not add audio support to another model.
 
-## Ask Codex
+## Native audio and file references
 
-`codex_ask` is disabled by default. Enable **Codex API → Tools → Ask Codex** in
-`/99settings` before using it. It is deliberately opt-in. The active model should call it only when
-someone explicitly asks to consult Codex or requests a Codex second opinion;
-it must not recursively delegate routine work just because Codex is available.
+Sign in with `/login openai-codex`, choose `openai-codex/gpt-6.3-astra` with
+`/model`, and ask, for example:
 
-Each call is standalone. Pi does **not** copy the surrounding conversation or
-workspace into the request automatically, so the tool prompt must contain the
-necessary context, target language, and output format. Optional controls include:
+> Listen to `audio/before.wav` and `audio/after.m4a`. Where did the background noise change?
 
-- an exact OAuth model ID from Pi's model list; use `openai/<id>` or
-  `openai-codex/<id>` to disambiguate providers. A bare ID prefers the active
-  subscription provider, then `openai`;
-- reasoning effort and per-call answer detail. Pi's supported thinking levels
-  are checked before sending, including `off`, `xhigh` and `max`. Omitting
-  `reasoning` leaves effort selection to Pi's provider adapter;
-- up to five image files or recent conversation images for vision;
-- a requested output-token cap (16–32,768, default 8,192), **best effort only**: Pi omits
-  unsupported fields for ChatGPT sign-in, so the backend may ignore this cap.
+Pi calls `read` once per file. Its normal tool continuation carries native
+`input_audio` alongside the current conversation. There is no transcription
+request, separate model call, conversion or model switch. Use direct `read`,
+not a nested script, with no line range. WAV, MP3, M4A, WebM and Ogg are
+recognized by extension and container header. The service checks codecs,
+duration (up to 20 minutes per clip) and combined decoded size.
 
-If you omit `model`, the tool uses the active subscription model, then Pi's
-saved `defaultProvider` / `defaultModel` for `openai` or `openai-codex`.
-Without either, it accepts a single eligible model or a unique provider
-recommendation. Otherwise, specify `model` or select one with `/model`.
-An unavailable explicit or saved subscription model produces an error; the
-tool never substitutes the first catalog entry or fetches a separate model list.
-
-Text calls reuse Pi's model-provider implementation and record their nested LLM
-usage on the tool result. One-off delegated requests use a fresh routing session
-and disable prompt-cache retention. With SSH Remote active, `image_paths`
-are read directly from the remote host. Fast mode and answer
-detail apply to both text transports; reasoning availability follows the selected
-model. Recorded token usage is not a quota snapshot or evidence of API-key billing.
-
-### Structured answers
-
-For an explicitly requested JSON result, pass `output_schema` to `codex_ask`:
-
-```json
-{
-  "prompt": "Extract the language of: Bonjour",
-  "output_schema": {
-    "type": "object",
-    "properties": { "language": { "type": "string" } },
-    "required": ["language"],
-    "additionalProperties": false
-  }
-}
-```
-
-Both OAuth transports request `text.format` with `type: "json_schema"` and
-`strict: true` for this call only. Require every property and disallow extra
-properties in every object. Pi checks the root field list and rejects truncated,
-non-JSON or wrong-field answers. Nested constraints are enforced by the service,
-not by executing the supplied schema locally. The result is plain JSON text.
+- Audio is memory-only: up to **50 MiB** across at most 64 recent reads.
+  Older clips can be evicted. Pi saves the tool arguments and a short receipt,
+  not the audio. After a reload, branch, login or model change, read the file
+  again if needed. Replaying history never reopens a path. Pi's normal image
+  history, resizing and image-blocking policy still apply.
+- On the built-in Codex provider, chat images, audio and `codex_image` edit
+  inputs of **256 KiB or more** can use ChatGPT Files. The first upload adds a
+  create, binary PUT and finalize step. Further requests use `file_id` rather
+  than resending the bytes. Smaller inputs and `openai` vision stay inline.
+  The upload uses a generic filename. The signed storage PUT carries no Pi
+  credentials, cookies or provider headers and rejects redirects.
+- Each explicit read still checks the file, including over SSH. Equal bytes
+  and media type share an upload. Up to 64 IDs are cached in memory for 30
+  minutes per login, backend and Pi session. Clearing this cache does **not**
+  delete server-side files or control service retention.
+- A missing Files route (404/405/501) falls back to inline input. Permission or
+  upload failures stop the request. If a model or edit endpoint rejects an ID,
+  the extension does not replay the request. Try again to use inline media on
+  that endpoint. File upload and native audio support depend on the account.
 
 ## Search options
 
 Any tool-capable model can call `codex_search` directly. Sign in with
 `/login openai-codex` and enable **Other providers** for third-party or API-key
-callers. No model selection, saved chat default or `codex_ask` is needed.
+callers. No model selection or saved chat default is needed.
 
 The extension sends commands to `POST /backend-api/codex/alpha/search` without
 forwarding conversation history or starting another chat. The endpoint requires a
@@ -162,7 +135,7 @@ changes Pi's active model nor exposes a model parameter or setting for search.
 ## Search output
 
 Use Pi's tool shortcut (`app.tools.expand`, default `Ctrl+O`) to toggle all
-results, or click a `codex_search` or `codex_ask` result in fullscreen mode
+results, or click a `codex_search` result in fullscreen mode
 to toggle just that call. Hints reflect the configured binding.
 
 Each collapsed `codex_search` call uses **one header row and up to five result
@@ -243,21 +216,18 @@ pi install npm:@99percentpeople/pi-codex-api
 ```
 
 1. Use **Pi 1.11.0 or newer**.
-2. For text/vision, run `/login openai`, choose **Sign in with ChatGPT**, then
-   select an `openai` model with `/model`. Enable **Codex API → Tools → Ask Codex**
-   in `/99settings`, then ask for an explicit Codex second opinion.
-3. For search, images, quota, or reset cards, also sign in with
-   `/login openai-codex` (**OpenAI Codex**).
-4. If a third-party model remains active, enable **Other providers** in
-   `/99settings`. Only `codex_ask` may need a saved subscription default or an
-   explicit `openai/<model-id>` or `openai-codex/<model-id>`.
+2. For Codex features, run `/login openai-codex` (**OpenAI Codex**).
+3. Select a Codex model with `/model` for chat media. If a third-party model
+   remains active, enable **Other providers** in `/99settings` for search and images.
 
 With the Codex login available, ask *"generate an image of a neon ramen shop"*
 or *"search the web for today's Rust releases"* and the model can call those tools.
 
-By default, `codex_image` (`referenced_paths`, `output_path`) and `codex_ask`
-(`image_paths`) use files inside the local workspace. With SSH Remote active,
-these paths refer to the remote host, without local staging. SSH Remote 0.8.2+
+`codex_image` (`referenced_paths`, `output_path`) and audio reads use files
+inside the local workspace. With SSH Remote active, these paths refer to the
+remote host, without local staging. Update SSH Remote together with this
+extension for audio support; an older reader or a custom `read` override is
+not replaced. For image files, SSH Remote 0.8.2+
 accepts paths outside the remote working directory, such as `../assets/ref.jpg`,
 `/tmp/result.png`, or `D:\Exports\result.png`, subject to remote permissions.
 `codex_image` still refuses to overwrite existing files.
@@ -305,7 +275,7 @@ rate limit redeem
   until the next successful refresh
 
 With monitoring enabled, Pi reads a WHAM snapshot on session start and model
-changes. Normal `openai-codex` replies and delegated Codex calls update quota
+changes. Normal `openai-codex` replies update quota
 from `codex.rate_limits` events over SSE or WebSocket, supplemented by HTTP
 headers. They do not issue a usage request for every reply. Polling refreshes
 stale data; `/codex usage` forces a fresh read. The countdown updates locally
@@ -350,17 +320,17 @@ Redeem Full reset (expires 2026-08-12) [2]? (30s)
 
 Configure under **Codex API** in `/99settings`:
 
-- **Tools** opens one tool manager where **Search**, **Image**, and **Ask Codex**
+- **Tools** opens one tool manager where **Search** and **Image**
   can each be switched **On** or **Off**. Disabled tools are removed from the active model
   prompt immediately; stale or concurrently queued calls are rejected before
   they reach Codex.
 - **Fast mode** requests the priority service tier for normal ChatGPT OAuth
-  replies and `codex_ask`, on both supported text transports.
+  replies on both supported text transports.
 - **Usage monitor** controls background Codex status updates. Turning it off
   leaves `/codex usage` and `/codex redeem` available when signed into
   `openai-codex`. Replies from `openai` do not update Codex quota.
 - **Answer detail** selects provider default, Low, Medium, or High verbosity for
-  normal subscription replies and `codex_ask` unless a call overrides it.
+  normal subscription replies.
 - **Other providers** permits calls from non-subscription active models
   (DeepSeek, Google, API-key OpenAI, …). Each feature still requires its own
   subscription OAuth login; the default **ChatGPT only** does not permit API-key traffic.
@@ -373,9 +343,8 @@ Configure under **Codex API** in `/99settings`:
   effect immediately. **Off** cancels pending polls, not live or manual updates.
 
 Settings live in `~/.pi/agent/99extensions.json` under the `codex-api`
-namespace. Search and Image default to enabled; Ask Codex defaults to disabled.
-Existing explicit tool settings are preserved; configurations without an
-`askEnabled` setting also default to disabled.
+namespace. Search and Image default to enabled. To uninstall, run
+`pi remove npm:@99percentpeople/pi-codex-api` and start a new Pi session.
 
 ### Image background and animation
 
@@ -425,10 +394,11 @@ backend; additional public API options are not assumed to be supported.
 - Reuses Pi's subscription OAuth logins — no API key, MCP server, or separate
   search provider; `openai` and `openai-codex` credentials stay isolated
 - Tokens are resolved per call inside Pi, never stored in settings or tool results
-- `codex_ask` uses Pi's authenticated model completion API so provider overrides,
-  token refresh, and transport remain inside the model registry. OAuth is checked
-  again before completion; `openai` HTTP delegation also refuses actual `sk-` API
-  keys even if the registry's OAuth snapshot became stale
+- The extension wraps the built-in Codex provider's normal session stream, not
+  its response parser. It checks the resolved model, endpoint and login before
+  attaching media. Media requests use Pi's SSE transport to avoid reusing a socket
+  from a previous login or backend. Other requests keep Pi's transport settings.
+  It does not replace another extension's registered provider.
 - Codex backend requests honor resolved base URLs only on the exact HTTPS
   `chatgpt.com` origin and reject URL credentials and redirects. The backend
   client defaults to `originator: pi` and `version` from the running Pi SDK.
@@ -437,13 +407,20 @@ backend; additional public API options are not assumed to be supported.
 
 ## Validation and development
 
-The 0.7.0 regression suite uses Pi 1.11.0's real model registry and both
-Responses adapters with mock HTTP. It covers text/vision, model selection,
-reasoning levels, stale OAuth, credential isolation, headers, SSE quota events,
-polling and reset outcomes. These tests use offline fixtures, not a live subscription.
-Strict JSON output, location, image search settings, image backgrounds and
+The regression suite uses Pi 1.11.0's real agent session, model registry and both
+Responses adapters with mock HTTP. It covers local and simulated SSH reads,
+text/vision, stale OAuth, credential isolation, headers, SSE quota events,
+polling and reset outcomes. Tests use offline fixtures, not a live subscription.
+Location, image search settings, image backgrounds and
 experimental GIF generation/editing were checked against the Codex 0.179.0
 request types only.
+
+**Native media (offline):** compared with the Codex `rust-v0.180.0`
+[content types](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/protocol/src/models.rs)
+and [Files protocol](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/codex-api/src/files.rs).
+Tests use synthetic bytes, Pi's Codex adapter and mock HTTP. The upload service
+and each endpoint's ability to consume its IDs are separate capabilities;
+live file reuse and native audio availability have not been verified.
 
 **Separate live search check, 2026-12-22:** With Pi's version header, indexed
 paper search worked with `gpt-6.2-sol`, `gpt-6.2-astra` and `gpt-6.3-astra`.
@@ -454,11 +431,10 @@ returned 12 paper references in one request with no chat completion. This tested
 the search endpoint, not DeepSeek inference.
 
 **Earlier live smoke test, 2026-11-09:** existing `openai-codex` OAuth successfully handled
-standalone text, vision input, web search and opening a returned reference,
+text, vision input, web search and opening a returned reference,
 a structured time lookup, WHAM usage and reset-card reads, and one PNG generation
 with `gpt-image-2.5-sunburst`. The PNG signature and dimensions were checked, and
-the vision call correctly described the generated image. Ordinary OpenAI API-key
-authentication was also confirmed to be refused before subscription delegation.
+the vision call correctly described the generated image.
 
 The `openai` ChatGPT OAuth path remains mock-covered only; it was not
 live-tested without that login. Flare generation, image editing, other search
@@ -469,7 +445,7 @@ These results are account-scoped, not a guarantee of availability for every acco
 ```bash
 bun install
 bun run lint
-node --import tsx --test tests/codex-api.test.ts tests/codex-api-oauth.test.ts
+node --import tsx --test tests/codex-api.test.ts tests/codex-api-oauth.test.ts tests/codex-api-media.test.ts
 bun run check:privacy
 bun run check
 bun run pack:codex-api
