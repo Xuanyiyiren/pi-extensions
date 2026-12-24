@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - "background-tasks-v*"
+      - "rewrite-v*"
       - "codex-api-v*"
       - "computer-use-v*"
       - "cursor-effect-v*"
@@ -79,6 +80,7 @@ jobs:
           const tag = process.env.RELEASE_TAG;
           const releases = [
             { prefix: "background-tasks-v", directory: "extensions/background-tasks" },
+            { prefix: "rewrite-v", directory: "extensions/rewrite" },
             { prefix: "codex-api-v", directory: "extensions/codex-api" },
             { prefix: "computer-use-v", directory: "extensions/computer-use" },
             { prefix: "cursor-effect-v", directory: "extensions/cursor-effect" },

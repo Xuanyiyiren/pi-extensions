@@ -98,6 +98,19 @@
         "typebox": "*",
       },
     },
+    "extensions/rewrite": {
+      "name": "@99percentpeople/pi-rewrite",
+      "version": "0.1.0",
+      "dependencies": {
+        "@99percentpeople/pi-shared-settings": "0.1.5",
+      },
+      "peerDependencies": {
+        "@earendil-works/pi-ai": "*",
+        "@earendil-works/pi-coding-agent": ">=1.11.0",
+        "@earendil-works/pi-tui": "*",
+        "typebox": "*",
+      },
+    },
     "extensions/ssh-remote": {
       "name": "@99percentpeople/pi-ssh-remote",
       "version": "0.8.2",
@@ -167,6 +180,8 @@
     "@99percentpeople/pi-deepseek-anchor": ["@99percentpeople/pi-deepseek-anchor@workspace:extensions/deepseek-anchor"],
 
     "@99percentpeople/pi-pwsh-adapter": ["@99percentpeople/pi-pwsh-adapter@workspace:extensions/pwsh-adapter"],
+
+    "@99percentpeople/pi-rewrite": ["@99percentpeople/pi-rewrite@workspace:extensions/rewrite"],
 
     "@99percentpeople/pi-shared-settings": ["@99percentpeople/pi-shared-settings@workspace:packages/shared-settings"],
 

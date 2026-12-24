@@ -29,6 +29,7 @@ capabilities you need.
 | Extension | npm | What it adds |
 | --- | --- | --- |
 | [Background Tasks](extensions/background-tasks/README.md) | [![background-tasks](https://img.shields.io/npm/v/%4099percentpeople%2Fpi-background-tasks?label=background-tasks)](https://www.npmjs.com/package/@99percentpeople/pi-background-tasks) | Pipe and PTY background tasks with attach, logs, waits, input, signals, and local or SSH-backed execution |
+| [Rewrite](extensions/rewrite/README.md) | Local package | Bash previews, grouped search hits and incremental edit retries locally and over SSH |
 | [Codex API](extensions/codex-api/README.md) | [![codex-api](https://img.shields.io/npm/v/%4099percentpeople%2Fpi-codex-api?label=codex-api)](https://www.npmjs.com/package/@99percentpeople/pi-codex-api) | Native Astra audio, media reuse, image generation, search, live Codex quota, and Fast mode |
 | [Computer Use](extensions/computer-use/README.md) | [![computer-use](https://img.shields.io/npm/v/%4099percentpeople%2Fpi-computer-use?label=computer-use)](https://www.npmjs.com/package/@99percentpeople/pi-computer-use) | Control a local or remote desktop and verify changes with screenshots or Windows UI Automation |
 | [Cursor Effect](extensions/cursor-effect/README.md) | [![cursor-effect](https://img.shields.io/npm/v/%4099percentpeople%2Fpi-cursor-effect?label=cursor-effect)](https://www.npmjs.com/package/@99percentpeople/pi-cursor-effect) | Configurable status cursor effects, elapsed time, output tokens, and throughput metrics |
@@ -174,6 +175,16 @@ Permission defaults to on and each task defaults to off. Pi never adds
 missed notifications to your next prompt.
 
 [Read the Background Tasks documentation →](extensions/background-tasks/README.md)
+
+### Rewrite
+
+Rewrite groups search hits by file and previews long Bash output. Expand a
+preview for its log reference or use `/rewrite` for Bash statistics. In
+`/99settings` → **Rewrite**, choose the Bash mode, preview size and **Edit retry**.
+When an edit fails to match, the model can resend only the corrected blocks.
+Pi checks the whole batch before writing.
+
+[Read the Rewrite documentation →](extensions/rewrite/README.md)
 
 ### SSH Remote
 
@@ -372,6 +383,7 @@ Configurable extensions share one atomically written file:
 | `computer-use` | Read-only mode, control indicator and automatic SSH desktop checks |
 | `cursor-effect` | Themes, custom loader/label effects, and runtime metrics |
 | `ssh-remote` | Transport, password behavior, and AI controls |
+| `rewrite` | Bash mode and preview size |
 | `thinking-fold` | Fold threshold and streaming/completed display behavior |
 | `todo` | Widget size, dependency numbers, and reminder interval |
 
@@ -480,6 +492,7 @@ bun run --cwd extensions/computer-use build:native
 pi -e ./extensions/computer-use/index.ts
 pi -e ./extensions/cursor-effect/index.ts
 pi -e ./extensions/ssh-remote/index.ts --ssh devbox:/srv/project
+pi -e ./extensions/rewrite/index.ts
 pi -e ./extensions/thinking-fold/index.ts
 pi -e ./extensions/todo/index.ts
 ```
@@ -494,7 +507,7 @@ pi -e ./extensions/pwsh-adapter/index.ts
 
 | Path | Contents |
 | --- | --- |
-| `extensions/` | Eight independently packaged Pi extensions |
+| `extensions/` | Nine independently packaged Pi extensions |
 | `packages/` | Shared settings and workspace-file runtime libraries |
 | `tests/` | Unit and optional live integration tests |
 | `e2e/` | Local and remote Windows smoke tests |

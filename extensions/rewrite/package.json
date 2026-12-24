@@ -1,0 +1,55 @@
+{
+  "name": "@99percentpeople/pi-rewrite",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Bash previews, grouped search hits and incremental edit retries locally and over SSH",
+  "type": "module",
+  "scripts": {
+    "build": "bun run ../../scripts/build-package.ts"
+  },
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  },
+  "piBuild": {
+    "assets": [
+      "README.zh-CN.md"
+    ],
+    "bundlePackages": [
+      "@99percentpeople/pi-shared-settings"
+    ]
+  },
+  "keywords": [
+    "pi-package",
+    "pi",
+    "coding-agent",
+    "bash",
+    "ripgrep",
+    "context"
+  ],
+  "author": "99percentpeople",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/99percentpeople/pi-extensions.git",
+    "directory": "extensions/rewrite"
+  },
+  "bugs": {
+    "url": "https://github.com/99percentpeople/pi-extensions/issues"
+  },
+  "homepage": "https://github.com/99percentpeople/pi-extensions#rewrite",
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
+  "dependencies": {
+    "@99percentpeople/pi-shared-settings": "0.1.5"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": ">=1.11.0",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  }
+}

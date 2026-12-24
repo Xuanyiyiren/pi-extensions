@@ -5037,6 +5037,7 @@ function createExtensionHarness(options: HarnessOptions = {}) {
     },
     getFlag: (name: string) => flags.get(name),
     registerTool: (tool: any) => tools.set(tool.name, tool),
+    registerToolRenderer() {},
     getCommands: () => (options.skillPaths ?? []).map((path, index) => ({
       name: `skill:test-${index}`,
       description: "Test skill",
@@ -7603,6 +7604,78 @@ test("extension persists, routes, prompts, and restores an SSH workspace", async
   await harness.emit("session_shutdown", { reason: "quit" });
   assert.equal(clients[0].disposed, true);
   assert.deepEqual(clients[0].disposeOptions, [undefined]);
+});
+
+test("SSH session reads stay in memory and bypass local and remote paths", async () => {
+  const harness = createExtensionHarness({ flag: "devbox:/srv/project" });
+  let client!: FakeSshClient;
+  createSshRemoteExtension({
+    platform: process.platform,
+    createClient: options => {
+      client = new FakeSshClient(options, {home:"/home/deploy",cwd:"/srv/project"}, "main");
+      return client;
+    },
+  })(harness.pi);
+  await harness.emit("session_start", { reason: "startup" });
+  assert.ok(harness.events.some(e => e.name === "ssh-remote:environment" && e.payload.sessionReadV1));
+  const count = client.calls.length;
+  const tool = harness.tools.get("read");
+  const path = "pi-session://rewrite/opaque-id";
+  harness.pi.events.on("ssh-remote:session-read-v1", (value: any) => {
+    if (value.path === path && value.offset === 2 && value.limit === 3) value.respond("saved result");
+  });
+  const result = await tool.execute("session-1", {path,offset:2,limit:3}, undefined, undefined, harness.ctx);
+  assert.equal(result.content[0].text, "saved result");
+  assert.equal(result.structuredContent, "saved result");
+  await assert.rejects(tool.execute("session-2", {path:"pi-session://expired"}, undefined, undefined, harness.ctx), /expired/);
+  assert.equal(client.calls.length, count);
+  await harness.emit("session_shutdown", {reason:"quit"});
+});
+
+test("Rewrite can open a remote result by handle without changing the remote command", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "rewrite-ssh-"));
+  const saved = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = dir;
+  t.after(() => {
+    if (saved === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = saved;
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const harness = createExtensionHarness({ flag: "devbox:/srv/project" });
+  const clients: FakeSshClient[] = [];
+  const { default: rewrite } = await import("../extensions/rewrite/index.ts");
+  createSshRemoteExtension({
+    platform: process.platform,
+    createClient: options => {
+      const client = new FakeSshClient(options, {home:"/home/deploy",cwd:"/srv/project"}, "main");
+      clients.push(client);
+      return client;
+    },
+  })(harness.pi);
+  rewrite(harness.pi);
+  try {
+    await harness.emit("session_start", {reason:"startup"});
+    const count = clients[0].calls.length;
+    const input = {command:"cd src && rg -n example . | head -100"};
+    const call = {toolName:"bash",toolCallId:"shell",input};
+    await harness.emit("tool_call", call);
+    assert.equal(input.command,"cd src && rg -n example . | head -100");
+    const text = Array.from({length:1800}, (_,i) => "remote-file.txt:" + (i+1) + ":example some source text").join("\n");
+    const view = await harness.emit("tool_result", {
+      ...call,content:[{type:"text",text}],isError:false,structuredContent:{exit_code:0}
+    }) as {content:{text:string}[]};
+    const path = view.content[0].text.match(/pi-session:\/\/rewrite\/[a-f0-9]{24}/)![0];
+    await harness.emit("tool_execution_end",call);
+    const tool = harness.tools.get("read");
+    const args = {path,offset:325,limit:2};
+    const result = await tool.execute("log-read",args,undefined,undefined,harness.ctx);
+    assert.equal(result.content[0].text.split("\n\n")[0],text.split("\n").slice(324,326).join("\n"));
+    assert.equal(clients[0].calls.length,count);
+    await harness.ssh("exit");
+    await assert.rejects(tool.execute("stale",args,undefined,undefined,harness.ctx),/active workspace|expired/);
+  } finally {
+    await harness.emit("session_shutdown",{reason:"quit"});
+  }
 });
 
 test("extension routes Windows workspaces through PowerShell without exposing logical paths", async () => {

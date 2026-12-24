@@ -158,6 +158,8 @@ export interface SshEnvironmentEvent {
   action: SshEnvironmentAction;
   source: SshEnvironmentActionSource;
   status: SshEnvironmentActionStatus;
+  /** Session-scoped text references can be opened with the existing read tool. */
+  sessionReadV1?: boolean;
   target?: string;
   remoteCwd?: string;
   error?: string;
@@ -1071,6 +1073,7 @@ export function createSshRemoteExtension(
           action: "connect",
           source,
           status: "succeeded",
+          sessionReadV1: true,
           target: session.target,
           remoteCwd: session.remoteCwd,
         });
@@ -1436,6 +1439,17 @@ export function createSshRemoteExtension(
         "When the SSH Remote environment context is present, read resolves paths in that remote workspace rather than Pi's local cwd.",
       ],
       async execute(id, params, signal, onUpdate, ctx) {
+        // Session references never resolve to a host or remote filesystem path.
+        if (params.path.startsWith("pi-session://")) {
+          if (runtime.kind !== "active") throw new Error("No active workspace for this session reference");
+          let text: string | undefined;
+          pi.events.emit("ssh-remote:session-read-v1", {
+            path: params.path, offset: params.offset, limit: params.limit,
+            respond: (result: string) => { text = result; },
+          });
+          if (text === undefined) throw new Error("Invalid or expired session reference or line range");
+          return { content: [{ type: "text", text }], structuredContent: text, details: undefined };
+        }
         const localSkillPath = resolveLocalSkillReadPath(
           params.path,
           ctx.cwd,
@@ -1599,6 +1613,8 @@ export function createSshRemoteExtension(
       },
     };
 
+    let editDefinition = createEditToolDefinition;
+    let localEdit = editTemplate;
     const remoteEditTool: typeof editTemplate = {
       ...editTemplate,
       promptGuidelines: [
@@ -1608,7 +1624,7 @@ export function createSshRemoteExtension(
       async execute(id, params, signal, onUpdate, ctx) {
         const active = requireActive();
         if (!active) {
-          return createEditToolDefinition(ctx.cwd).execute(
+          return editDefinition(ctx.cwd).execute(
             id,
             params,
             signal,
@@ -1619,7 +1635,7 @@ export function createSshRemoteExtension(
         const displayPath = params.path;
         const path = active.adapter.toToolPath(displayPath, active.workspace);
         return withRestoredErrorPath(path, displayPath, async () => {
-          const result = await createEditToolDefinition(toolCwd(active), {
+          const result = await editDefinition(toolCwd(active), {
             operations: createRemoteEditOperations(active.adapter, signal),
           }).execute(id, { ...params, path }, signal, onUpdate, ctx);
           return restoreToolResultPath(result, path, displayPath);
@@ -1627,7 +1643,7 @@ export function createSshRemoteExtension(
       },
       renderCall(args, theme, context) {
         if (runtime.kind === "disabled") {
-          return editTemplate.renderCall!(args, theme, context);
+          return localEdit.renderCall!(args, theme, context);
         }
         const state = context.state as unknown as { remoteCall?: Box };
         const box =
@@ -1743,6 +1759,19 @@ export function createSshRemoteExtension(
       pi.registerTool(wrapRead(remoteReadTool));
     });
 
+    // Keep one edit owner across connections. Prepare retries before Pi's
+    // permission hooks, while paths are still in the user's spelling.
+    let routedEdit = remoteEditTool;
+    pi.events.on("ssh-remote:edit-retry-v1", factory => {
+      if (typeof factory !== "function") return;
+      const edit = pi.getAllTools().find(tool => tool.name === "edit");
+      if (!edit || (!remoteToolsRegistered && localEdit === editTemplate && edit.sourceInfo.source !== "builtin")) return;
+      editDefinition = factory as typeof createEditToolDefinition;
+      localEdit = editDefinition(process.cwd());
+      routedEdit = { ...remoteEditTool, parameters: localEdit.parameters, prepareArguments: localEdit.prepareArguments };
+      pi.registerTool(remoteToolsRegistered ? routedEdit : { ...routedEdit, promptGuidelines: editTemplate.promptGuidelines });
+    });
+
     const registerRemoteTools = (): void => {
       if (remoteToolsRegistered) return;
       remoteToolsRegistered = true;
@@ -1752,7 +1781,7 @@ export function createSshRemoteExtension(
       pi.registerTool(remoteGrepTool);
       pi.registerTool(remoteFindTool);
       pi.registerTool(remoteLsTool);
-      pi.registerTool(remoteEditTool);
+      pi.registerTool(routedEdit);
       pi.registerTool(remoteBashTool);
       // Dynamic registration may refresh extension tools as active. Preserve
       // the exact pre-SSH selection, including optional grep/find/ls state.

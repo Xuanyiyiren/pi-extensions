@@ -95,6 +95,7 @@ test("active extensions are independently publishable workspace packages", async
   );
   assert.deepEqual(root.workspaces, [
     "extensions/background-tasks",
+    "extensions/rewrite",
     "extensions/codex-api",
     "extensions/computer-use",
     "extensions/cursor-effect",
@@ -117,6 +118,13 @@ test("active extensions are independently publishable workspace packages", async
     root.scripts?.["build:packages"],
     "bun run --cwd packages/shared-settings build && bun run --cwd packages/workspace-files build",
   );
+
+  const rewrite = await readPackage("../extensions/rewrite/package.json");
+  assert.equal(rewrite.name, "@99percentpeople/pi-rewrite");
+  assertSourceExtensionPackage(rewrite);
+  assert.deepEqual(rewrite.piBuild?.bundlePackages, ["@99percentpeople/pi-shared-settings"]);
+  assert.equal(rewrite.publishConfig?.access, "public");
+  assert.ok(rewrite.dependencies?.["@99percentpeople/pi-shared-settings"]);
 
   assert.equal(background.name, "@99percentpeople/pi-background-tasks");
   assertSourceExtensionPackage(background);
@@ -250,6 +258,7 @@ test("Pi discovers the same prompt-only image skill in source and staging", asyn
 test("root dist contains complete minified publish staging packages", async () => {
   const packages = [
     { slug: "background-tasks", source: "extensions/background-tasks", extension: true },
+    { slug: "rewrite", source: "extensions/rewrite", extension: true },
     { slug: "codex-api", source: "extensions/codex-api", extension: true },
     { slug: "computer-use", source: "extensions/computer-use", extension: true },
     { slug: "cursor-effect", source: "extensions/cursor-effect", extension: true },
