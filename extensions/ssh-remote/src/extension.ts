@@ -1441,8 +1441,9 @@ export function createSshRemoteExtension(
           ctx.cwd,
           pi,
         );
+        const autoResizeImages = pi.getSettings?.().images?.autoResize;
         if (runtime.kind === "disabled" || localSkillPath) {
-          return createReadToolDefinition(ctx.cwd).execute(
+          return createReadToolDefinition(ctx.cwd, { autoResizeImages }).execute(
             id,
             localSkillPath ? { ...params, path: localSkillPath } : params,
             signal,
@@ -1464,6 +1465,7 @@ export function createSshRemoteExtension(
         const path = active.adapter.toToolPath(displayPath, active.workspace);
         return withRestoredErrorPath(path, displayPath, async () => {
           const result = await createReadToolDefinition(toolCwd(active), {
+            autoResizeImages,
             operations: createRemoteReadOperations(active.adapter, signal),
           }).execute(id, { ...params, path }, signal, onUpdate, ctx);
           return restoreToolResultPath(result, path, displayPath);
@@ -1730,11 +1732,22 @@ export function createSshRemoteExtension(
     };
 
     let remoteToolsRegistered = false;
+    // Pi takes the first extension definition of a tool. Keep a single read owner
+    // even when another package adds a file type before the first connection.
+    let wrapRead = (tool: typeof readTemplate): typeof readTemplate => tool;
+    pi.events.on("@99percentpeople/pi-workspace-files/wrap-read-v1", (wrap) => {
+      if (typeof wrap !== "function") return;
+      const read = pi.getAllTools().find((tool) => tool.name === "read");
+      if (!read || (!remoteToolsRegistered && read.sourceInfo.source !== "builtin")) return;
+      wrapRead = wrap as typeof wrapRead;
+      pi.registerTool(wrapRead(remoteReadTool));
+    });
+
     const registerRemoteTools = (): void => {
       if (remoteToolsRegistered) return;
       remoteToolsRegistered = true;
       const activeTools = pi.getActiveTools();
-      pi.registerTool(remoteReadTool);
+      pi.registerTool(wrapRead(remoteReadTool));
       pi.registerTool(remoteWriteTool);
       pi.registerTool(remoteGrepTool);
       pi.registerTool(remoteFindTool);

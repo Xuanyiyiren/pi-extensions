@@ -864,11 +864,11 @@ SSH workspace returns no `@` paths instead of falling back to local files. This
 is an interactive TUI feature; print and RPC modes do not display completion
 menus.
 
-### Shared workspace files and Codex images
+### Shared workspace files and Codex media
 
 SSH Remote registers its active binary file backend through
 `@99percentpeople/pi-workspace-files`. Consumers follow the same remote adapter
-as Pi's `read` and `write` tools without tool-specific SSH hooks. Relative paths
+as Pi's `read` and `write` tools. Relative paths
 start at the remote working directory. Absolute paths, `..`, and `~` may point
 outside that directory, subject to the remote account's permissions.
 
@@ -876,8 +876,9 @@ outside that directory, subject to the remote account's permissions.
 
 - `codex_image` reads `referenced_paths` remotely and saves `output_path`
   directly on the remote host without overwriting an existing file;
-- `codex_ask` reads `image_paths` from the same host;
-- no image is staged locally and no reverse SSH or `scp` step is required.
+- on `openai-codex/gpt-6.3-astra`, `read` can attach remote audio directly to
+  the current chat. SSH Remote keeps ownership of `read` across connection changes;
+- media needs no local staging file, reverse SSH or `scp` step.
 
 Example for a Windows SSH workspace:
 
