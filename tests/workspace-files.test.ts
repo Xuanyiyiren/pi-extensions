@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -66,6 +66,22 @@ test("local workspace files resolve, read, and write binary data inside the root
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("local binary reads follow links only within the real workspace", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-workspace-links-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const root = join(dir, "project");
+  await mkdir(root);
+  await writeFile(join(dir, "outside.wav"), "unrelated");
+  await writeFile(join(root, "inside.wav"), "inside");
+  const kind = process.platform === "win32" ? "junction" : "dir";
+  await symlink(root, join(dir, "alias"), kind);
+  await symlink(dir, join(root, "escape"), kind);
+  const files = createLocalWorkspaceFiles(join(dir, "alias"));
+  const ok = await files.readFile(files.resolvePath("inside.wav"));
+  assert.equal((await collectWorkspaceFile(ok)).toString(), "inside");
+  await assert.rejects(files.readFile(files.resolvePath("escape/outside.wav")), /inside the current workspace/);
 });
 
 test("workspace providers are composable, optional, and uniquely claimed", () => {

@@ -1,5 +1,5 @@
 import { createReadStream, createWriteStream } from "node:fs";
-import { access, mkdir, writeFile } from "node:fs/promises";
+import { access, mkdir, realpath, writeFile } from "node:fs/promises";
 import {
   dirname,
   extname,
@@ -136,7 +136,10 @@ export function createLocalWorkspaceFiles(cwd: string): WorkspaceFileSystem {
     async readFile(path, options = {}) {
       const { signal } = options;
       throwIfAborted(signal);
-      return createReadStream(path, { signal });
+      // A path inside the workspace can still be a link to a private file outside it.
+      const [root, target] = await Promise.all([realpath(cwd), realpath(path)]);
+      throwIfAborted(signal);
+      return createReadStream(localWorkspacePath(root, target), { signal });
     },
     async mkdir(path, options = {}) {
       const { signal } = options;
