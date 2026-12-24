@@ -1,6 +1,6 @@
 {
   "name": "@99percentpeople/pi-codex-api",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "description": "Expose Codex subscription text, vision, image, search, Fast, and usage APIs to Pi",
   "type": "module",
   "pi": {
@@ -38,9 +38,9 @@
     "registry": "https://registry.npmjs.org/"
   },
   "peerDependencies": {
-    "@earendil-works/pi-ai": ">=0.84.1",
-    "@earendil-works/pi-coding-agent": ">=0.84.1",
-    "@earendil-works/pi-tui": ">=0.84.1",
+    "@earendil-works/pi-ai": ">=1.11.0",
+    "@earendil-works/pi-coding-agent": ">=1.11.0",
+    "@earendil-works/pi-tui": ">=1.11.0",
     "typebox": "*"
   },
   "files": [
