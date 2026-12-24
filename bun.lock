@@ -17,7 +17,7 @@
     },
     "extensions/background-tasks": {
       "name": "@99percentpeople/pi-background-tasks",
-      "version": "2.2.1",
+      "version": "2.3.0",
       "dependencies": {
         "@99percentpeople/pi-shared-settings": "0.1.5",
         "@xterm/addon-serialize": "0.14.0",
@@ -33,10 +33,10 @@
     },
     "extensions/codex-api": {
       "name": "@99percentpeople/pi-codex-api",
-      "version": "0.7.0",
+      "version": "0.8.0",
       "dependencies": {
         "@99percentpeople/pi-shared-settings": "0.1.5",
-        "@99percentpeople/pi-workspace-files": "0.1.1",
+        "@99percentpeople/pi-workspace-files": "0.1.2",
       },
       "peerDependencies": {
         "@earendil-works/pi-ai": ">=1.11.0",
@@ -47,10 +47,10 @@
     },
     "extensions/computer-use": {
       "name": "@99percentpeople/pi-computer-use",
-      "version": "0.3.0",
+      "version": "0.4.0",
       "dependencies": {
         "@99percentpeople/pi-shared-settings": "0.1.5",
-        "@99percentpeople/pi-workspace-files": "0.1.1",
+        "@99percentpeople/pi-workspace-files": "0.1.2",
         "pngjs": "7.0.0",
       },
       "peerDependencies": {
@@ -113,10 +113,10 @@
     },
     "extensions/ssh-remote": {
       "name": "@99percentpeople/pi-ssh-remote",
-      "version": "0.8.2",
+      "version": "0.9.0",
       "dependencies": {
         "@99percentpeople/pi-shared-settings": "0.1.5",
-        "@99percentpeople/pi-workspace-files": "0.1.1",
+        "@99percentpeople/pi-workspace-files": "0.1.2",
         "ssh2": "1.17.0",
       },
       "peerDependencies": {
@@ -159,7 +159,7 @@
     },
     "packages/workspace-files": {
       "name": "@99percentpeople/pi-workspace-files",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "peerDependencies": {
         "@earendil-works/pi-coding-agent": "*",
       },

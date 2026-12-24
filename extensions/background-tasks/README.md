@@ -131,8 +131,8 @@ spaces. Start typing either (for example, `/bg attach rem`) to filter suggestion
 | `/bg kill` | Choose a running or disconnected task to force-stop. |
 | `/bg kill <id or name>` | Request `SIGKILL` for that exact task without opening the picker. |
 
-The former hyphenated commands are now subcommands of `/bg`. The `bg_*` tools
-are unchanged.
+**Upgrading to 2.3.0:** `/bg-attach` and `/bg-kill` are no longer registered.
+Use `/bg attach` and `/bg kill` instead. The `bg_*` tools are unchanged.
 
 ### Completion notifications and wake-ups
 

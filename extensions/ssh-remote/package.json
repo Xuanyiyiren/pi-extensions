@@ -1,6 +1,6 @@
 {
   "name": "@99percentpeople/pi-ssh-remote",
-  "version": "0.8.2",
+  "version": "0.9.0",
   "private": true,
   "description": "Route Pi's file and shell tools to remote Unix or Windows workspaces through OpenSSH, ssh2, or a custom remote shell",
   "type": "module",
@@ -47,7 +47,7 @@
   },
   "dependencies": {
     "@99percentpeople/pi-shared-settings": "0.1.5",
-    "@99percentpeople/pi-workspace-files": "0.1.1",
+    "@99percentpeople/pi-workspace-files": "0.1.2",
     "ssh2": "1.17.0"
   },
   "peerDependencies": {
